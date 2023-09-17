@@ -436,7 +436,7 @@ func cipherSuiteID(name string) uint16 {
 }
 
 // RemoteCertificateChain returns freshly allocated DER bytes ordered
-// leaf → intermediates.
+// leaf → intermediates (plus a peer-presented self-signed root if sent).
 func (c *ClientContext) RemoteCertificateChain() ([][]byte, error) {
 	var leaf *windows.CertContext
 	status := sspiQueryContextAttributes(&c.handle, secpkgAttrRemoteCertContext, unsafe.Pointer(&leaf))
@@ -639,10 +639,16 @@ func buildCertChainDER(leaf *windows.CertContext) ([][]byte, error) {
 		return nil, err
 	}
 	defer windows.CertFreeCertificateChain(chainCtx)
-	return extractCertChainDER(chainCtx)
+	return extractCertChainDERWithFilter(chainCtx, func(der []byte) bool {
+		return certStoreContainsDER(leaf.Store, der)
+	})
 }
 
 func extractCertChainDER(chainCtx *windows.CertChainContext) ([][]byte, error) {
+	return extractCertChainDERWithFilter(chainCtx, nil)
+}
+
+func extractCertChainDERWithFilter(chainCtx *windows.CertChainContext, peerPresented func([]byte) bool) ([][]byte, error) {
 	if chainCtx == nil || chainCtx.ChainCount == 0 || chainCtx.Chains == nil {
 		return nil, E.New("schannel: empty certificate chain")
 	}
@@ -654,7 +660,8 @@ func extractCertChainDER(chainCtx *windows.CertChainContext) ([][]byte, error) {
 	elements := unsafe.Slice(chain.Elements, int(chain.NumElements))
 	if len(elements) > 1 &&
 		chain.TrustStatus.ErrorStatus&windows.CERT_TRUST_IS_PARTIAL_CHAIN == 0 &&
-		isSelfSignedCertContext(elements[len(elements)-1].CertContext) {
+		isSelfSignedCertContext(elements[len(elements)-1].CertContext) &&
+		(peerPresented == nil || !peerPresented(certContextDER(elements[len(elements)-1].CertContext))) {
 		elements = elements[:len(elements)-1]
 	}
 	derChain := make([][]byte, 0, len(elements))
@@ -686,6 +693,25 @@ func certNameBlobBytes(blob windows.CertNameBlob) []byte {
 		return nil
 	}
 	return unsafe.Slice(blob.Data, int(blob.Size))
+}
+
+func certStoreContainsDER(store windows.Handle, targetDER []byte) bool {
+	if store == 0 || len(targetDER) == 0 {
+		return false
+	}
+	var prev *windows.CertContext
+	for {
+		cur, err := windows.CertEnumCertificatesInStore(store, prev)
+		if err != nil || cur == nil {
+			return false
+		}
+		if int(cur.Length) == len(targetDER) && cur.EncodedCert != nil &&
+			bytes.Equal(unsafe.Slice(cur.EncodedCert, int(cur.Length)), targetDER) {
+			_ = windows.CertFreeCertificateContext(cur)
+			return true
+		}
+		prev = cur
+	}
 }
 
 func sspiError(where string, status syscall.Errno) error {

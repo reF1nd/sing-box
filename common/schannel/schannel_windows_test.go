@@ -32,6 +32,26 @@ func TestExtractCertChainDERExcludesSelfSignedRoot(t *testing.T) {
 	}
 }
 
+func TestExtractCertChainDERKeepsPeerPresentedSelfSignedRoot(t *testing.T) {
+	leaf := certContextForTest([]byte("leaf"), []byte("intermediate"), []byte("leaf"))
+	intermediate := certContextForTest([]byte("intermediate"), []byte("root"), []byte("intermediate"))
+	root := certContextForTest([]byte("root"), []byte("root"), []byte("root"))
+
+	chainCtx := certChainContextForTest(leaf, intermediate, root)
+	derChain, err := extractCertChainDERWithFilter(chainCtx, func(der []byte) bool {
+		return bytes.Equal(der, []byte("root"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(derChain) != 3 {
+		t.Fatalf("expected 3 certificates, got %d", len(derChain))
+	}
+	if !bytes.Equal(derChain[2], []byte("root")) {
+		t.Fatalf("unexpected root certificate: %q", string(derChain[2]))
+	}
+}
+
 func TestExtractCertChainDERKeepsLastIntermediateWithoutRoot(t *testing.T) {
 	leaf := certContextForTest([]byte("leaf"), []byte("intermediate"), []byte("leaf"))
 	intermediate := certContextForTest([]byte("intermediate"), []byte("root"), []byte("intermediate"))
