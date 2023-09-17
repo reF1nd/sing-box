@@ -84,6 +84,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if len(options.TLS.ClientKey) > 0 || options.TLS.ClientKeyPath != "" {
 		return nil, E.New("client_key is not supported on naive outbound")
 	}
+	if options.TLS.CertificatePinSHA256 != "" {
+		return nil, E.New("certificate_pin_sha256 is not supported on naive outbound")
+	}
+	if len(options.TLS.CertificateSHA256) > 0 || len(options.TLS.CertificatePublicKeySHA256) > 0 {
+		return nil, E.New("certificate_sha256 and certificate_public_key_sha256 are not supported on naive outbound")
+	}
 	if options.TLS.Fragment != "" {
 		return nil, E.New("fragment is not supported on naive outbound")
 	}
