@@ -59,6 +59,9 @@ func newRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 	if options.Spoof != "" || options.SpoofMethod != "" {
 		return nil, E.New("spoof is unsupported in reality")
 	}
+	if len(options.CertificateSHA256) > 0 || len(options.CertificatePublicKeySHA256) > 0 {
+		return nil, E.New("certificate_sha256 or certificate_public_key_sha256 is conflict with reality")
+	}
 
 	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName, nil, false)
 	if err != nil {

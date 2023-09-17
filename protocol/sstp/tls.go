@@ -33,6 +33,7 @@ func clientEAPTLS(ctx context.Context, logger log.ContextLogger, serverName stri
 			CertificatePath:            options.CertificatePath,
 			CertificateSHA256:          options.CertificateSHA256,
 			CertificatePublicKeySHA256: options.CertificatePublicKeySHA256,
+			CertificatePinSHA256:       options.CertificatePinSHA256,
 		}
 	}
 	config, err := tls.NewSTDClient(ctx, logger, serverName, inner)
