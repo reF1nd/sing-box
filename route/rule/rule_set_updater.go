@@ -88,6 +88,11 @@ func (u *RuleSetUpdater) startWatcher() {
 		return
 	}
 	u.watcher = watcher
+	for _, ruleSets := range watchedRuleSets {
+		for _, ruleSet := range ruleSets {
+			ruleSet.reloadIfChanged()
+		}
+	}
 }
 
 func (u *RuleSetUpdater) Close() error {
@@ -114,7 +119,7 @@ func (u *RuleSetUpdater) loopUpdate() {
 			if now.Before(nextUpdates[i]) {
 				continue
 			}
-			ruleSet.updateOnce()
+			ruleSet.update()
 			nextUpdates[i] = now.Add(ruleSet.updateInterval)
 			updated = true
 		}
