@@ -61,9 +61,7 @@ func (u *RuleSetUpdater) Start() {
 func (u *RuleSetUpdater) startWatcher() {
 	watchedRuleSets := make(map[string][]*LocalRuleSet)
 	for _, ruleSet := range u.localRuleSets {
-		if ruleSet.refs.Load() > 0 {
-			watchedRuleSets[ruleSet.path] = append(watchedRuleSets[ruleSet.path], ruleSet)
-		}
+		watchedRuleSets[ruleSet.path] = append(watchedRuleSets[ruleSet.path], ruleSet)
 	}
 	u.localRuleSets = nil
 	if len(watchedRuleSets) == 0 {
@@ -103,7 +101,7 @@ func (u *RuleSetUpdater) Close() error {
 func (u *RuleSetUpdater) loopUpdate() {
 	nextUpdates := make([]time.Time, len(u.ruleSets))
 	for i, ruleSet := range u.ruleSets {
-		nextUpdates[i] = ruleSet.lastUpdated.Add(ruleSet.updateInterval)
+		nextUpdates[i] = ruleSet.UpdatedTime().Add(ruleSet.updateInterval)
 	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
