@@ -2,59 +2,56 @@ package rule
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"io"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
-	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service/filemanager"
-
-	"go4.org/netipx"
 )
 
 var _ adapter.RuleSet = (*LocalRuleSet)(nil)
 
 type LocalRuleSet struct {
-	ctx        context.Context
-	logger     logger.Logger
-	tag        string
-	content    atomic.Pointer[ruleSetContent]
-	fileFormat string
-	path       string
-	access     sync.Mutex
-	callbacks  list.List[adapter.RuleSetUpdateCallback]
-	refs       atomic.Int32
+	abstractRuleSet
+	reloadAccess sync.Mutex
+	lastHash     [32]byte
+	hasHash      bool
 }
 
-func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
+func NewLocalRuleSet(ctx context.Context, logger logger.ContextLogger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
 	ruleSet := &LocalRuleSet{
-		ctx:        ctx,
-		logger:     logger,
-		tag:        tag,
-		fileFormat: options.Format,
+		abstractRuleSet: abstractRuleSet{
+			ctx:    ctx,
+			logger: logger,
+			tag:    tag,
+		},
 	}
 	if options.Type == C.RuleSetTypeInline {
 		if len(options.InlineOptions.Rules) == 0 {
 			return nil, E.New("empty inline rule-set")
 		}
-		err := ruleSet.reloadRules(options.InlineOptions.Rules)
+		err := ruleSet.reloadRules(options.InlineOptions.Rules, ruleSet)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		filePath := filemanager.BasePath(ctx, strings.ReplaceAll(options.LocalOptions.Path, C.RuleSetTagPlaceholder, tag))
-		filePath, _ = filepath.Abs(filePath)
-		ruleSet.path = filePath
-		err := ruleSet.reloadFile()
+		ruleSet.format = options.Format
+		path, err := ruleSet.getPath(ctx, strings.ReplaceAll(options.Path, C.RuleSetTagPlaceholder, tag))
+		if err != nil {
+			return nil, err
+		}
+		ruleSet.path = path
+		err = ruleSet.reloadFile()
 		if err != nil {
 			return nil, err
 		}
@@ -62,132 +59,103 @@ func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, opti
 	return ruleSet, nil
 }
 
-func (s *LocalRuleSet) Name() string {
-	return s.tag
-}
-
-func (s *LocalRuleSet) String() string {
-	return s.content.Load().String()
-}
-
 func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
 	return nil
 }
 
 func (s *LocalRuleSet) updateOnce() {
-	err := s.reloadFile()
+	s.reloadAccess.Lock()
+	defer s.reloadAccess.Unlock()
+	s.updateOnceLocked()
+}
+
+func (s *LocalRuleSet) updateOnceLocked() {
+	err := s.reloadFileLocked()
 	if err != nil {
-		s.logger.Error(E.Cause(err, "reload rule-set ", s.tag))
+		s.logger.ErrorContext(log.ContextWithNewID(context.Background()), E.Cause(err, "reload rule-set ", s.tag))
 	} else {
 		s.Cleanup()
 	}
 }
 
-func (s *LocalRuleSet) reloadFile() error {
-	var ruleSet option.PlainRuleSetCompat
-	switch s.fileFormat {
-	case C.RuleSetFormatSource, "":
-		content, err := filemanager.ReadFile(s.ctx, s.path)
+func (s *LocalRuleSet) reloadIfChanged() {
+	s.reloadAccess.Lock()
+	defer s.reloadAccess.Unlock()
+	if s.hasHash {
+		file, err := filemanager.Open(s.ctx, s.path)
 		if err != nil {
-			return err
+			s.updateOnceLocked()
+			return
 		}
-		ruleSet, err = json.UnmarshalExtended[option.PlainRuleSetCompat](content)
-		if err != nil {
-			return err
+		hasher := sha256.New()
+		_, copyErr := io.Copy(hasher, file)
+		info, statErr := file.Stat()
+		closeErr := file.Close()
+		if copyErr == nil && statErr == nil && closeErr == nil {
+			var sum [32]byte
+			copy(sum[:], hasher.Sum(nil))
+			if sum == s.lastHash {
+				s.lastUpdated = info.ModTime()
+				return
+			}
 		}
-	case C.RuleSetFormatBinary:
-		setFile, err := filemanager.Open(s.ctx, s.path)
-		if err != nil {
-			return err
-		}
-		defer setFile.Close()
-		ruleSet, err = srs.Read(setFile, false)
-		if err != nil {
-			return err
-		}
-	default:
-		return E.New("unknown rule-set format: ", s.fileFormat)
 	}
-	ruleSet, err := mmapRuleSet(s.ctx, s.logger, s.tag, ruleSet)
-	if err != nil {
-		return err
-	}
-	plainRuleSet, err := ruleSet.Upgrade()
-	if err != nil {
-		return err
-	}
-	return s.reloadRules(plainRuleSet.Rules)
+	s.updateOnceLocked()
 }
 
-func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
-	rules := make([]adapter.HeadlessRule, len(headlessRules))
-	var err error
-	for i, ruleOptions := range headlessRules {
-		rules[i], err = NewHeadlessRule(s.ctx, ruleOptions)
-		if err != nil {
-			return E.Cause(err, "parse rule_set.rules.[", i, "]")
-		}
-	}
-	metadata := buildRuleSetMetadata(headlessRules)
-	err = validateRuleSetMetadataUpdate(s.ctx, s.tag, metadata)
+func (s *LocalRuleSet) reloadFile() error {
+	s.reloadAccess.Lock()
+	defer s.reloadAccess.Unlock()
+	return s.reloadFileLocked()
+}
+
+func (s *LocalRuleSet) reloadFileLocked() error {
+	file, err := filemanager.Open(s.ctx, s.path)
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
-	s.access.Lock()
-	callbacks := s.callbacks.Array()
-	s.access.Unlock()
-	for _, callback := range callbacks {
-		callback(s)
+	defer file.Close()
+	hasher := sha256.New()
+	err = s.loadReader(io.TeeReader(file, hasher), s)
+	if err != nil {
+		return err
 	}
+	if _, err = io.Copy(hasher, file); err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	copy(s.lastHash[:], hasher.Sum(nil))
+	s.hasHash = true
+	s.lastUpdated = info.ModTime()
 	return nil
 }
 
-func (s *LocalRuleSet) Metadata() adapter.RuleSetMetadata {
-	return s.content.Load().metadata
-}
-
-func (s *LocalRuleSet) ExtractIPSet() []*netipx.IPSet {
-	return common.FlatMap(s.content.Load().rules, extractIPSetFromRule)
-}
-
-func (s *LocalRuleSet) IncRef() {
-	s.refs.Add(1)
-}
-
-func (s *LocalRuleSet) DecRef() {
-	if s.refs.Add(-1) < 0 {
-		panic("rule-set: negative refs")
+func (s *LocalRuleSet) getPath(ctx context.Context, path string) (string, error) {
+	if path == "" {
+		path = s.tag
+		switch s.format {
+		case C.RuleSetFormatSource, "":
+			path += ".json"
+		case C.RuleSetFormatBinary:
+			path += ".srs"
+		}
 	}
-}
-
-func (s *LocalRuleSet) Cleanup() {
-	if s.refs.Load() == 0 {
-		s.content.Store(&ruleSetContent{})
+	path = filemanager.BasePath(ctx, path)
+	path, _ = filepath.Abs(path)
+	info, err := filemanager.Stat(ctx, path)
+	if err == nil && info.IsDir() {
+		return "", E.New("rule_set path is a directory: ", path)
 	}
-}
-
-func (s *LocalRuleSet) RegisterCallback(callback adapter.RuleSetUpdateCallback) *list.Element[adapter.RuleSetUpdateCallback] {
-	s.access.Lock()
-	defer s.access.Unlock()
-	return s.callbacks.PushBack(callback)
-}
-
-func (s *LocalRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSetUpdateCallback]) {
-	s.access.Lock()
-	defer s.access.Unlock()
-	s.callbacks.Remove(element)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", E.Cause(err, "check rule-set path")
+	}
+	return path, nil
 }
 
 func (s *LocalRuleSet) Close() error {
-	s.content.Store(&ruleSetContent{})
+	s.clearContent()
 	return nil
-}
-
-func (s *LocalRuleSet) Match(metadata *adapter.InboundContext) bool {
-	return s.content.Load().Match(metadata)
-}
-
-func (s *LocalRuleSet) loadContent() *ruleSetContent {
-	return s.content.Load()
 }
