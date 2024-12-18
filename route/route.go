@@ -178,6 +178,26 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	return nil
 }
 
+// Pass applies to a direct route target or the selected member of one selector,
+// matching the pass outbound's routing semantics without consuming dynamic selection.
+func isPassOutbound(manager adapter.OutboundManager, tag string) bool {
+	if tag == "" {
+		return false
+	}
+	outbound, loaded := manager.Outbound(tag)
+	if !loaded || outbound == nil {
+		return false
+	}
+	if outbound.Type() == C.TypeSelector {
+		group, ok := outbound.(adapter.OutboundGroup)
+		if !ok {
+			return false
+		}
+		outbound = group.Selected(N.NetworkTCP)
+	}
+	return outbound != nil && outbound.Type() == C.TypePass
+}
+
 func resolveOutbound(outbound adapter.Outbound, metadata *adapter.InboundContext) ([]adapter.Outbound, error) {
 	network := metadata.Network
 	chain := []adapter.Outbound{outbound}
@@ -537,6 +557,9 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 		case *R.RuleActionRouteOptions:
 			applyRouteOptionsOverride(&metadata, action)
 		case *R.RuleActionRoute:
+			if isPassOutbound(r.outbound, action.Outbound) {
+				continue
+			}
 			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
 			return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
 		case *R.RuleActionBypass:
@@ -849,6 +872,9 @@ match:
 		var routeOptions *R.RuleActionRouteOptions
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionRoute:
+			if isPassOutbound(r.outbound, action.Outbound) {
+				continue
+			}
 			routeOptions = &action.RuleActionRouteOptions
 		case *R.RuleActionRouteOptions:
 			routeOptions = action
