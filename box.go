@@ -197,6 +197,8 @@ func New(options Options) (*Box, error) {
 	}
 	service.MustRegister[log.Factory](ctx, logFactory)
 
+	ctx = urltest.ContextWithUnifiedDelay(ctx, experimentalOptions.URLTestUnifiedDelay)
+
 	var baseServices []adapter.LifecycleService
 	var runtimeServices []adapter.LifecycleService
 	routeOptions := common.PtrValueOrDefault(options.Route)
