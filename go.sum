@@ -193,6 +193,8 @@ github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161451-ae87391b3e47 h
 github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161451-ae87391b3e47/go.mod h1:kLhxSpLBNhUxQc4aLAR4uuvLp6DMFz15QDlzE7y0hvY=
 github.com/reF1nd/sing-anytls v0.0.0-20270101065324-a2fbfa7cadea h1:f748WoY0b0vWo18MnqoF4PkphREM2fZXgZsHopX9l4w=
 github.com/reF1nd/sing-anytls v0.0.0-20270101065324-a2fbfa7cadea/go.mod h1:VRKLnj0ObEsN228h+zuzf91p+6sjtYE8SBaLPVsBy5o=
+github.com/reF1nd/sing-quic v0.7.2-0.20261231121422-3b2a1d530ca4 h1:jxRMEzy9TVslaGY30YG50gSFfZvlXLpL84PINjVNmus=
+github.com/reF1nd/sing-quic v0.7.2-0.20261231121422-3b2a1d530ca4/go.mod h1:1yXaKtz/uZLpwmK11JCXAklfjHQFydgQHzvj2KHsVbc=
 github.com/reF1nd/sing-snell v0.0.0-20270101072914-e3e963eba4b2 h1:cds/1dBA7HSgie6ruHPg4GI9p5H86HRWtl4htg2FEJA=
 github.com/reF1nd/sing-snell v0.0.0-20270101072914-e3e963eba4b2/go.mod h1:SF2JfXMK6npXwF9pFLdszBd5aqMJG0FfS4/kJs11kFY=
 github.com/reF1nd/sing-tun v0.9.7-0.20261231123748-7cf22789e753 h1:rOiEJUtLgZk1d26NBG65TraRzZxN3YRaAZF0z2vCevY=
@@ -297,8 +299,6 @@ github.com/sagernet/sing-openconnect v0.1.1-0.20261228091728-e3b3a9a14116 h1:8JA
 github.com/sagernet/sing-openconnect v0.1.1-0.20261228091728-e3b3a9a14116/go.mod h1:ReTIMbOo8OZs50vtemGpY/nh0K/77YAoHJVqHWC9Fbc=
 github.com/sagernet/sing-openvpn v0.1.1-0.20261230132037-4465ea607577 h1:lXtnedwwx2BDDRUObQNngcaosaTp+rk//wU6PuE6ONM=
 github.com/sagernet/sing-openvpn v0.1.1-0.20261230132037-4465ea607577/go.mod h1:fFI1S197VpSyYCjdjzrOv2JT3j3tLfUGEabYrHKzd1U=
-github.com/sagernet/sing-quic v0.7.2-0.20261230081702-dcf9ddea54ea h1:WETy2CUMbFixumrRj56vAYHN8zSgpscRkLx6flwwfQ8=
-github.com/sagernet/sing-quic v0.7.2-0.20261230081702-dcf9ddea54ea/go.mod h1:wYjTbSyTJDLPwiArzPu30wt8EY2n8SaFmKuPy1uRF9M=
 github.com/sagernet/sing-shadowsocks v0.2.9-0.20261222105445-c2a6315dad87 h1:PQ78t8uEfzCGGBoAxv3gBSUHEdwufMLsE/U4N41jT80=
 github.com/sagernet/sing-shadowsocks v0.2.9-0.20261222105445-c2a6315dad87/go.mod h1:lo7TWEMDcN5/h5B8S0ew+r78ZODn6SwVaFhvB6H+PTI=
 github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6 h1:W6D0Jt9Js9nuW6cj7WQE1KesI+gvtIGmDKXrrASfilk=

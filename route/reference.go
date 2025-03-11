@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"slices"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
@@ -15,7 +16,10 @@ import (
 	"github.com/sagernet/sing/service/pause"
 )
 
-var _ adapter.LifecycleService = (*ReferenceManager)(nil)
+var (
+	_ adapter.LifecycleService               = (*ReferenceManager)(nil)
+	_ adapter.DomainResolverReferenceTracker = (*ReferenceManager)(nil)
+)
 
 type domainResolverKey struct {
 	tag      string
@@ -29,6 +33,7 @@ type ReferenceManager struct {
 	dnsRules               []option.DNSRule
 	staticOutbounds        []string
 	staticTransports       []string
+	domainResolversAccess  sync.RWMutex
 	domainResolvers        map[domainResolverKey][]string
 	subscriber             *observable.Subscriber[struct{}]
 	pauseManager           pause.Manager
@@ -124,6 +129,39 @@ func appendDomainResolver(transports []string, rawOptions any) []string {
 
 func (m *ReferenceManager) Name() string {
 	return "reference manager"
+}
+
+func (m *ReferenceManager) UpdateDomainResolvers(tag string, isEndpoint bool, rawOptions any) {
+	if tag == "" {
+		return
+	}
+	key := domainResolverKey{tag: tag, endpoint: isEndpoint}
+	resolvers := appendDomainResolver(nil, rawOptions)
+	m.domainResolversAccess.Lock()
+	if len(resolvers) > 0 {
+		m.domainResolvers[key] = resolvers
+	} else {
+		delete(m.domainResolvers, key)
+	}
+	subscriber := m.subscriber
+	m.domainResolversAccess.Unlock()
+	if subscriber != nil {
+		subscriber.Emit(struct{}{})
+	}
+}
+
+func (m *ReferenceManager) RemoveDomainResolvers(tag string, isEndpoint bool) {
+	if tag == "" {
+		return
+	}
+	key := domainResolverKey{tag: tag, endpoint: isEndpoint}
+	m.domainResolversAccess.Lock()
+	delete(m.domainResolvers, key)
+	subscriber := m.subscriber
+	m.domainResolversAccess.Unlock()
+	if subscriber != nil {
+		subscriber.Emit(struct{}{})
+	}
 }
 
 func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -260,7 +298,10 @@ func (m *ReferenceManager) update() {
 		}
 		referencedOutbounds[tag] = true
 		_, isEndpoint := outbound.(adapter.Endpoint)
-		transportQueue = append(transportQueue, m.domainResolvers[domainResolverKey{tag: tag, endpoint: isEndpoint}]...)
+		m.domainResolversAccess.RLock()
+		domainResolvers := m.domainResolvers[domainResolverKey{tag: tag, endpoint: isEndpoint}]
+		m.domainResolversAccess.RUnlock()
+		transportQueue = append(transportQueue, domainResolvers...)
 		outboundReferrer, isOutboundReferrer := outbound.(adapter.Referrer)
 		if isOutboundReferrer {
 			outbounds, dnsServers := outboundReferrer.References()

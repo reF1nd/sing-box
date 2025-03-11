@@ -45,15 +45,16 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, E.New("ECH is only supported in ShadowTLS v2")
 	}
 
+	tlsOptions := *options.TLS
 	if options.Version == 1 {
-		options.TLS.MinVersion = "1.2"
-		options.TLS.MaxVersion = "1.2"
+		tlsOptions.MinVersion = "1.2"
+		tlsOptions.MaxVersion = "1.2"
 	}
 	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
 		Context:        ctx,
 		Logger:         logger,
 		ServerAddress:  options.Server,
-		Options:        common.PtrValueOrDefault(options.TLS),
+		Options:        tlsOptions,
 		DomainResolver: options.DomainResolver,
 	})
 	if err != nil {
