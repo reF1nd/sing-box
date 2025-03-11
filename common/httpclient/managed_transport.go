@@ -1,6 +1,7 @@
 package httpclient
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"sync"
@@ -139,21 +140,35 @@ func (t *ManagedTransport) retireEpoch(epoch *transportEpoch) {
 	}
 }
 
+type skipManagedHeadersContextKey struct{}
+
+func ContextWithSkipManagedHeaders(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipManagedHeadersContextKey{}, true)
+}
+
+func skipManagedHeadersFromContext(ctx context.Context) bool {
+	skip, _ := ctx.Value(skipManagedHeadersContextKey{}).(bool)
+	return skip
+}
+
 func (t *ManagedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	epoch, err := t.acquireEpoch(request)
 	if err != nil {
 		return nil, E.Cause(err, "rebuild http transport")
 	}
+	skipHeaders := skipManagedHeadersFromContext(request.Context())
 	if t.tag != "" {
 		if transportTag, loaded := transportTagFromContext(request.Context()); loaded && transportTag == t.tag {
 			t.releaseEpoch(epoch)
 			return nil, E.New("HTTP request loopback in transport[", t.tag, "]")
 		}
 		request = request.Clone(contextWithTransportTag(request.Context(), t.tag))
-	} else if len(t.headers) > 0 || t.host != "" {
+	} else if !skipHeaders && (len(t.headers) > 0 || t.host != "") {
 		request = request.Clone(request.Context())
 	}
-	applyHeaders(request, t.headers, t.host)
+	if !skipHeaders {
+		applyHeaders(request, t.headers, t.host)
+	}
 	response, roundTripErr := epoch.transport.RoundTrip(request)
 	if roundTripErr != nil || response == nil || response.Body == nil {
 		t.releaseEpoch(epoch)

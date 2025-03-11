@@ -8,6 +8,13 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+func bindOptionalMembers(ctx context.Context, references []option.OutboundReference) ([]string, error) {
+	if len(references) == 0 {
+		return nil, nil
+	}
+	return bindMembers(ctx, references)
+}
+
 func bindMembers(ctx context.Context, references []option.OutboundReference) ([]string, error) {
 	if len(references) == 0 {
 		return nil, E.New("missing tags")

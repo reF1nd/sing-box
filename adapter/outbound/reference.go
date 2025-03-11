@@ -26,7 +26,7 @@ func (m *Manager) BindReference(reference option.OutboundReference, tag *string)
 	}
 	m.access.Lock()
 	defer m.access.Unlock()
-	if m.sortedOutbounds == nil {
+	if !m.referencesResolved {
 		m.registerReference(reference, tag)
 		return nil
 	}
@@ -110,6 +110,7 @@ func (m *Manager) resolveReferences() error {
 	for _, outbound := range derived {
 		m.outbounds = append(m.outbounds, outbound)
 		m.outboundByTag[outbound.Tag()] = outbound
+		m.derivedTags[outbound.Tag()] = true
 	}
 	return nil
 }
