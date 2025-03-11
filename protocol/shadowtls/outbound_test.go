@@ -174,3 +174,20 @@ func TestShadowTLSv3DefaultTLSCertificateServerName(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "wrong.example.test")
 }
+
+func TestShadowTLSv1DoesNotMutateCallerTLSOptions(t *testing.T) {
+	tlsOpts := &option.OutboundTLSOptions{
+		Enabled:    true,
+		ServerName: "v1.example.test",
+	}
+	_, err := NewOutbound(context.Background(), nil, log.NewNOPFactory().NewLogger("shadowtls"), "stls-v1", option.ShadowTLSOutboundOptions{
+		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
+		Version:       1,
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: tlsOpts,
+		},
+	})
+	require.NoError(t, err)
+	require.Empty(t, tlsOpts.MinVersion)
+	require.Empty(t, tlsOpts.MaxVersion)
+}

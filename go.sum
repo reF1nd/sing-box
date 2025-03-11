@@ -227,6 +227,8 @@ github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
 github.com/reF1nd/quic-go v0.61.0-sing-box-mod.16.0.20261203102705-dbe82d0ff22f h1:K8TMDTsm3sRQI1/tZgN7+Jf5tGYn0/mXC+HGWQkHVPI=
 github.com/reF1nd/quic-go v0.61.0-sing-box-mod.16.0.20261203102705-dbe82d0ff22f/go.mod h1:4JZ5DuMe1zsiMRdETvHFWFqCcvbBuZa0PYqpc4jYQhE=
+github.com/reF1nd/sing-quic v0.7.2-0.20261231172718-ee950ae919a7 h1:YDJd4i/sMfP08F1eFe5jeqUJnfMxsIkzJwnmrza6sHA=
+github.com/reF1nd/sing-quic v0.7.2-0.20261231172718-ee950ae919a7/go.mod h1:LyHhC5eeyn8xN/JyZypOoLtMePuGFWL7Erxgd6QJlDU=
 github.com/reF1nd/sing-snell v0.0.0-20270101072914-4cc52c7b916f h1:R4H7wSzWKkFhW/tcT6jBPd2TcrapnxlgQHVNsoBWO4o=
 github.com/reF1nd/sing-snell v0.0.0-20270101072914-4cc52c7b916f/go.mod h1:cp37AQBex7krjAFJ9hLETc6CZyOEI7ivguNUA8KKyp4=
 github.com/reF1nd/sing-tun v0.9.7-0.20261231172958-e8d56734e975 h1:AeWAjisd6UrgKsMKLHj7pVv9YXZIMvipDMSKz/AG5yU=
@@ -324,8 +326,6 @@ github.com/sagernet/sing-openconnect v0.1.1-0.20261219010209-89c742e08215 h1:spM
 github.com/sagernet/sing-openconnect v0.1.1-0.20261219010209-89c742e08215/go.mod h1:4AKZLVcvY3r54UaK2Gbnm7aN8pOwdLz+y4EP0QFZ5Eg=
 github.com/sagernet/sing-openvpn v0.1.1-0.20261230131937-e84c1c5b34cb h1:RhXR7ZNOmnkp9a+U277mhOMQYtpSWuViS88JrzbaCmI=
 github.com/sagernet/sing-openvpn v0.1.1-0.20261230131937-e84c1c5b34cb/go.mod h1:PWX7WygD8jpwfqfaGNySXpJYTn0SOwjBI1BKHHC2+Bw=
-github.com/sagernet/sing-quic v0.7.2-0.20261230081637-f9ebbd469c9a h1:xEIFY3scMEvrlSjSZGQBc/0nhQ3HVyB49as3S5U4hgY=
-github.com/sagernet/sing-quic v0.7.2-0.20261230081637-f9ebbd469c9a/go.mod h1:UosVu7aIq9mn6AFJrMRXLkAYDTF+W/iYXDsr9fJ4Xe4=
 github.com/sagernet/sing-shadowsocks v0.2.9-0.20261222105445-c2a6315dad87 h1:PQ78t8uEfzCGGBoAxv3gBSUHEdwufMLsE/U4N41jT80=
 github.com/sagernet/sing-shadowsocks v0.2.9-0.20261222105445-c2a6315dad87/go.mod h1:lo7TWEMDcN5/h5B8S0ew+r78ZODn6SwVaFhvB6H+PTI=
 github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6 h1:W6D0Jt9Js9nuW6cj7WQE1KesI+gvtIGmDKXrrASfilk=
@@ -569,6 +569,7 @@ google.golang.org/protobuf v1.21.0/go.mod h1:47Nbq4nVaFHyn7ilMalzfO3qCViNmqZ2kzi
 google.golang.org/protobuf v1.23.0/go.mod h1:EGpADcykh3NcUnDUJcl1+ZksZNG86OlYog2l/sGQquU=
 google.golang.org/protobuf v1.36.11 h1:fV6ZwhNocDyBLK0dj+fg8ektcVegBBuEolpbTQyBNVE=
 google.golang.org/protobuf v1.36.11/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
+gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=
 gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
 gopkg.in/yaml.v1 v1.0.0-20140924161607-9f9df34309c0/go.mod h1:WDnlLJ4WF5VGsH/HVa3CI79GS0ol3YnhVnKP89i0kNg=
 gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
