@@ -8,6 +8,10 @@ The universal proxy platform.
 
 https://sing-box.sagernet.org
 
+For extended features
+
+- Providers: [中文](https://ref1nd.github.io/sing-box-docs/zh-Hans/docs/configuration/provider/), [English](https://ref1nd.github.io/sing-box-docs/en/docs/configuration/provider/)
+
 ## License
 
 ```

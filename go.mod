@@ -82,7 +82,9 @@ require (
 )
 
 replace (
+	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161451-ae87391b3e47
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
+	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261228161624-90fa54dd5678
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261228170309-4cc0ae03dd69
 	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261229005249-7b16f3a52a29
@@ -178,6 +180,7 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
+	gopkg.in/yaml.v3 v3.0.1
 	lukechampine.com/blake3 v1.3.0 // indirect
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
