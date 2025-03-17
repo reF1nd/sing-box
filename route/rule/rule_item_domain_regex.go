@@ -38,7 +38,7 @@ func NewDomainRegexItem(expressions []string) (*DomainRegexItem, error) {
 }
 
 func (r *DomainRegexItem) Match(metadata *adapter.InboundContext) bool {
-	domainHost := metadata.DomainForMatch()
+	domainHost := metadata.DomainForRouteMatch()
 	if domainHost == "" {
 		return false
 	}

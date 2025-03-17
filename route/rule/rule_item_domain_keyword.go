@@ -17,7 +17,7 @@ func NewDomainKeywordItem(keywords []string) *DomainKeywordItem {
 }
 
 func (r *DomainKeywordItem) Match(metadata *adapter.InboundContext) bool {
-	domainHost := metadata.DomainForMatch()
+	domainHost := metadata.DomainForRouteMatch()
 	if domainHost == "" {
 		return false
 	}
