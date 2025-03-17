@@ -42,7 +42,7 @@ func (r *PreferredByItem) Start() error {
 }
 
 func (r *PreferredByItem) Match(metadata *adapter.InboundContext) bool {
-	domainHost := metadata.DomainForMatch()
+	domainHost := metadata.DomainForRouteMatch()
 	if domainHost != "" {
 		for _, outbound := range r.outbounds {
 			if outbound.PreferredDomain(metadata, domainHost) {

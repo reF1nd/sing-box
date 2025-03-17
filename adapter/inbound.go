@@ -64,13 +64,17 @@ type InboundContext struct {
 	// sniffer
 
 	Protocol     string
-	Domain       string
+	SniffHost    string
 	Client       string
 	SniffContext any
 	SnifferNames []string
 	SniffError   error
+	// Destination used for QUIC sniff caching, before routing overrides.
+	SniffDestination M.Socksaddr
 
 	// cache
+
+	Domain string
 
 	// Deprecated: implement in rule action
 	InboundDetour             string
@@ -103,6 +107,7 @@ type InboundContext struct {
 	QueryDNSSEC                         bool
 	FakeIP                              bool
 	PreMatch                            bool
+	DestOverride                        bool
 
 	// rule cache
 
@@ -131,12 +136,28 @@ func (c *InboundContext) ResetRuleMatchCache() {
 	c.DeferredIPCIDRMatchGroups = 0
 }
 
+func NormalizeDomainForMatch(domain string) string {
+	return strings.ToLower(strings.TrimSuffix(domain, "."))
+}
+
 func (c *InboundContext) DomainForMatch() string {
 	domain := c.Domain
 	if domain == "" {
 		domain = c.Destination.Fqdn
 	}
-	return strings.ToLower(strings.TrimSuffix(domain, "."))
+	return NormalizeDomainForMatch(domain)
+}
+
+func (c *InboundContext) DomainForRouteMatch() string {
+	var domain string
+	if c.SniffHost != "" {
+		domain = c.SniffHost
+	} else if c.Destination.IsDomain() {
+		domain = c.Destination.Fqdn
+	} else {
+		domain = c.Domain
+	}
+	return NormalizeDomainForMatch(domain)
 }
 
 func (c *InboundContext) DNSResponseAddressesForMatch() []netip.Addr {

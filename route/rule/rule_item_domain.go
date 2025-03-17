@@ -59,7 +59,7 @@ func NewRawDomainItem(matcher *domain.Matcher) *DomainItem {
 }
 
 func (r *DomainItem) Match(metadata *adapter.InboundContext) bool {
-	domainHost := metadata.DomainForMatch()
+	domainHost := metadata.DomainForRouteMatch()
 	if domainHost == "" {
 		return false
 	}
