@@ -88,6 +88,8 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 			Timeout:      time.Duration(action.SniffOptions.Timeout),
 		}
 		return sniffAction, sniffAction.build()
+	case C.RuleActionTypeSniffOverrideDestination:
+		return &RuleActionSniffOverrideDestination{}, nil
 	case C.RuleActionTypeResolve:
 		return &RuleActionResolve{
 			RouteOnly:              action.ResolveOptions.RouteOnly,
@@ -528,6 +530,16 @@ func (r *RuleActionSniff) String() string {
 	} else {
 		return F.ToString("sniff(", strings.Join(r.SnifferNames, ","), ",", r.Timeout.String(), ")")
 	}
+}
+
+type RuleActionSniffOverrideDestination struct{}
+
+func (r *RuleActionSniffOverrideDestination) Type() string {
+	return C.RuleActionTypeSniffOverrideDestination
+}
+
+func (r *RuleActionSniffOverrideDestination) String() string {
+	return "sniff-override-destination"
 }
 
 type RuleActionResolve struct {
