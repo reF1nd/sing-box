@@ -55,10 +55,6 @@ func NewExitNodeOutbound(ctx context.Context, base adapter.Outbound, parameters 
 	}), nil
 }
 
-func (o *peerOutbound) IPOnly(*adapter.InboundContext) bool {
-	return true
-}
-
 func (o *peerOutbound) MultiplexEnabled() bool {
 	return true
 }
