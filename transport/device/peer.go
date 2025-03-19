@@ -32,10 +32,6 @@ func NewPeerOutbound(ctx context.Context, base adapter.Outbound, tag string, pre
 	}
 }
 
-func (o *peerOutbound) IPOnly(*adapter.InboundContext) bool {
-	return true
-}
-
 func (o *peerOutbound) MultiplexEnabled() bool {
 	return true
 }

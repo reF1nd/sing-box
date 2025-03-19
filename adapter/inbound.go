@@ -93,6 +93,7 @@ type InboundContext struct {
 
 	DestinationAddresses                []netip.Addr
 	DestinationAddressesRouteOnly       bool
+	DialDestinationAddresses            []netip.Addr `json:"-"`
 	DNSResponse                         *dns.Msg
 	NamedDNSResponses                   map[string]*dns.Msg
 	DestinationAddressMatchFromResponse bool
@@ -119,6 +120,13 @@ type InboundContext struct {
 	DestinationPortMatch         bool
 	DeferredIPCIDRMatchGroups    uint8
 	IgnoreDestinationIPCIDRMatch bool
+}
+
+func (c *InboundContext) ClearResolvedAddresses() {
+	c.DestinationAddresses = nil
+	c.DialDestinationAddresses = nil
+	c.DestinationAddressesRouteOnly = false
+	c.IPVersion = 0
 }
 
 func (c *InboundContext) ResetRuleCache() {
