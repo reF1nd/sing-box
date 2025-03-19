@@ -24,7 +24,7 @@ import (
 )
 
 var (
-	_ adapter.IPOnlyOutbound             = (*TailcatOutbound)(nil)
+	_ adapter.Outbound                   = (*TailcatOutbound)(nil)
 	_ adapter.IdleConnectionKeeper       = (*TailcatOutbound)(nil)
 	_ adapter.OutboundWithMultiplex      = (*TailcatOutbound)(nil)
 	_ dialer.PacketDialerWithDestination = (*TailcatOutbound)(nil)
@@ -130,10 +130,6 @@ func (o *TailcatOutbound) SetKeepIdleConnections(keep bool) {
 
 func (o *TailcatOutbound) CloseIdleConnections() {
 	o.client.CloseIdleConnections()
-}
-
-func (o *TailcatOutbound) IPOnly(metadata *adapter.InboundContext) bool {
-	return true
 }
 
 func (o *TailcatOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
