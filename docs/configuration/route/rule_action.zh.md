@@ -285,6 +285,7 @@ UDP 连接超时时间。
   "action": "resolve",
   "server": "",
   "strategy": "",
+  "route_only": false,
   "disable_cache": false,
   "disable_optimistic_cache": false,
   "rewrite_ttl": null,
@@ -304,6 +305,12 @@ UDP 连接超时时间。
 DNS 解析策略，可用值有：`prefer_ipv4`、`prefer_ipv6`、`ipv4_only`、`ipv6_only`。
 
 默认使用 `dns.strategy`。
+
+#### route_only
+
+仅将解析得到的 IP 地址用于后续路由规则匹配，并将原始目标域名发送给支持域名目标的出站。
+
+若此前已有未启用 `route_only` 的 `resolve` 动作解析出拨号地址，则会保留并在路由结束后恢复原拨号地址，同时后续 IP 规则仅匹配最新一次解析结果。对于仅接受 IP 地址的出站（如未启用多路复用的 VLESS/VMess `packetaddr` UDP），会保留解析得到的地址用于拨号。
 
 #### disable_cache
 
