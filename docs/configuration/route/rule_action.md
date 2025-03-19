@@ -295,6 +295,7 @@ Timeout for sniffing.
   "action": "resolve",
   "server": "",
   "strategy": "",
+  "route_only": false,
   "disable_cache": false,
   "disable_optimistic_cache": false,
   "rewrite_ttl": null,
@@ -314,6 +315,12 @@ Specifies DNS server tag to use instead of selecting through DNS routing.
 DNS resolution strategy, available values are: `prefer_ipv4`, `prefer_ipv6`, `ipv4_only`, `ipv6_only`.
 
 `dns.strategy` will be used by default.
+
+#### route_only
+
+Use the resolved IP addresses for subsequent routing rules while sending the original destination domain to outbounds that support domain destinations.
+
+When a prior `resolve` action without `route_only` has already resolved addresses for dialing, those dial addresses are preserved and restored after routing, while subsequent IP rules still match only the latest resolved set. For outbounds that only accept IP addresses (such as VLESS/VMess `packetaddr` UDP without multiplex), the resolved addresses are kept for dialing.
 
 #### disable_cache
 

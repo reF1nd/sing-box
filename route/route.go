@@ -150,7 +150,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if selectedRule == nil {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, err := resolveOutbound(selectedOutbound, N.NetworkTCP)
+	chain, err := resolveOutbound(selectedOutbound, &metadata)
 	if err != nil {
 		buf.ReleaseMulti(buffers)
 		return err
@@ -177,7 +177,8 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	return nil
 }
 
-func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbound, error) {
+func resolveOutbound(outbound adapter.Outbound, metadata *adapter.InboundContext) ([]adapter.Outbound, error) {
+	network := metadata.Network
 	chain := []adapter.Outbound{outbound}
 	for {
 		group, isGroup := outbound.(adapter.OutboundGroup)
@@ -193,7 +194,98 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 	if !common.Contains(outbound.Network(), network) {
 		return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", outbound.Tag())
 	}
+	finalizeResolvedAddresses(metadata, outbound)
 	return chain, nil
+}
+
+func outboundRequiresIP(outbound adapter.Outbound, metadata *adapter.InboundContext) bool {
+	if ipOnly, isIPOnly := outbound.(adapter.IPOnlyOutbound); isIPOnly {
+		return ipOnly.IPOnly(metadata)
+	}
+	return false
+}
+
+func resolvedIPVersion(addresses []netip.Addr) uint8 {
+	var version uint8
+	for _, addr := range addresses {
+		addr = addr.Unmap()
+		if !addr.IsValid() {
+			return 0
+		}
+		var current uint8
+		if addr.Is4() {
+			current = 4
+		} else if addr.Is6() {
+			current = 6
+		} else {
+			return 0
+		}
+		if version == 0 {
+			version = current
+		} else if version != current {
+			return 0
+		}
+	}
+	return version
+}
+
+func normalizeResolvedAddresses(addresses []netip.Addr) []netip.Addr {
+	for i, addr := range addresses {
+		if addr.Is4In6() {
+			normalized := make([]netip.Addr, len(addresses))
+			copy(normalized, addresses[:i])
+			for ; i < len(addresses); i++ {
+				normalized[i] = addresses[i].Unmap()
+			}
+			return normalized
+		}
+	}
+	return addresses
+}
+
+func applyResolvedAddresses(metadata *adapter.InboundContext, addresses []netip.Addr, routeOnly bool) {
+	addresses = normalizeResolvedAddresses(addresses)
+	if routeOnly {
+		if !metadata.DestinationAddressesRouteOnly {
+			metadata.DialDestinationAddresses = metadata.DestinationAddresses
+		}
+	} else {
+		metadata.DialDestinationAddresses = nil
+	}
+	metadata.DestinationAddresses = addresses
+	metadata.DestinationAddressesRouteOnly = routeOnly
+	metadata.IPVersion = resolvedIPVersion(addresses)
+}
+
+func restoreDialDestinationAddresses(metadata *adapter.InboundContext) bool {
+	if !metadata.DestinationAddressesRouteOnly || len(metadata.DialDestinationAddresses) == 0 {
+		return false
+	}
+	metadata.DestinationAddresses = metadata.DialDestinationAddresses
+	metadata.DialDestinationAddresses = nil
+	metadata.DestinationAddressesRouteOnly = false
+	metadata.IPVersion = resolvedIPVersion(metadata.DestinationAddresses)
+	return true
+}
+
+func finalizeResolvedAddresses(metadata *adapter.InboundContext, outbound adapter.Outbound) {
+	if !metadata.DestinationAddressesRouteOnly {
+		metadata.DialDestinationAddresses = nil
+		return
+	}
+	if restoreDialDestinationAddresses(metadata) {
+		return
+	}
+	metadata.DialDestinationAddresses = nil
+	metadata.DestinationAddressesRouteOnly = false
+	if !outboundRequiresIP(outbound, metadata) {
+		metadata.DestinationAddresses = nil
+		if metadata.Destination.IsIP() {
+			metadata.IPVersion = resolvedIPVersion([]netip.Addr{metadata.Destination.Addr})
+		} else {
+			metadata.IPVersion = 0
+		}
+	}
 }
 
 func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
@@ -310,7 +402,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	if selectedRule == nil || selectReturn {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, err := resolveOutbound(selectedOutbound, N.NetworkUDP)
+	chain, err := resolveOutbound(selectedOutbound, &metadata)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return conn, err
@@ -480,8 +572,16 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 
 func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R.RuleActionRouteOptions) {
 	if routeOptions.OverrideAddress.IsValid() {
+		metadata.ClearResolvedAddresses()
+		overrideAddr := routeOptions.OverrideAddress.Addr
+		if routeOptions.OverrideAddress.IsIP() {
+			overrideAddr = overrideAddr.Unmap()
+			metadata.IPVersion = resolvedIPVersion([]netip.Addr{overrideAddr})
+		} else {
+			metadata.IPVersion = 0
+		}
 		metadata.Destination = M.Socksaddr{
-			Addr: routeOptions.OverrideAddress.Addr,
+			Addr: overrideAddr,
 			Port: metadata.Destination.Port,
 			Fqdn: routeOptions.OverrideAddress.Fqdn,
 		}
@@ -510,7 +610,7 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 			return continueResult
 		}
 	}
-	chain, err := resolveOutbound(outbound, metadata.Network)
+	chain, err := resolveOutbound(outbound, metadata)
 	if err != nil {
 		return continueResult
 	}
@@ -680,9 +780,6 @@ match:
 			// TODO: add nat
 			if (routeOptions.OverrideAddress.IsValid() || routeOptions.OverridePort > 0) && !metadata.RouteOriginalDestination.IsValid() {
 				metadata.RouteOriginalDestination = metadata.Destination
-			}
-			if routeOptions.OverrideAddress.IsValid() {
-				metadata.DestinationAddresses = nil
 			}
 			applyRouteOptionsOverride(metadata, routeOptions)
 			if routeOptions.NetworkStrategy != nil {
@@ -988,6 +1085,7 @@ func (r *Router) actionSniff(
 func (r *Router) actionSniffOverrideDestination(ctx context.Context, metadata *adapter.InboundContext, inputConn net.Conn, inputPacketConn N.PacketConn, preMatch bool) {
 	if inputConn != nil {
 		if !metadata.Destination.IsDomain() && M.IsDomainName(metadata.SniffHost) {
+			metadata.ClearResolvedAddresses()
 			metadata.Destination = M.Socksaddr{
 				Fqdn: metadata.SniffHost,
 				Port: metadata.Destination.Port,
@@ -996,6 +1094,7 @@ func (r *Router) actionSniffOverrideDestination(ctx context.Context, metadata *a
 		}
 	} else if inputPacketConn != nil || preMatch {
 		if !metadata.Destination.IsDomain() && M.IsDomainName(metadata.SniffHost) {
+			metadata.ClearResolvedAddresses()
 			metadata.OriginDestination = metadata.Destination
 			metadata.Destination = M.Socksaddr{
 				Fqdn: metadata.SniffHost,
@@ -1029,8 +1128,12 @@ func (r *Router) actionResolve(ctx context.Context, metadata *adapter.InboundCon
 		if err != nil {
 			return err
 		}
-		metadata.DestinationAddresses = addresses
-		r.logger.DebugContext(ctx, "resolved [", strings.Join(F.MapToString(metadata.DestinationAddresses), " "), "]")
+		applyResolvedAddresses(metadata, addresses, action.RouteOnly)
+		if action.RouteOnly {
+			r.logger.DebugContext(ctx, "resolved [", strings.Join(F.MapToString(metadata.DestinationAddresses), " "), "] for route only")
+		} else {
+			r.logger.DebugContext(ctx, "resolved [", strings.Join(F.MapToString(metadata.DestinationAddresses), " "), "]")
+		}
 	}
 	return nil
 }
