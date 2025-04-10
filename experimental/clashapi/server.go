@@ -3,6 +3,7 @@ package clashapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net"
@@ -56,11 +57,18 @@ type Server struct {
 	clashMode      *clashmode.Manager
 	logDebug       bool
 
-	externalController       bool
-	externalUI               string
-	externalUIDownloadURL    string
-	externalUIDownloadDetour string
-	externalUIAccess         sync.Mutex
+	externalController        bool
+	externalUI                string
+	externalUIDownloadURL     string
+	externalUIDownloadURLHash [32]byte
+	externalUIDownloadDetour  string
+	externalUIUpdateInterval  time.Duration
+	cacheFile                 adapter.CacheFile
+	lastEtag                  string
+	lastUpdated               time.Time
+	updateAccess              sync.Mutex
+	updateCancel              context.CancelFunc
+	updateDone                chan struct{}
 }
 
 func NewServer(ctx context.Context, logFactory log.ObservableFactory, options option.ClashAPIOptions) (adapter.LifecycleService, error) {
@@ -77,6 +85,14 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		return nil, E.New("missing clash mode manager")
 	}
 	chiRouter := chi.NewRouter()
+	updateInterval := max(time.Duration(options.ExternalUIUpdateInterval), 0)
+	if updateInterval > 0 && updateInterval < time.Hour {
+		updateInterval = time.Hour
+	}
+	downloadURL := options.ExternalUIDownloadURL
+	if downloadURL == "" {
+		downloadURL = defaultExternalUIDownloadURL
+	}
 	s := &Server{
 		ctx:       ctx,
 		network:   service.FromContext[adapter.NetworkManager](ctx),
@@ -88,13 +104,16 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 			Addr:    options.ExternalController,
 			Handler: chiRouter,
 		},
-		trafficManager:           trafficManager,
-		urlTestHistory:           urlTestHistory,
-		clashMode:                clashMode,
-		logDebug:                 logFactory.Level() >= log.LevelDebug,
-		externalController:       options.ExternalController != "",
-		externalUIDownloadURL:    options.ExternalUIDownloadURL,
-		externalUIDownloadDetour: options.ExternalUIDownloadDetour,
+		trafficManager:            trafficManager,
+		urlTestHistory:            urlTestHistory,
+		clashMode:                 clashMode,
+		logDebug:                  logFactory.Level() >= log.LevelDebug,
+		externalController:        options.ExternalController != "",
+		externalUIDownloadURL:     downloadURL,
+		externalUIDownloadURLHash: sha256.Sum256([]byte(downloadURL)),
+		externalUIDownloadDetour:  options.ExternalUIDownloadDetour,
+		externalUIUpdateInterval:  updateInterval,
+		cacheFile:                 service.FromContext[adapter.CacheFile](ctx),
 	}
 	//goland:noinspection GoDeprecation
 	//nolint:staticcheck
@@ -155,7 +174,25 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return nil
 	}
 	if s.externalController {
-		s.checkAndDownloadExternalUI(scope.Context())
+		s.ctx, s.updateCancel = context.WithCancel(s.ctx)
+		scope.Add(s.closeUpdate)
+		var forceUpdate bool
+		if s.externalUI != "" && s.cacheFile != nil {
+			if savedExternalUI := s.cacheFile.LoadExternalUI("ExternalUI"); savedExternalUI != nil {
+				if !externalUICacheMatchesURL(savedExternalUI, s.externalUIDownloadURLHash) {
+					s.logger.Info("cached external UI was downloaded from another URL, will refetch")
+					forceUpdate = true
+				} else {
+					s.lastUpdated = savedExternalUI.LastUpdated
+					s.lastEtag = savedExternalUI.LastEtag
+				}
+			}
+		}
+		_ = s.checkAndDownloadExternalUI(scope.Context(), forceUpdate)
+		if s.externalUI != "" && s.externalUIUpdateInterval > 0 {
+			s.updateDone = make(chan struct{})
+			go s.loopUpdate()
+		}
 		var (
 			listener net.Listener
 			err      error
@@ -196,6 +233,40 @@ func webSocketOrigin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func externalUICacheMatchesURL(savedExternalUI *adapter.SavedBinary, downloadURLHash [32]byte) bool {
+	return len(savedExternalUI.URLHash) == 0 || bytes.Equal(savedExternalUI.URLHash, downloadURLHash[:])
+}
+
+func (s *Server) loopUpdate() {
+	defer close(s.updateDone)
+	ticker := time.NewTicker(s.externalUIUpdateInterval)
+	defer ticker.Stop()
+	s.updateAccess.Lock()
+	due := time.Since(s.lastUpdated) > s.externalUIUpdateInterval
+	s.updateAccess.Unlock()
+	if due {
+		_ = s.checkAndDownloadExternalUI(s.ctx, true)
+	}
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			_ = s.checkAndDownloadExternalUI(s.ctx, true)
+		}
+	}
+}
+
+func (s *Server) closeUpdate() error {
+	if s.updateCancel != nil {
+		s.updateCancel()
+	}
+	if s.updateDone != nil {
+		<-s.updateDone
+	}
+	return nil
 }
 
 func authentication(serverSecret string) func(next http.Handler) http.Handler {
