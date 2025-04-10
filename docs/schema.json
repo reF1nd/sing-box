@@ -665,6 +665,9 @@
         "external_ui_download_detour": {
           "$ref": "#/$defs/OutboundReference"
         },
+        "external_ui_update_interval": {
+          "$ref": "#/$defs/Duration"
+        },
         "secret": {
           "type": "string"
         },
