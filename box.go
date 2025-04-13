@@ -489,7 +489,7 @@ func New(options Options) (*Box, error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
-	return &Box{
+	instance := &Box{
 		network:             networkManager,
 		inbound:             inboundManager,
 		outbound:            outboundManager,
@@ -509,7 +509,9 @@ func New(options Options) (*Box, error) {
 		runtimeServices:     runtimeServices,
 		ntpService:          ntpService,
 		scope:               adapter.NewScope(ctx, logFactory.Logger()),
-	}, nil
+	}
+	service.MustRegister[adapter.BoxCloser](ctx, instance)
+	return instance, nil
 }
 
 func (s *Box) PreStart() error {
