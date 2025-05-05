@@ -235,7 +235,7 @@ func (t *Endpoint) newResolverTransport(resolver *tailscale.Resolver) (*resolver
 				return nil, err
 			}
 		}
-		dnsTransport = transport.NewHTTPSRaw(transportAdapter, t.logger, resolver, resolver.URL, http.Header{}, resolver.Server, tlsConfig)
+		dnsTransport = transport.NewHTTPSRaw(transportAdapter, t.logger, resolver, resolver.URL, http.MethodPost, http.Header{}, resolver.Server, tlsConfig)
 	} else {
 		dnsTransport = transport.NewUDPRaw(t.logger, transportAdapter, resolver, resolver.Server)
 	}
