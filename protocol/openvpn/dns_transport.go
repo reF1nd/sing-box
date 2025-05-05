@@ -273,7 +273,7 @@ func (t *DNSTransport) createResolver(server ovpntransport.DNSServer, address ne
 		return nil, err
 	}
 	destination := &url.URL{Scheme: "https", Host: badhttp.FormatHostPort(serverName, port, 443), Path: "/dns-query"}
-	return dnsTransport.NewHTTPSRaw(t.TransportAdapter, t.logger, t.dialer, destination, http.Header{}, M.SocksaddrFrom(address.Addr(), port), tlsConfig), nil
+	return dnsTransport.NewHTTPSRaw(t.TransportAdapter, t.logger, t.dialer, destination, http.MethodPost, http.Header{}, M.SocksaddrFrom(address.Addr(), port), tlsConfig), nil
 }
 
 func (t *DNSTransport) References() ([]string, []string) {
