@@ -184,7 +184,12 @@ func resolveOutbound(outbound adapter.Outbound, metadata *adapter.InboundContext
 		if !isGroup {
 			break
 		}
-		outbound = group.Selected(network)
+		if connectionGroup, ok := group.(adapter.ConnectionOutboundGroup); ok {
+			selectionMetadata := selectionMetadataForGroup(metadata)
+			outbound = connectionGroup.SelectConnection(&selectionMetadata)
+		} else {
+			outbound = group.Selected(network)
+		}
 		if outbound == nil {
 			return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", group.Tag())
 		}
@@ -195,6 +200,16 @@ func resolveOutbound(outbound adapter.Outbound, metadata *adapter.InboundContext
 	}
 	finalizeResolvedAddresses(metadata, outbound)
 	return chain, nil
+}
+
+func selectionMetadataForGroup(metadata *adapter.InboundContext) adapter.InboundContext {
+	selectionMetadata := *metadata
+	if selectionMetadata.DestinationAddressesRouteOnly {
+		if !restoreDialDestinationAddresses(&selectionMetadata) {
+			selectionMetadata.ClearResolvedAddresses()
+		}
+	}
+	return selectionMetadata
 }
 
 func outboundRequiresIP(outbound adapter.Outbound, metadata *adapter.InboundContext) bool {
@@ -720,7 +735,8 @@ func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbou
 	}
 	if preMatchGroup, isPreMatchGroup := outbound.(adapter.PreMatchOutboundGroup); isPreMatchGroup {
 		var selectedChain []adapter.Outbound
-		selected, action := preMatchGroup.SelectPreMatchOutbound(metadata, func(selectedOutbound adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction) {
+		selectionMetadata := selectionMetadataForGroup(metadata)
+		selected, action := preMatchGroup.SelectPreMatchOutbound(&selectionMetadata, func(selectedOutbound adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction) {
 			chain, action := r.selectPreMatchOutbound(metadata, selectedOutbound, depth+1)
 			if len(chain) == 0 {
 				return nil, action
@@ -749,6 +765,9 @@ func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbou
 	}
 	flowAction := flowOutbound.PreMatchFlow(metadata.Network, metadata.Destination.Addr)
 	if flowAction == adapter.PreMatchContinue {
+		return nil, adapter.PreMatchContinue
+	}
+	if flowAction == adapter.PreMatchFlow && metadata.Destination.IsDomain() && !metadata.FakeIP && !metadata.DestOverride {
 		return nil, adapter.PreMatchContinue
 	}
 	return []adapter.Outbound{outbound}, flowAction
