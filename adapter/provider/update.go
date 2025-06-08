@@ -59,6 +59,8 @@ func (a *Adapter) UpdateNodes(outOpts []option.Outbound, epOpts []option.Endpoin
 			if opts.Default.Tag != "" {
 				dependencies = append(dependencies, opts.Default)
 			}
+		case *option.LoadBalanceOutboundOptions:
+			dependencies = append(dependencies, opts.Outbounds...)
 		case *option.URLTestOutboundOptions:
 			dependencies = append(dependencies, opts.Outbounds...)
 		case *option.TailscaleEndpointOptions:
