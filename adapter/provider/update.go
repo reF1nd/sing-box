@@ -694,6 +694,8 @@ func nodeDependencies(options any) []string {
 		if opts.Default != "" {
 			dependencies = append(dependencies, opts.Default)
 		}
+	case *option.LoadBalanceOutboundOptions:
+		dependencies = append(dependencies, opts.Outbounds...)
 	case *option.URLTestOutboundOptions:
 		dependencies = append(dependencies, opts.Outbounds...)
 	}
