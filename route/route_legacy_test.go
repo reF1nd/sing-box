@@ -262,6 +262,10 @@ func (*stubHijackDNSRule) Match(*adapter.InboundContext) bool {
 	return true
 }
 
+func (*stubHijackDNSRule) Disabled() bool {
+	return false
+}
+
 func (*stubHijackDNSRule) Action() adapter.RuleAction {
 	return &R.RuleActionHijackDNS{}
 }

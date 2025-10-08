@@ -28,7 +28,10 @@ import (
 	"github.com/sagernet/sing/service/pause"
 )
 
-var _ adapter.Router = (*Router)(nil)
+var (
+	_ adapter.Router                = (*Router)(nil)
+	_ adapter.RouteRuleStatusSource = (*Router)(nil)
+)
 
 type Router struct {
 	ctx                          context.Context
@@ -42,6 +45,11 @@ type Router struct {
 	network                      adapter.NetworkManager
 	httpClientManager            adapter.HTTPClientManager
 	rules                        []adapter.Rule
+	ruleByUUID                   map[string]adapter.Rule
+	ruleStatusAccess             sync.Mutex
+	ruleStatusClosed             bool
+	ruleStatusNextID             uint64
+	ruleStatusHandlers           map[uint64]func()
 	needFindProcess              bool
 	ruleSetNeedFindProcess       atomic.Bool
 	ruleSetNeedFindProcessAccess sync.Mutex
@@ -77,6 +85,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 		network:           service.FromContext[adapter.NetworkManager](ctx),
 		httpClientManager: service.FromContext[adapter.HTTPClientManager](ctx),
 		rules:             make([]adapter.Rule, 0, len(options.Rules)),
+		ruleByUUID:        make(map[string]adapter.Rule),
 		ruleSetMap:        make(map[string]adapter.RuleSet),
 		needFindProcess:   hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess || C.IsAndroid && platformInterface != nil,
 		needFindNeighbor:  hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
@@ -102,7 +111,10 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
 		if err != nil {
 			return E.Cause(err, "parse rule[", i, "]")
 		}
+		uuid := rule.UUID()
+		R.SetRuleStatusChangeCallback(rule, r.notifyRuleStatusChanged)
 		r.rules = append(r.rules, rule)
+		r.ruleByUUID[uuid] = rule
 	}
 	for i, options := range ruleSets {
 		for _, tag := range options.Tag {
@@ -179,6 +191,13 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
 		r.quicSniffCache = expiringmap.New[quicSniffCacheKey, string](quicSniffCacheTTL)
+		scope.Add(func() error {
+			r.ruleStatusAccess.Lock()
+			r.ruleStatusClosed = true
+			clear(r.ruleStatusHandlers)
+			r.ruleStatusAccess.Unlock()
+			return nil
+		})
 		scope.Add(func() error {
 			r.quicSniffCache.Close()
 			return nil
@@ -395,5 +414,44 @@ func (r *Router) Reload() {
 		case r.reloadChan <- struct{}{}:
 		default:
 		}
+	}
+}
+
+func (r *Router) RegisterRuleStatusCallback(callback func()) func() {
+	if callback == nil {
+		return func() {}
+	}
+	r.ruleStatusAccess.Lock()
+	if r.ruleStatusClosed {
+		r.ruleStatusAccess.Unlock()
+		return func() {}
+	}
+	if r.ruleStatusHandlers == nil {
+		r.ruleStatusHandlers = make(map[uint64]func())
+	}
+	r.ruleStatusNextID++
+	id := r.ruleStatusNextID
+	r.ruleStatusHandlers[id] = callback
+	r.ruleStatusAccess.Unlock()
+	return sync.OnceFunc(func() {
+		r.ruleStatusAccess.Lock()
+		delete(r.ruleStatusHandlers, id)
+		r.ruleStatusAccess.Unlock()
+	})
+}
+
+func (r *Router) notifyRuleStatusChanged() {
+	r.ruleStatusAccess.Lock()
+	if r.ruleStatusClosed || len(r.ruleStatusHandlers) == 0 {
+		r.ruleStatusAccess.Unlock()
+		return
+	}
+	callbacks := make([]func(), 0, len(r.ruleStatusHandlers))
+	for _, callback := range r.ruleStatusHandlers {
+		callbacks = append(callbacks, callback)
+	}
+	r.ruleStatusAccess.Unlock()
+	for _, callback := range callbacks {
+		callback()
 	}
 }
