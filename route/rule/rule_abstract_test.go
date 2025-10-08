@@ -2,6 +2,8 @@ package rule
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +14,25 @@ import (
 	"github.com/stretchr/testify/require"
 	"go4.org/netipx"
 )
+
+func TestAbstractRuleConcurrentChangeStatus(t *testing.T) {
+	var notifications atomic.Int32
+	rule := abstractRule{
+		onStatusChange: func() {
+			notifications.Add(1)
+		},
+	}
+	var waitGroup sync.WaitGroup
+	const toggleCount = 100
+	for range toggleCount {
+		waitGroup.Go(func() {
+			rule.ChangeStatus()
+		})
+	}
+	waitGroup.Wait()
+	require.False(t, rule.Disabled())
+	require.EqualValues(t, toggleCount, notifications.Load())
+}
 
 type fakeRuleSet struct {
 	matched bool
