@@ -270,6 +270,10 @@ func (*stubHijackDNSRule) String() string {
 	return "hijack-dns"
 }
 
+func (*stubHijackDNSRule) Disabled() bool {
+	return false
+}
+
 type hijackDNSPacketTestConn struct {
 	N.PacketConn
 	handshakeErr error
