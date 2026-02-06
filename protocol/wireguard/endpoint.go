@@ -208,12 +208,17 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if mtu == 0 {
 		mtu = 1408
 	}
+	gso := options.System
+	if options.GSO != nil {
+		gso = *options.GSO
+	}
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	ep.network = networkManager
 	ep.deviceOptions = device.Options{
 		Context:         ctx,
 		Logger:          logger,
 		System:          options.System,
+		GSO:             gso,
 		Handler:         ep,
 		UDPTimeout:      udpTimeout,
 		ICMPTimeout:     C.ICMPTimeout,

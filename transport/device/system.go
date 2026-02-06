@@ -125,7 +125,7 @@ func (d *systemDevice) buildTunOptions() tun.Options {
 		// addresses when AutoRoute is set; with InterfaceScope every route stays interface scoped.
 		AutoRoute:            C.IsDarwin && !d.options.InterfaceRoute && len(d.options.Configuration.Routes) > 0,
 		MTU:                  d.options.MTU,
-		GSO:                  true,
+		GSO:                  d.options.GSO,
 		InterfaceScope:       true,
 		DNSMode:              tun.DNSModeDisabled,
 		InterfaceMonitor:     networkManager.InterfaceMonitor(),

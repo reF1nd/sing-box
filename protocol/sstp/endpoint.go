@@ -68,10 +68,15 @@ func newEndpointBase(ctx context.Context, router adapter.Router, logger log.Cont
 		network:   service.FromContext[adapter.NetworkManager](ctx),
 		system:    options.System,
 	}
+	gso := options.System
+	if options.GSO != nil {
+		gso = *options.GSO
+	}
 	e.deviceOptions = &device.Options{
 		Context:             ctx,
 		Logger:              logger,
 		System:              options.System,
+		GSO:                 gso,
 		Handler:             e,
 		UDPTimeout:          udpTimeout,
 		ICMPTimeout:         C.ICMPTimeout,

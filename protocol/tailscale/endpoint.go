@@ -226,10 +226,15 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		acceptDefaultResolvers: true,
 		endpoint:               tailscaleEndpoint,
 	}
+	gso := options.SystemInterface
+	if options.SystemInterfaceGSO != nil {
+		gso = *options.SystemInterfaceGSO
+	}
 	tailscaleEndpoint.deviceOptions = device.Options{
 		Context:             ctx,
 		Logger:              logger,
 		System:              options.SystemInterface,
+		GSO:                 gso,
 		Handler:             tailscaleEndpoint,
 		UDPTimeout:          cmp.Or(time.Duration(options.UDPTimeout), C.UDPTimeout),
 		ICMPTimeout:         C.ICMPTimeout,
