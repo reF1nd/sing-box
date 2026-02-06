@@ -5,6 +5,7 @@ import "github.com/sagernet/sing/common/json/badoption"
 type NetBirdEndpointOptions struct {
 	DialerOptions
 	System          bool                       `json:"system,omitempty"`
+	GSO             *bool                      `json:"gso,omitempty"`
 	Name            string                     `json:"name,omitempty"`
 	MTU             uint32                     `json:"mtu,omitempty"`
 	UDPMapping      UDPNATBehavior             `json:"udp_mapping,omitempty"`
