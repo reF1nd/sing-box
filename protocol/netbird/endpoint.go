@@ -32,6 +32,7 @@ import (
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	singControl "github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -189,28 +190,57 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		exitNode:        options.ExitNode,
 		client:          client,
 	}
-	netbirdEndpoint.deviceOptions = device.Options{
+	netbirdEndpoint.deviceOptions = newDeviceOptions(ctx, logger, netbirdEndpoint, client, networkManager, options, mtu)
+	return netbirdEndpoint, nil
+}
+
+func newDeviceOptions(
+	ctx context.Context,
+	logger log.ContextLogger,
+	handler *Endpoint,
+	client *netbird.Client,
+	networkManager adapter.NetworkManager,
+	options option.NetBirdEndpointOptions,
+	mtu uint32,
+) device.Options {
+	gso := options.System
+	if options.GSO != nil {
+		gso = *options.GSO
+	}
+	var interfaceFinder singControl.InterfaceFinder
+	if networkManager != nil {
+		interfaceFinder = networkManager.InterfaceFinder()
+	}
+	var routeByDestination func(netip.Addr) *tun.OutboundQueue
+	if client != nil {
+		routeByDestination = client.OutboundQueue
+	}
+	var stackFlow func(uint8, netip.AddrPort, netip.AddrPort) bool
+	if handler != nil {
+		stackFlow = handler.isStackFlow
+	}
+	return device.Options{
 		Context:             ctx,
 		Logger:              logger,
 		System:              options.System,
-		Handler:             netbirdEndpoint,
+		GSO:                 gso,
+		Handler:             handler,
 		UDPTimeout:          cmp.Or(time.Duration(options.UDPTimeout), C.UDPTimeout),
 		ICMPTimeout:         C.ICMPTimeout,
 		UDPMapping:          tun.NATMapping(options.UDPMapping),
 		UDPFiltering:        tun.NATFiltering(options.UDPFiltering),
 		UDPNATMax:           options.UDPNATMax,
-		InterfaceFinder:     networkManager.InterfaceFinder(),
+		InterfaceFinder:     interfaceFinder,
 		Name:                options.Name,
 		NamePrefix:          "netbird",
 		MTU:                 mtu,
 		PacketFrontHeadroom: netbird.PacketFrontHeadroom,
 		PacketRearHeadroom:  netbird.PacketRearHeadroom,
-		RouteByDestination:  client.OutboundQueue,
-		StackFlow:           netbirdEndpoint.isStackFlow,
+		RouteByDestination:  routeByDestination,
+		StackFlow:           stackFlow,
 		InterfaceRoute:      true,
 		Configuration:       device.Configuration{MTU: mtu},
 	}
-	return netbirdEndpoint, nil
 }
 
 func (e *Endpoint) References() ([]string, []string) {
