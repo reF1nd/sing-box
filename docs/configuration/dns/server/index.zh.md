@@ -50,6 +50,7 @@ DNS 服务器的类型。
 | `openvpn`       | [OpenVPN](./openvpn/)         |
 | `ikev2`         | [IKEv2](./ikev2/)             |
 | `resolved`      | [Resolved](./resolved/)   |
+| `group`         | [Group](./group/)         |
 
 #### tag
 

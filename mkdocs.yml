@@ -105,6 +105,7 @@ nav:
               - OpenVPN: configuration/dns/server/openvpn.md
               - IKEv2: configuration/dns/server/ikev2.md
               - Resolved: configuration/dns/server/resolved.md
+              - Group: configuration/dns/server/group.md
           - DNS Rule: configuration/dns/rule.md
           - DNS Rule Action: configuration/dns/rule_action.md
           - FakeIP: configuration/dns/fakeip.md

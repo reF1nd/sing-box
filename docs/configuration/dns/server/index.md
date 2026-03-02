@@ -50,6 +50,7 @@ The type of the DNS server.
 | `openvpn`       | [OpenVPN](./openvpn/)         |
 | `ikev2`         | [IKEv2](./ikev2/)             |
 | `resolved`      | [Resolved](./resolved/)   |
+| `group`         | [Group](./group/)         |
 
 #### tag
 
