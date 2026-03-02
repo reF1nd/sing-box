@@ -33,6 +33,7 @@ const (
 	DNSTypeSSTP        = "sstp"
 	DNSTypeOpenConnect = "openconnect"
 	DNSTypeOpenVPN     = "openvpn"
+	DNSTypeGroup       = "group"
 )
 
 const (
