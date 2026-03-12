@@ -47,11 +47,16 @@ type ServerEndpoint struct {
 	serverOptions  ikev2.ServerOptions
 	server         *ikev2.Server
 	device         device.Device
-	localAddresses []netip.Prefix
-	started        atomic.Bool
+	localAddresses       []netip.Prefix
+	started              atomic.Bool
+	innerDNSQueryOptions adapter.DNSQueryOptions
 }
 
 func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.IKEv2ServerEndpointOptions) (adapter.Endpoint, error) {
+	innerDNSQueryOptions, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
+	if err != nil {
+		return nil, E.Cause(err, "inner domain resolver")
+	}
 	loopContext, cancelLoop := context.WithCancel(ctx)
 	serverEndpoint := &ServerEndpoint{
 		endpointBase: endpointBase{
@@ -64,8 +69,9 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		ctx:            ctx,
 		cancelLoop:     cancelLoop,
 		options:        options,
-		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
-		localAddresses: options.Address,
+		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
+		localAddresses:       options.Address,
+		innerDNSQueryOptions: innerDNSQueryOptions,
 	}
 	success := false
 	defer func() {
@@ -375,7 +381,7 @@ func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destin
 		return nil, E.New("endpoint is not ready yet")
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, s.innerDNSQueryOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -393,7 +399,7 @@ func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 		return nil, netip.Addr{}, E.New("endpoint is not ready yet")
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, s.innerDNSQueryOptions)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}

@@ -46,9 +46,10 @@ type ClientEndpoint struct {
 	ctx                 context.Context
 	loopContext         context.Context
 	cancelLoop          context.CancelFunc
-	dnsRouter           adapter.DNSRouter
-	queryOptions        adapter.DNSQueryOptions
-	server              string
+	dnsRouter            adapter.DNSRouter
+	queryOptions         adapter.DNSQueryOptions
+	innerDNSQueryOptions adapter.DNSQueryOptions
+	server               string
 	client              *ikev2.Client
 	deviceOptions       *device.Options
 	device              device.Device
@@ -69,6 +70,10 @@ type clientState struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.IKEv2ClientEndpointOptions) (adapter.Endpoint, error) {
+	innerDNSQueryOptions, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
+	if err != nil {
+		return nil, E.Cause(err, "inner domain resolver")
+	}
 	loopContext, cancelLoop := context.WithCancel(ctx)
 	clientEndpoint := &ClientEndpoint{
 		endpointBase: endpointBase{
@@ -81,8 +86,9 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		ctx:         ctx,
 		loopContext: loopContext,
 		cancelLoop:  cancelLoop,
-		dnsRouter:   service.FromContext[adapter.DNSRouter](ctx),
-		server:      options.Server,
+		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
+		innerDNSQueryOptions: innerDNSQueryOptions,
+		server:               options.Server,
 		onDemand:    options.OnDemand,
 	}
 	clientEndpoint.state.Store(new(clientState))
@@ -509,7 +515,7 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 		return nil, readyErr
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := c.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := c.dnsRouter.Lookup(ctx, destination.Fqdn, c.innerDNSQueryOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -528,7 +534,7 @@ func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 		return nil, netip.Addr{}, readyErr
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := c.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := c.dnsRouter.Lookup(ctx, destination.Fqdn, c.innerDNSQueryOptions)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
