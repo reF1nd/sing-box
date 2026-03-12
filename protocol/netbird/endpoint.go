@@ -47,11 +47,11 @@ var (
 	_ adapter.OutboundWithPreferredRoutes         = (*Endpoint)(nil)
 	_ adapter.OutboundWithPreferredDomainStrategy = (*Endpoint)(nil)
 	_ adapter.InterfaceUpdateListener             = (*Endpoint)(nil)
-	_ adapter.Referrer                    = (*Endpoint)(nil)
-	_ adapter.OutboundWithMultiplex       = (*Endpoint)(nil)
-	_ adapter.OnDemandEndpoint            = (*Endpoint)(nil)
-	_ dialer.PacketDialerWithDestination  = (*Endpoint)(nil)
-	_ tun.Port                            = (*Endpoint)(nil)
+	_ adapter.Referrer                            = (*Endpoint)(nil)
+	_ adapter.OutboundWithMultiplex               = (*Endpoint)(nil)
+	_ adapter.OnDemandEndpoint                    = (*Endpoint)(nil)
+	_ dialer.PacketDialerWithDestination          = (*Endpoint)(nil)
+	_ tun.Port                                    = (*Endpoint)(nil)
 )
 
 func RegisterEndpoint(registry *endpoint.Registry) {
@@ -60,24 +60,26 @@ func RegisterEndpoint(registry *endpoint.Registry) {
 
 type Endpoint struct {
 	endpoint.Adapter
-	ctx             context.Context
-	router          adapter.Router
-	logger          logger.ContextLogger
-	dnsRouter       adapter.DNSRouter
-	network         adapter.NetworkManager
-	controlDetour   string
-	domainResolver  *option.DomainResolveOptions
-	controlDialer   N.Dialer
-	relayDialer     *option.DialerOptions
-	wireGuardDialer *option.DialerOptions
-	stateDirectory  string
-	systemInterface bool
-	onDemand        bool
-	exitNode        string
-	client          *netbird.Client
-	deviceOptions   device.Options
-	device          device.Device
-	started         atomic.Bool
+	ctx                  context.Context
+	router               adapter.Router
+	logger               logger.ContextLogger
+	dnsRouter            adapter.DNSRouter
+	network              adapter.NetworkManager
+	controlDetour        string
+	domainResolver       *option.DomainResolveOptions
+	innerDomainResolver  *option.DomainResolveOptions
+	innerDNSQueryOptions adapter.DNSQueryOptions
+	controlDialer        N.Dialer
+	relayDialer          *option.DialerOptions
+	wireGuardDialer      *option.DialerOptions
+	stateDirectory       string
+	systemInterface      bool
+	onDemand             bool
+	exitNode             string
+	client               *netbird.Client
+	deviceOptions        device.Options
+	device               device.Device
+	started              atomic.Bool
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NetBirdEndpointOptions) (adapter.Endpoint, error) {
@@ -181,24 +183,30 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 			dependencies = append(dependencies, dialOptions.Detour.Tag)
 		}
 	}
+	innerDNSQueryOptions, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
+	if err != nil {
+		return nil, E.Cause(err, "inner domain resolver")
+	}
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	netbirdEndpoint := &Endpoint{
-		Adapter:         endpoint.NewAdapter(C.TypeNetBird, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, common.Uniq(dependencies)),
-		ctx:             ctx,
-		router:          router,
-		logger:          logger,
-		dnsRouter:       service.FromContext[adapter.DNSRouter](ctx),
-		network:         networkManager,
-		controlDetour:   options.Detour.Tag,
-		domainResolver:  options.DomainResolver,
-		controlDialer:   controlDialer,
-		relayDialer:     options.RelayDialer,
-		wireGuardDialer: options.WireGuardDialer,
-		stateDirectory:  stateDirectory,
-		systemInterface: options.System,
-		onDemand:        options.OnDemand,
-		exitNode:        options.ExitNode,
-		client:          client,
+		Adapter:              endpoint.NewAdapter(C.TypeNetBird, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, common.Uniq(dependencies)),
+		ctx:                  ctx,
+		router:               router,
+		logger:               logger,
+		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
+		network:              networkManager,
+		controlDetour:        options.Detour.Tag,
+		domainResolver:       options.DomainResolver,
+		innerDomainResolver:  options.InnerDomainResolver,
+		innerDNSQueryOptions: innerDNSQueryOptions,
+		controlDialer:        controlDialer,
+		relayDialer:          options.RelayDialer,
+		wireGuardDialer:      options.WireGuardDialer,
+		stateDirectory:       stateDirectory,
+		systemInterface:      options.System,
+		onDemand:             options.OnDemand,
+		exitNode:             options.ExitNode,
+		client:               client,
 	}
 	netbirdEndpoint.deviceOptions = newDeviceOptions(ctx, logger, netbirdEndpoint, client, networkManager, options, mtu)
 	return netbirdEndpoint, nil
@@ -261,6 +269,9 @@ func (e *Endpoint) References() ([]string, []string) {
 	}
 	if e.domainResolver != nil && e.domainResolver.Server != "" {
 		dnsServers = append(dnsServers, e.domainResolver.Server)
+	}
+	if e.innerDomainResolver != nil && e.innerDomainResolver.Server != "" {
+		dnsServers = append(dnsServers, e.innerDomainResolver.Server)
 	}
 	for _, options := range []*option.DialerOptions{e.relayDialer, e.wireGuardDialer} {
 		if options == nil {
@@ -353,7 +364,7 @@ func (e *Endpoint) exchangePeerDNS(ctx context.Context, query *mDNS.Msg) (*mDNS.
 }
 
 func (e *Endpoint) lookup(ctx context.Context, domain string) ([]netip.Addr, error) {
-	return e.dnsRouter.Lookup(ctx, domain, adapter.DNSQueryOptions{})
+	return e.dnsRouter.Lookup(ctx, domain, e.innerDNSQueryOptions)
 }
 
 func (e *Endpoint) MultiplexEnabled() bool {

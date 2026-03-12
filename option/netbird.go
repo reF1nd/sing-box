@@ -4,7 +4,8 @@ import "github.com/sagernet/sing/common/json/badoption"
 
 type NetBirdEndpointOptions struct {
 	DialerOptions
-	System          bool                       `json:"system,omitempty"`
+	InnerDomainResolver *DomainResolveOptions      `json:"inner_domain_resolver,omitempty"`
+	System              bool                       `json:"system,omitempty"`
 	GSO             *bool                      `json:"gso,omitempty"`
 	Name            string                     `json:"name,omitempty"`
 	MTU             uint32                     `json:"mtu,omitempty"`
@@ -24,6 +25,10 @@ type NetBirdEndpointOptions struct {
 	WireGuardDialer *DialerOptions             `json:"wireguard_dialer,omitempty"`
 	UDPTimeout      badoption.Duration         `json:"udp_timeout,omitempty"`
 	OnDemand        bool                       `json:"on_demand,omitempty"`
+}
+
+func (o *NetBirdEndpointOptions) TakeInnerDomainResolverOptions() *DomainResolveOptions {
+	return o.InnerDomainResolver
 }
 
 type NetBirdDNSServerOptions struct {

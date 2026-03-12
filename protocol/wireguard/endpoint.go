@@ -78,8 +78,9 @@ type Endpoint struct {
 	pauseCallback  *list.Element[pause.Callback]
 	stateAccess    sync.Mutex
 	active         bool
-	bindAccess     sync.Mutex
-	started        atomic.Bool
+	bindAccess           sync.Mutex
+	started              atomic.Bool
+	innerDNSQueryOptions adapter.DNSQueryOptions
 }
 
 type peerConfig struct {
@@ -233,6 +234,13 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 			Address: options.Address,
 			Routes:  allowedIPSet.Prefixes(),
 		},
+	}
+	if options.InnerDomainResolver != nil {
+		innerDNSOpts, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
+		if err != nil {
+			return nil, E.Cause(err, "inner domain resolver")
+		}
+		ep.innerDNSQueryOptions = innerDNSOpts
 	}
 	return ep, nil
 }
@@ -656,7 +664,7 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 		return nil, endpoint.ErrSuspended
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, w.innerDNSQueryOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -676,7 +684,7 @@ func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination 
 		return nil, netip.Addr{}, endpoint.ErrSuspended
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, w.innerDNSQueryOptions)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
