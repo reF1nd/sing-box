@@ -31,7 +31,7 @@ func (t *Endpoint) DeriveOutbound(parameters json.RawMessage) (adapter.Outbound,
 	}
 	tag := t.Tag() + "[exit_node=" + options.ExitNode + "]"
 	exitDialer := t.client.NewExitNodeDialer(options.ExitNode)
-	return device.NewPeerOutbound(t.ctx, t, tag, func(ctx context.Context) (N.Dialer, error) {
+	return device.NewPeerOutbound(t.ctx, t, tag, t.innerDNSQueryOptions, func(ctx context.Context) (N.Dialer, error) {
 		if !t.started.Load() {
 			return nil, tailscale.ErrNotReady
 		}

@@ -307,7 +307,7 @@ func TestResolveRouteOnlySequentialAndDialRestore(t *testing.T) {
 	t.Run("derived_peer_outbound_discards_route_only_addresses", func(t *testing.T) {
 		ctx := service.ContextWith[log.Factory](t.Context(), log.NewNOPFactory())
 		base := &routeOnlyTestOutbound{tag: "wg", networks: []string{N.NetworkTCP, N.NetworkUDP}}
-		peerOut := device.NewPeerOutbound(ctx, base, "wg[peer=second]", nil)
+		peerOut := device.NewPeerOutbound(ctx, base, "wg[peer=second]", adapter.DNSQueryOptions{}, nil)
 		metadata := adapter.InboundContext{
 			Network:     N.NetworkUDP,
 			Destination: M.ParseSocksaddr("example.com:443"),

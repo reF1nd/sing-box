@@ -90,7 +90,10 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		server:   options.Server,
 		onDemand: options.OnDemand,
 	}
-	c.endpointBase = newEndpointBase(ctx, router, logger, identity, c, options.SSTPEndpointOptions, time.Duration(options.UDPTimeout))
+	c.endpointBase, err = newEndpointBase(ctx, router, logger, identity, c, options.SSTPEndpointOptions, time.Duration(options.UDPTimeout))
+	if err != nil {
+		return nil, err
+	}
 	clientOptions := sstp.ClientOptions{
 		Context:                ctx,
 		Logger:                 logger,

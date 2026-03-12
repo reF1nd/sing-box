@@ -41,7 +41,7 @@ func (w *Endpoint) DeriveOutbound(parameters json.RawMessage) (adapter.Outbound,
 			return w, nil
 		}
 		tag := w.Tag() + "[peer=" + peer.tag + "]"
-		return device.NewPeerOutbound(w.ctx, w, tag, peer.stack.prepare), nil
+		return device.NewPeerOutbound(w.ctx, w, tag, w.innerDNSQueryOptions, peer.stack.prepare), nil
 	}
 	return nil, E.New("WireGuard peer not found: ", options.Peer)
 }

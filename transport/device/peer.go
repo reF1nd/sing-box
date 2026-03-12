@@ -18,17 +18,19 @@ import (
 
 type peerOutbound struct {
 	outbound.Adapter
-	logger    log.ContextLogger
-	dnsRouter adapter.DNSRouter
-	prepare   func(context.Context) (N.Dialer, error)
+	logger       log.ContextLogger
+	dnsRouter    adapter.DNSRouter
+	queryOptions adapter.DNSQueryOptions
+	prepare      func(context.Context) (N.Dialer, error)
 }
 
-func NewPeerOutbound(ctx context.Context, base adapter.Outbound, tag string, prepare func(context.Context) (N.Dialer, error)) adapter.Outbound {
+func NewPeerOutbound(ctx context.Context, base adapter.Outbound, tag string, queryOptions adapter.DNSQueryOptions, prepare func(context.Context) (N.Dialer, error)) adapter.Outbound {
 	return &peerOutbound{
-		Adapter:   outbound.NewAdapter(base.Type(), tag, []string{N.NetworkTCP, N.NetworkUDP}, []string{base.Tag()}),
-		logger:    service.FromContext[log.Factory](ctx).NewLogger("outbound/" + base.Type() + "[" + tag + "]"),
-		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
-		prepare:   prepare,
+		Adapter:      outbound.NewAdapter(base.Type(), tag, []string{N.NetworkTCP, N.NetworkUDP}, []string{base.Tag()}),
+		logger:       service.FromContext[log.Factory](ctx).NewLogger("outbound/" + base.Type() + "[" + tag + "]"),
+		dnsRouter:    service.FromContext[adapter.DNSRouter](ctx),
+		queryOptions: queryOptions,
+		prepare:      prepare,
 	}
 }
 
@@ -48,7 +50,7 @@ func (o *peerOutbound) DialContext(ctx context.Context, network string, destinat
 		return nil, err
 	}
 	if destination.IsDomain() {
-		addresses, err := o.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		addresses, err := o.dnsRouter.Lookup(ctx, destination.Fqdn, o.queryOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -70,7 +72,7 @@ func (o *peerOutbound) ListenPacketWithDestination(ctx context.Context, destinat
 	address := destination.Addr
 	if destination.IsDomain() {
 		var addresses []netip.Addr
-		addresses, err = o.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		addresses, err = o.dnsRouter.Lookup(ctx, destination.Fqdn, o.queryOptions)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
