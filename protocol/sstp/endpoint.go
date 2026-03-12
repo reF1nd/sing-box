@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -43,30 +44,36 @@ type packetTunnel interface {
 
 type endpointBase struct {
 	endpoint.Adapter
-	ctx           context.Context
-	router        adapter.Router
-	dnsRouter     adapter.DNSRouter
-	logger        log.ContextLogger
-	network       adapter.NetworkManager
-	system        bool
-	deviceOptions *device.Options
-	device        device.Device
-	handler       endpointHandler
+	ctx                  context.Context
+	router               adapter.Router
+	dnsRouter            adapter.DNSRouter
+	innerDNSQueryOptions adapter.DNSQueryOptions
+	logger               log.ContextLogger
+	network              adapter.NetworkManager
+	system               bool
+	deviceOptions        *device.Options
+	device               device.Device
+	handler              endpointHandler
 }
 
-func newEndpointBase(ctx context.Context, router adapter.Router, logger log.ContextLogger, identity endpoint.Adapter, handler endpointHandler, options option.SSTPEndpointOptions, udpTimeout time.Duration) *endpointBase {
+func newEndpointBase(ctx context.Context, router adapter.Router, logger log.ContextLogger, identity endpoint.Adapter, handler endpointHandler, options option.SSTPEndpointOptions, udpTimeout time.Duration) (*endpointBase, error) {
+	innerDNSQueryOptions, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
+	if err != nil {
+		return nil, err
+	}
 	if udpTimeout == 0 {
 		udpTimeout = C.UDPTimeout
 	}
 	e := &endpointBase{
-		Adapter:   identity,
-		handler:   handler,
-		ctx:       ctx,
-		router:    router,
-		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
-		logger:    logger,
-		network:   service.FromContext[adapter.NetworkManager](ctx),
-		system:    options.System,
+		Adapter:              identity,
+		handler:              handler,
+		ctx:                  ctx,
+		router:               router,
+		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
+		innerDNSQueryOptions: innerDNSQueryOptions,
+		logger:               logger,
+		network:              service.FromContext[adapter.NetworkManager](ctx),
+		system:               options.System,
 	}
 	gso := options.System
 	if options.GSO != nil {
@@ -88,7 +95,7 @@ func newEndpointBase(ctx context.Context, router adapter.Router, logger log.Cont
 		NamePrefix:          "sstp",
 		PacketFrontHeadroom: sstp.PacketHeadroom,
 	}
-	return e
+	return e, nil
 }
 
 func (e *endpointBase) initializeDevice(scope *adapter.Scope, writer device.PacketWriter) error {
@@ -213,7 +220,7 @@ func (e *endpointBase) prepareDestination(ctx context.Context, destination M.Soc
 		return nil, nil, err
 	}
 	if destination.IsDomain() {
-		addresses, err := e.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		addresses, err := e.dnsRouter.Lookup(ctx, destination.Fqdn, e.innerDNSQueryOptions)
 		return dialer, addresses, err
 	}
 	return dialer, nil, nil
