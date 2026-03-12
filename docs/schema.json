@@ -3700,6 +3700,9 @@
               "minimum": 0,
               "maximum": 65535
             },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
+            },
             "system": {
               "type": "boolean"
             },
@@ -3947,6 +3950,9 @@
             },
             "proxy_protocol_accept_no_header": {
               "type": "boolean"
+            },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
             },
             "system": {
               "type": "boolean"
@@ -4279,6 +4285,9 @@
               "minimum": 0,
               "maximum": 65535
             },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
+            },
             "system": {
               "type": "boolean"
             },
@@ -4503,6 +4512,9 @@
             },
             "proxy_protocol_accept_no_header": {
               "type": "boolean"
+            },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
             },
             "system": {
               "type": "boolean"
@@ -4752,6 +4764,9 @@
             "fallback_delay": {
               "$ref": "#/$defs/Duration"
             },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
+            },
             "system": {
               "type": "boolean"
             },
@@ -4956,6 +4971,9 @@
             },
             "fallback_delay": {
               "$ref": "#/$defs/Duration"
+            },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
             },
             "system": {
               "type": "boolean"
@@ -5246,6 +5264,9 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 65535
+            },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
             },
             "system": {
               "type": "boolean"
@@ -5612,6 +5633,9 @@
             "proxy_protocol_accept_no_header": {
               "type": "boolean"
             },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
+            },
             "system": {
               "type": "boolean"
             },
@@ -5921,6 +5945,9 @@
               "minimum": 0,
               "maximum": 65535
             },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
+            },
             "system": {
               "type": "boolean"
             },
@@ -6093,6 +6120,9 @@
             },
             "proxy_protocol_accept_no_header": {
               "type": "boolean"
+            },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
             },
             "system": {
               "type": "boolean"
@@ -6356,6 +6386,9 @@
             },
             "fallback_delay": {
               "$ref": "#/$defs/Duration"
+            },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
             },
             "state_directory": {
               "type": "string"
@@ -6631,6 +6664,9 @@
             },
             "on_demand": {
               "type": "boolean"
+            },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
             },
             "detour": {
               "$ref": "#/$defs/OutboundReference"
@@ -15314,6 +15350,9 @@
                   "additionalProperties": false
                 }
               ]
+            },
+            "inner_domain_resolver": {
+              "$ref": "#/$defs/DomainResolver"
             }
           },
           "required": [

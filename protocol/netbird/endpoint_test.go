@@ -3,6 +3,8 @@
 package netbird
 
 import (
+	"context"
+	"net/netip"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -15,6 +17,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 
+	mDNS "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
 
@@ -95,4 +98,56 @@ func TestNetBirdPreferredDomainStrategyAndNilGuard(t *testing.T) {
 	require.True(t, matchNetBirdPreferredDomain(snap, sameMeta, "corp.example.com", C.DomainMatchStrategySniffHostOnly))
 	// Direct DNS preferred match always works under any strategy, even with nil metadata.
 	require.True(t, matchNetBirdPreferredDomain(snap, nil, "peer.netbird.cloud", C.DomainMatchStrategySniffHostOnly))
+}
+
+type recordingNetBirdDNSRouter struct {
+	adapter.DNSRouter
+	lastLookupOpts   adapter.DNSQueryOptions
+	lastExchangeOpts adapter.DNSQueryOptions
+}
+
+func (r *recordingNetBirdDNSRouter) Lookup(_ context.Context, _ string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	r.lastLookupOpts = options
+	return []netip.Addr{netip.MustParseAddr("198.51.100.7")}, nil
+}
+
+func (r *recordingNetBirdDNSRouter) Exchange(_ context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, error) {
+	r.lastExchangeOpts = options
+	return new(mDNS.Msg).SetReply(message), nil
+}
+
+func TestNetBirdInnerDomainResolver(t *testing.T) {
+	var options option.NetBirdEndpointOptions
+	require.NoError(t, json.Unmarshal([]byte(`{"domain_resolver":"underlay-dns","inner_domain_resolver":{"server":"inner-dns","strategy":"ipv4_only"}}`), &options))
+	var wrapper option.InnerDomainResolverOptionsWrapper = &options
+	require.NotNil(t, wrapper.TakeInnerDomainResolverOptions())
+	require.Equal(t, "inner-dns", wrapper.TakeInnerDomainResolverOptions().Server)
+
+	dnsRouter := &recordingNetBirdDNSRouter{}
+	expectedOpts := adapter.DNSQueryOptions{
+		Strategy:     C.DomainStrategyIPv4Only,
+		DisableCache: true,
+		RewriteTTL:   new(uint32(42)),
+	}
+	ep := &Endpoint{
+		dnsRouter:            dnsRouter,
+		domainResolver:       options.DomainResolver,
+		innerDomainResolver:  options.InnerDomainResolver,
+		innerDNSQueryOptions: expectedOpts,
+	}
+
+	_, dnsRefs := ep.References()
+	require.Contains(t, dnsRefs, "underlay-dns")
+	require.Contains(t, dnsRefs, "inner-dns")
+
+	// StartOptions.Lookup (e.lookup) must use innerDNSQueryOptions.
+	addrs, err := ep.lookup(t.Context(), "service.corp.internal")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("198.51.100.7")}, addrs)
+	require.Equal(t, expectedOpts, dnsRouter.lastLookupOpts)
+
+	// exchangePeerDNS must stay independent of innerDNSQueryOptions.
+	_, err = ep.exchangePeerDNS(t.Context(), new(mDNS.Msg).SetQuestion("peer.example.", mDNS.TypeA))
+	require.NoError(t, err)
+	require.Equal(t, adapter.DNSQueryOptions{}, dnsRouter.lastExchangeOpts)
 }

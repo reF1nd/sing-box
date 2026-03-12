@@ -16,7 +16,7 @@ import (
 var _ adapter.ParameterizedOutbound = (*Endpoint)(nil)
 
 func (e *Endpoint) DeriveOutbound(parameters json.RawMessage) (adapter.Outbound, error) {
-	return device.NewExitNodeOutbound(e.ctx, e, parameters, e.client.NewExitNodeDialer, e.prepareDial)
+	return device.NewExitNodeOutbound(e.ctx, e, parameters, e.innerDNSQueryOptions, e.client.NewExitNodeDialer, e.prepareDial)
 }
 
 func (e *Endpoint) newExitNodeStack(addresses []netip.Prefix, write func([]*buf.Buffer)) (netbird.ExitNodeStack, error) {
