@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -84,6 +85,7 @@ func (s *Server) downloadExternalUI(ctx context.Context) error {
 	httpClient := &http.Client{Transport: transport}
 	defer httpClient.CloseIdleConnections()
 	s.logger.Info("downloading external UI")
+	downloadCtx = interrupt.ContextWithIsResourceDownload(downloadCtx, true)
 	request, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, s.externalUIDownloadURL, nil)
 	if err != nil {
 		return err
