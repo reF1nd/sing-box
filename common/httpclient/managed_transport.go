@@ -3,12 +3,14 @@ package httpclient
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/interrupt"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -22,9 +24,12 @@ type innerTransport interface {
 var _ adapter.HTTPTransport = (*ManagedTransport)(nil)
 
 type ManagedTransport struct {
-	epoch            atomic.Pointer[transportEpoch]
+	epoch atomic.Pointer[transportEpoch]
+	// Keep resource downloads out of ordinary request connection pools.
+	downloadEpoch    atomic.Pointer[transportEpoch]
 	rebuildAccess    sync.Mutex
-	factory          func(*versionFallback) (innerTransport, error)
+	closed           bool
+	factory          func(fallback *versionFallback, resourceDownload bool) (innerTransport, error)
 	allowFallback    bool
 	rotationInterval time.Duration
 	cheapRebuild     bool
@@ -78,10 +83,13 @@ func (e *transportEpoch) expired(interval time.Duration) bool {
 	return !now.Before(e.deadline)
 }
 
-func (t *ManagedTransport) rebuild(previous *transportEpoch) error {
+func (t *ManagedTransport) rebuild(slot *atomic.Pointer[transportEpoch], previous *transportEpoch, resourceDownload bool) error {
 	t.rebuildAccess.Lock()
 	defer t.rebuildAccess.Unlock()
-	if t.epoch.Load() != previous {
+	if t.closed {
+		return net.ErrClosed
+	}
+	if slot.Load() != previous {
 		return nil
 	}
 	next := &transportEpoch{}
@@ -91,11 +99,11 @@ func (t *ManagedTransport) rebuild(previous *transportEpoch) error {
 		next.fallback = &versionFallback{}
 	}
 	var err error
-	next.transport, err = t.factory(next.fallback)
+	next.transport, err = t.factory(next.fallback, resourceDownload)
 	if err != nil {
 		return err
 	}
-	if !t.epoch.CompareAndSwap(previous, next) {
+	if !slot.CompareAndSwap(previous, next) {
 		return next.transport.Close()
 	}
 	if previous != nil {
@@ -106,18 +114,23 @@ func (t *ManagedTransport) rebuild(previous *transportEpoch) error {
 }
 
 func (t *ManagedTransport) acquireEpoch(request *http.Request) (*transportEpoch, error) {
+	resourceDownload := interrupt.IsResourceDownloadFromContext(request.Context())
+	slot := &t.epoch
+	if resourceDownload {
+		slot = &t.downloadEpoch
+	}
 	rotate := t.rotationInterval > 0 && request.URL.Scheme == "https" && !requestRequiresHTTP1(request)
 	for {
-		epoch := t.epoch.Load()
+		epoch := slot.Load()
 		if epoch == nil || rotate && epoch.expired(t.rotationInterval) {
-			err := t.rebuild(epoch)
+			err := t.rebuild(slot, epoch, resourceDownload)
 			if err != nil {
 				return nil, err
 			}
 			continue
 		}
 		epoch.active.Add(1)
-		if epoch == t.epoch.Load() {
+		if epoch == slot.Load() {
 			return epoch, nil
 		}
 		t.releaseEpoch(epoch)
@@ -182,28 +195,43 @@ func (t *ManagedTransport) RoundTrip(request *http.Request) (*http.Response, err
 }
 
 func (t *ManagedTransport) CloseIdleConnections() {
-	oldEpoch := t.epoch.Swap(nil)
-	if oldEpoch == nil {
-		return
+	for _, slot := range []*atomic.Pointer[transportEpoch]{&t.epoch, &t.downloadEpoch} {
+		oldEpoch := slot.Swap(nil)
+		if oldEpoch != nil {
+			oldEpoch.transport.CloseIdleConnections()
+			t.retireEpoch(oldEpoch)
+		}
 	}
-	oldEpoch.transport.CloseIdleConnections()
-	t.retireEpoch(oldEpoch)
 }
 
 func (t *ManagedTransport) Reset() {
-	oldEpoch := t.epoch.Swap(nil)
-	if t.cheapRebuild {
-		_ = t.rebuild(nil)
+	t.resetEpoch(&t.epoch, false)
+	t.resetEpoch(&t.downloadEpoch, true)
+}
+
+func (t *ManagedTransport) resetEpoch(slot *atomic.Pointer[transportEpoch], resourceDownload bool) {
+	oldEpoch := slot.Swap(nil)
+	if t.cheapRebuild && (!resourceDownload || oldEpoch != nil) {
+		_ = t.rebuild(slot, nil, resourceDownload)
 	}
 	t.retireEpoch(oldEpoch)
 }
 
 func (t *ManagedTransport) close() error {
-	epoch := t.epoch.Swap(nil)
-	if epoch != nil {
-		return epoch.transport.Close()
+	t.rebuildAccess.Lock()
+	t.closed = true
+	var epochs []*transportEpoch
+	for _, slot := range []*atomic.Pointer[transportEpoch]{&t.epoch, &t.downloadEpoch} {
+		if epoch := slot.Swap(nil); epoch != nil {
+			epochs = append(epochs, epoch)
+		}
 	}
-	return nil
+	t.rebuildAccess.Unlock()
+	var errs []error
+	for _, epoch := range epochs {
+		errs = append(errs, epoch.transport.Close())
+	}
+	return E.Errors(errs...)
 }
 
 var _ adapter.HTTPTransport = (*sharedRef)(nil)
