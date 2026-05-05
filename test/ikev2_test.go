@@ -288,8 +288,8 @@ func startIKEv2ServerName(t *testing.T, certificateName string, proxyPort uint16
 		OnDemand:        true,
 	}
 	setIKEv2Transport(t, &serverOptions, &clientOptions, netip.IPv6Unspecified(), "ikev2.test")
-	hosts := new(badjson.TypedMap[string, badoption.Listable[netip.Addr]])
-	hosts.Put("ikev2.test", []netip.Addr{netip.IPv6Loopback(), netip.MustParseAddr("127.0.0.1")})
+	hosts := new(badjson.TypedMap[string, option.HostsDNSPredefinedValue])
+	hosts.Put("ikev2.test", option.HostsDNSPredefinedValue{Addresses: []netip.Addr{netip.IPv6Loopback(), netip.MustParseAddr("127.0.0.1")}})
 	clientInstanceOptions := ikev2InstanceOptions(C.TypeIKEv2Client, &clientOptions, proxyPort)
 	clientInstanceOptions.DNS = &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
 		Servers: []option.DNSServerOptions{{Type: C.DNSTypeHosts, Tag: "hosts", Options: &option.HostsDNSServerOptions{Predefined: hosts}}},
@@ -365,9 +365,9 @@ func TestIKEv2DNS(t *testing.T) {
 				PreSharedKey: ikev2PreSharedKey,
 			}
 			setIKEv2Transport(t, &serverOptions, &clientOptions, netip.MustParseAddr("127.0.0.1"), "127.0.0.1")
-			hosts := new(badjson.TypedMap[string, badoption.Listable[netip.Addr]])
-			hosts.Put("host.corp.test", []netip.Addr{netip.MustParseAddr(ikev2ServerAddress)})
-			hosts.Put("other.test", []netip.Addr{netip.MustParseAddr(ikev2ServerAddress)})
+			hosts := new(badjson.TypedMap[string, option.HostsDNSPredefinedValue])
+			hosts.Put("host.corp.test", option.HostsDNSPredefinedValue{Addresses: []netip.Addr{netip.MustParseAddr(ikev2ServerAddress)}})
+			hosts.Put("other.test", option.HostsDNSPredefinedValue{Addresses: []netip.Addr{netip.MustParseAddr(ikev2ServerAddress)}})
 			serverInstanceOptions := ikev2InstanceOptions(C.TypeIKEv2Server, &serverOptions, reserveOpenVPNTCPPort(t))
 			serverInstanceOptions.DNS = &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
 				Servers: []option.DNSServerOptions{{Type: C.DNSTypeHosts, Tag: "hosts", Options: &option.HostsDNSServerOptions{Predefined: hosts}}},
