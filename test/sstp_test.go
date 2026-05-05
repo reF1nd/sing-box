@@ -282,9 +282,9 @@ func testSSTPDNSReconnect(t *testing.T, dnsOptions option.SSTPDNSServerOptions) 
 		server.SearchDomains = []string{network.domain}
 		host := "service." + network.domain
 		outside := "other-" + network.domain
-		hosts := new(badjson.TypedMap[string, badoption.Listable[netip.Addr]])
-		hosts.Put(host, []netip.Addr{address.Addr()})
-		hosts.Put(outside, []netip.Addr{address.Addr()})
+		hosts := new(badjson.TypedMap[string, option.HostsDNSPredefinedValue])
+		hosts.Put(host, option.HostsDNSPredefinedValue{Addresses: []netip.Addr{address.Addr()}})
+		hosts.Put(outside, option.HostsDNSPredefinedValue{Addresses: []netip.Addr{address.Addr()}})
 		config := sstpServerInstanceOptions(server)
 		config.DNS = &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
 			Servers: []option.DNSServerOptions{{Type: C.DNSTypeHosts, Tag: "hosts", Options: &option.HostsDNSServerOptions{Predefined: hosts}}},
