@@ -203,6 +203,8 @@ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZN
 github.com/prometheus/client_model v0.0.0-20190812154241-14fe0d1b01d4/go.mod h1:xMI15A0UPsDsEKsMN9yxemIoYk6Tm2C1GtYGdfGttqA=
 github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
+github.com/reF1nd/sing-tun v0.9.7-0.20261223125428-34907ec3832c h1:n80OK9dxaXZaXoStFt9/hsaDXRsymqBC5fzX3WTtZeA=
+github.com/reF1nd/sing-tun v0.9.7-0.20261223125428-34907ec3832c/go.mod h1:QjTvjGYEgjGWNvv+x0xidK2FiWNXuVaVTM7tofj36p8=
 github.com/rogpeppe/go-internal v1.6.1/go.mod h1:xXDCJY+GAPziupqXw64V24skbSoqbTEfhy4qGm1nDQc=
 github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
 github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=
@@ -317,8 +319,6 @@ github.com/sagernet/sing-sstp v0.0.0-20261222094048-e0309992b8c5 h1:+MAGPJECSy9d
 github.com/sagernet/sing-sstp v0.0.0-20261222094048-e0309992b8c5/go.mod h1:4rgJPFwkVkDeYCgKYW1vrxE7x2+Nk6XOQMlcsdQsLHA=
 github.com/sagernet/sing-tailscale v0.0.0-20261224083223-aa4777dd2074 h1:BjZmU0a7SJWzAOf1y1kZ9omltNZwaQ/jF1kmukIFnEY=
 github.com/sagernet/sing-tailscale v0.0.0-20261224083223-aa4777dd2074/go.mod h1:HxwcE0Qp8RyUy6hyouG65SiHWlaVZ1yyktQkdncCg30=
-github.com/sagernet/sing-tun v0.9.7-0.20261222125858-302c4921e72c h1:nALA8eanbfwoF2E4BRs6Rh7SECp3cBw2lpqNJ63EML0=
-github.com/sagernet/sing-tun v0.9.7-0.20261222125858-302c4921e72c/go.mod h1:QjTvjGYEgjGWNvv+x0xidK2FiWNXuVaVTM7tofj36p8=
 github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739 h1:3rNIGhcp4GhA3hTIma/qExOuMrdaVk8IXpJ9PUW8mO4=
 github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739/go.mod h1:ADAZZU85MnM91XNhd2TdZRTaIbA7RjTZuQ1KCHcUbNg=
 github.com/sagernet/sing-vmess v0.2.9-0.20261223024356-cfd88b812f47 h1:HYQYGukYkdkQEQvNi0iekwAfZ+vYSADyiL4zHCx4FK8=
