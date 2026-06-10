@@ -242,6 +242,8 @@ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZN
 github.com/prometheus/client_model v0.0.0-20190812154241-14fe0d1b01d4/go.mod h1:xMI15A0UPsDsEKsMN9yxemIoYk6Tm2C1GtYGdfGttqA=
 github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
+github.com/reF1nd/sing-tun v0.9.7-0.20261218105704-5a03077e072e h1:AGVIzup+QT7y4K7+RWg7dnvaDArA3BobhfcGPJQlAyw=
+github.com/reF1nd/sing-tun v0.9.7-0.20261218105704-5a03077e072e/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
 github.com/safchain/ethtool v0.7.0 h1:rlJzfDetsVvT61uz8x1YIcFn12akMfuPulHtZjtb7Is=
 github.com/safchain/ethtool v0.7.0/go.mod h1:MenQKEjXdfkjD3mp2QdCk8B/hwvkrlOTm/FD4gTpFxQ=
 github.com/sagernet/bbolt v0.0.0-20261124060517-2ab7bd6d2bff h1:A3yzdwayzHZ9VW0HxDGar0T0XRzNZT6GZFxVFmcOXPs=
@@ -348,8 +350,6 @@ github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496 h1:ZUGbEh1Kvhs
 github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496/go.mod h1:9O6b0qRI/QjuycrYQVnftrRjztzHUV2qYuX6rmpDtCY=
 github.com/sagernet/sing-sstp v0.0.0-20261217042009-7984c15784a9 h1:7pR/9sLvaeeP8F+tEiw2uKe7gyX/IWfAXTckrvcDtIo=
 github.com/sagernet/sing-sstp v0.0.0-20261217042009-7984c15784a9/go.mod h1:4rgJPFwkVkDeYCgKYW1vrxE7x2+Nk6XOQMlcsdQsLHA=
-github.com/sagernet/sing-tun v0.9.7-0.20261217104837-1f4fbb5fdec8 h1:3mONe5uRBhihprpMiovo3tdUjjyO5y2nP+pzeEeIri4=
-github.com/sagernet/sing-tun v0.9.7-0.20261217104837-1f4fbb5fdec8/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
 github.com/sagernet/sing-usbip v0.0.0-20261215065319-9b98aa2e5327 h1:A0+z9xyu+HzyWeM561ya15r4kiD4FiS6tJ44Tmgv+2U=
 github.com/sagernet/sing-usbip v0.0.0-20261215065319-9b98aa2e5327/go.mod h1:ADAZZU85MnM91XNhd2TdZRTaIbA7RjTZuQ1KCHcUbNg=
 github.com/sagernet/sing-vmess v0.2.9-0.20261215040148-b26a184b5b73 h1:PZBIiHSZWrVUZ+om5oVSfrB0C5wQ3Q+JT+m4qzXeiNk=
