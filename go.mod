@@ -83,7 +83,10 @@ require (
 	howett.net/plist v1.0.1
 )
 
-replace github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261206174618-a9a1e227b37b
+replace (
+	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
+	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261206174618-a9a1e227b37b
+)
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
