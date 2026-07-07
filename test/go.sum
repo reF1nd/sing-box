@@ -213,6 +213,8 @@ github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
 github.com/reF1nd/sing-anytls v0.0.0-20270101065324-a2fbfa7cadea h1:f748WoY0b0vWo18MnqoF4PkphREM2fZXgZsHopX9l4w=
 github.com/reF1nd/sing-anytls v0.0.0-20270101065324-a2fbfa7cadea/go.mod h1:VRKLnj0ObEsN228h+zuzf91p+6sjtYE8SBaLPVsBy5o=
+github.com/reF1nd/sing-snell v0.0.0-20270101072914-e3e963eba4b2 h1:cds/1dBA7HSgie6ruHPg4GI9p5H86HRWtl4htg2FEJA=
+github.com/reF1nd/sing-snell v0.0.0-20270101072914-e3e963eba4b2/go.mod h1:SF2JfXMK6npXwF9pFLdszBd5aqMJG0FfS4/kJs11kFY=
 github.com/reF1nd/sing-tun v0.9.7-0.20261231123748-7cf22789e753 h1:rOiEJUtLgZk1d26NBG65TraRzZxN3YRaAZF0z2vCevY=
 github.com/reF1nd/sing-tun v0.9.7-0.20261231123748-7cf22789e753/go.mod h1:VSze3ZOi6uQ1Zd7VPGfqMM7d24KrmE/ilqS3I3ianQ8=
 github.com/reF1nd/sing-wireguard v0.0.0-20261231121611-8165d8c4cfb2 h1:5bXYlW5+IP310Tbi9vNSDybS079CPJKVM48vzCvfK0U=
@@ -319,8 +321,6 @@ github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6 h1:W6
 github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6/go.mod h1:RnXS0lExcDAovvDeniJ4IKa2IuChrdipolPYWBv9hWQ=
 github.com/sagernet/sing-shadowtls v0.2.2-0.20261230081606-84bf1aa59bd2 h1:DtfuIkOu0o8lLV5E4weZMLuKyXMJPGJIEE/7f+s25K4=
 github.com/sagernet/sing-shadowtls v0.2.2-0.20261230081606-84bf1aa59bd2/go.mod h1:szrSdB+mFKrszDLRl9eZ7fr382r5k7NqTmDb/yFBfeY=
-github.com/sagernet/sing-snell v0.0.0-20261222102955-6be4ed9421fb h1:lMb1SqVnBD4DDy0xOomJ6/e77HGjRwePp1eMZpYdKRM=
-github.com/sagernet/sing-snell v0.0.0-20261222102955-6be4ed9421fb/go.mod h1:SF2JfXMK6npXwF9pFLdszBd5aqMJG0FfS4/kJs11kFY=
 github.com/sagernet/sing-sstp v0.0.0-20261228091910-f006d98ef71e h1:/9PuE0jtNRg13D5uTtOCfB/dVp8HYoZEsGa3TNzecw4=
 github.com/sagernet/sing-sstp v0.0.0-20261228091910-f006d98ef71e/go.mod h1:4rgJPFwkVkDeYCgKYW1vrxE7x2+Nk6XOQMlcsdQsLHA=
 github.com/sagernet/sing-tailscale v0.0.0-20261231022127-4f42be399a89 h1:OX//9a7gKyvOlZjoYJb68e0jihZzGsvl+SIa5oXTWWU=
