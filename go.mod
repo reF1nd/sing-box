@@ -83,6 +83,7 @@ require (
 
 replace (
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
+	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261228170309-4cc0ae03dd69
 	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261229005249-7b16f3a52a29
 )
