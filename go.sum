@@ -230,6 +230,8 @@ github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
 github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8 h1:J45R91u14iHtobWW+ltS7VquD6VzYeuXFEG0VBq4628=
 github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8/go.mod h1:VRKLnj0ObEsN228h+zuzf91p+6sjtYE8SBaLPVsBy5o=
+github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3 h1:kpIs9ptR0/aEd3FdahcojKNgENmKx3Owz3DD6D2rozk=
+github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3/go.mod h1:9O6b0qRI/QjuycrYQVnftrRjztzHUV2qYuX6rmpDtCY=
 github.com/reF1nd/sing-tun v0.9.7-0.20261203075605-535ac0f1897b h1:jaN+GIKL5HLKY9fCoDdDN2QRBypHq8JuBeSsxUiHFVc=
 github.com/reF1nd/sing-tun v0.9.7-0.20261203075605-535ac0f1897b/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
@@ -335,8 +337,6 @@ github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261130040933-46f0d2cda3d6 h1:ts
 github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261130040933-46f0d2cda3d6/go.mod h1:RnXS0lExcDAovvDeniJ4IKa2IuChrdipolPYWBv9hWQ=
 github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db h1:dnRMVU7O6mcCe+NG7mQ2qefFfGrJ6XPkALBgKZpGcKg=
 github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db/go.mod h1:WyztWlXzZUKSu8uXVRfXTo4vgK2Jvpe5X6+sWRmUZrI=
-github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496 h1:ZUGbEh1Kvhsv9rwc7usnGFClhcyn3irbP7/13yJa1k4=
-github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496/go.mod h1:9O6b0qRI/QjuycrYQVnftrRjztzHUV2qYuX6rmpDtCY=
 github.com/sagernet/sing-usbip v0.0.0-20260817040617-28bd42667eca h1:5wA+IE0Fq1CGVLOgSpm0gKKZ03HzugcJ2JyhmDqeX6A=
 github.com/sagernet/sing-usbip v0.0.0-20260817040617-28bd42667eca/go.mod h1:ADAZZU85MnM91XNhd2TdZRTaIbA7RjTZuQ1KCHcUbNg=
 github.com/sagernet/sing-vmess v0.2.9-0.20261130040717-f97239c0f17e h1:jrWUeEsBpvIs3fSVfXUfLy3UbN0jPfgEqZbpptaLTiA=
