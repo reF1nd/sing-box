@@ -85,6 +85,7 @@ require (
 
 replace (
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
+	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261206123335-53a891faf494
 )
 
