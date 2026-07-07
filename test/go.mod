@@ -7,6 +7,7 @@ require github.com/sagernet/sing-box v0.0.0
 replace (
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
 	github.com/sagernet/sing-box => ../
+	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261223125428-34907ec3832c
 	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261223144545-35d86083c109
 )
@@ -24,6 +25,7 @@ require (
 	github.com/sagernet/sing-quic v0.7.2-0.20261223024356-8f876198ea59
 	github.com/sagernet/sing-shadowsocks v0.2.9-0.20261222105445-c2a6315dad87
 	github.com/sagernet/sing-shadowsocks2 v0.2.2-0.20261222105445-5a07ac6276e6
+	github.com/sagernet/sing-snell v0.0.0-20261222102955-6be4ed9421fb
 	github.com/sagernet/sing-sstp v0.0.0-20261222094048-e0309992b8c5
 	github.com/sagernet/sing-tailscale v0.0.0-20261224083223-aa4777dd2074
 	github.com/sagernet/sing-tun v0.9.7-0.20261222125858-302c4921e72c
@@ -155,7 +157,6 @@ require (
 	github.com/sagernet/sing-mux v0.3.10-0.20261223024355-29cb9368ad34 // indirect
 	github.com/sagernet/sing-openconnect v0.1.1-0.20261220134724-1a09e4663452 // indirect
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db // indirect
-	github.com/sagernet/sing-snell v0.0.0-20261222102955-6be4ed9421fb // indirect
 	github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739 // indirect
 	github.com/sagernet/sing-vmess v0.2.9-0.20261223024356-cfd88b812f47 // indirect
 	github.com/sagernet/sing-wireguard v0.0.0-20261222081551-31c33b456d95 // indirect
