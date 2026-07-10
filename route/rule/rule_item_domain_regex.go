@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 )
@@ -12,11 +13,12 @@ import (
 var _ RuleItem = (*DomainRegexItem)(nil)
 
 type DomainRegexItem struct {
-	matchers    []*regexp.Regexp
-	description string
+	matchers            []*regexp.Regexp
+	description         string
+	domainMatchStrategy C.DomainMatchStrategy
 }
 
-func NewDomainRegexItem(expressions []string) (*DomainRegexItem, error) {
+func NewDomainRegexItem(expressions []string, domainMatchStrategy C.DomainMatchStrategy) (*DomainRegexItem, error) {
 	matchers := make([]*regexp.Regexp, 0, len(expressions))
 	for i, regex := range expressions {
 		matcher, err := regexp.Compile(regex)
@@ -34,11 +36,11 @@ func NewDomainRegexItem(expressions []string) (*DomainRegexItem, error) {
 	} else {
 		description += F.ToString("[", strings.Join(expressions, " "), "]")
 	}
-	return &DomainRegexItem{matchers, description}, nil
+	return &DomainRegexItem{matchers, description, domainMatchStrategy}, nil
 }
 
 func (r *DomainRegexItem) Match(metadata *adapter.InboundContext) bool {
-	domainHost := metadata.DomainForRouteMatch()
+	domainHost := metadata.DomainForMatchWithStrategy(r.domainMatchStrategy)
 	if domainHost == "" {
 		return false
 	}
