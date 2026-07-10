@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	M "github.com/sagernet/sing/common/metadata"
 
 	"github.com/stretchr/testify/require"
@@ -24,16 +25,17 @@ func (s *preferredDomainStub) PreferredAddress(_ *adapter.InboundContext, _ neti
 }
 
 func TestRouteDomainRuleItemsNormalizeTrailingDotAndCase(t *testing.T) {
-	domainItem, err := NewDomainItem([]string{"example.com"}, nil)
+	domainItem, err := NewDomainItem([]string{"example.com"}, nil, C.DomainMatchStrategyAsIS)
 	require.NoError(t, err)
-	adguardItem := NewAdGuardDomainItem([]string{"||example.com^"})
-	keywordItem := NewDomainKeywordItem([]string{"example.com"})
-	regexItem, err := NewDomainRegexItem([]string{`^example\.com$`})
+	adguardItem := NewAdGuardDomainItem([]string{"||example.com^"}, C.DomainMatchStrategyAsIS)
+	keywordItem := NewDomainKeywordItem([]string{"example.com"}, C.DomainMatchStrategyAsIS)
+	regexItem, err := NewDomainRegexItem([]string{`^example\.com$`}, C.DomainMatchStrategyAsIS)
 	require.NoError(t, err)
 	preferredItem := &PreferredByItem{
 		outbounds: []adapter.OutboundWithPreferredRoutes{
 			&preferredDomainStub{matched: "example.com"},
 		},
+		domainMatchStrategy: C.DomainMatchStrategyAsIS,
 	}
 
 	items := []struct {
@@ -111,4 +113,21 @@ func TestRouteDomainRuleItemsNormalizeTrailingDotAndCase(t *testing.T) {
 	require.Equal(t, "example.com.", doubleDot.DomainForRouteMatch())
 	dnsMeta := adapter.InboundContext{Domain: "DNS.Example.COM.", SniffHost: "sniff.invalid", Destination: M.ParseSocksaddrHostPort("fqdn.invalid", 53)}
 	require.Equal(t, "dns.example.com", dnsMeta.DomainForMatch())
+
+	// Verify strict strategies also normalize uppercase & trailing dot while enforcing source boundaries.
+	conflictMeta := adapter.InboundContext{
+		SniffHost:   "SNIFF.Example.COM.",
+		Destination: M.ParseSocksaddrHostPort("FQDN.Example.COM.", 443),
+	}
+	require.Equal(t, "fqdn.example.com", conflictMeta.DomainForMatchWithStrategy(C.DomainMatchStrategyPreferFQDN))
+	require.Equal(t, "fqdn.example.com", conflictMeta.DomainForMatchWithStrategy(C.DomainMatchStrategyFQDNOnly))
+	require.Equal(t, "sniff.example.com", conflictMeta.DomainForMatchWithStrategy(C.DomainMatchStrategyPreferSniffHost))
+	require.Equal(t, "sniff.example.com", conflictMeta.DomainForMatchWithStrategy(C.DomainMatchStrategySniffHostOnly))
+
+	fqdnOnlyItem, err := NewDomainItem([]string{"fqdn.example.com"}, nil, C.DomainMatchStrategyFQDNOnly)
+	require.NoError(t, err)
+	sniffOnlyItem, err := NewDomainItem([]string{"fqdn.example.com"}, nil, C.DomainMatchStrategySniffHostOnly)
+	require.NoError(t, err)
+	require.True(t, fqdnOnlyItem.Match(&conflictMeta))
+	require.False(t, sniffOnlyItem.Match(&conflictMeta))
 }

@@ -6,10 +6,13 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-netbird"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 
 	"github.com/stretchr/testify/require"
@@ -51,4 +54,45 @@ func TestNetBirdGSOConfiguration(t *testing.T) {
 			require.Equal(t, testCase.gso, deviceOptions.GSO)
 		})
 	}
+}
+
+type fakePreferredDomainSnapshot struct {
+	preferred string
+	routed    string
+}
+
+func (f fakePreferredDomainSnapshot) PreferredDomain(name string, _ bool) bool {
+	return name == f.preferred
+}
+
+func (f fakePreferredDomainSnapshot) RoutesDomain(name string) bool {
+	return adapter.NormalizeDomainForMatch(name) == f.routed
+}
+
+func TestNetBirdPreferredDomainStrategyAndNilGuard(t *testing.T) {
+	// Real netbird client must not panic when metadata is nil.
+	ep := &Endpoint{client: netbird.NewClient(netbird.Options{Hostname: "test", AppName: "sing-box", AppVersion: "test"})}
+	require.False(t, ep.PreferredDomain(nil, "example.com"))
+	require.False(t, ep.PreferredDomainWithStrategy(nil, "example.com", C.DomainMatchStrategySniffHostOnly))
+
+	snap := fakePreferredDomainSnapshot{
+		preferred: "peer.netbird.cloud",
+		routed:    "corp.example.com",
+	}
+	meta := &adapter.InboundContext{
+		SniffHost:   "Other.Example.COM.",
+		Destination: M.ParseSocksaddrHostPort("Corp.Example.COM.", 443),
+	}
+	// Default strategy preserves upstream dynamic domain routing on unresolved Destination.Fqdn.
+	require.True(t, matchNetBirdPreferredDomain(snap, meta, "other.example.com", C.DomainMatchStrategyAsIS))
+	// Strict sniff_host_only must NOT allow raw Destination.Fqdn to bypass mismatched SniffHost.
+	require.False(t, matchNetBirdPreferredDomain(snap, meta, "other.example.com", C.DomainMatchStrategySniffHostOnly))
+	// Strict sniff_host_only still matches when SniffHost equals the unresolved dynamic-route domain.
+	sameMeta := &adapter.InboundContext{
+		SniffHost:   "CORP.Example.COM.",
+		Destination: M.ParseSocksaddrHostPort("corp.example.com.", 443),
+	}
+	require.True(t, matchNetBirdPreferredDomain(snap, sameMeta, "corp.example.com", C.DomainMatchStrategySniffHostOnly))
+	// Direct DNS preferred match always works under any strategy, even with nil metadata.
+	require.True(t, matchNetBirdPreferredDomain(snap, nil, "peer.netbird.cloud", C.DomainMatchStrategySniffHostOnly))
 }

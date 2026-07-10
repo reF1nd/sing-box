@@ -44,8 +44,9 @@ import (
 )
 
 var (
-	_ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
-	_ adapter.InterfaceUpdateListener     = (*Endpoint)(nil)
+	_ adapter.OutboundWithPreferredRoutes         = (*Endpoint)(nil)
+	_ adapter.OutboundWithPreferredDomainStrategy = (*Endpoint)(nil)
+	_ adapter.InterfaceUpdateListener             = (*Endpoint)(nil)
 	_ adapter.Referrer                    = (*Endpoint)(nil)
 	_ adapter.OutboundWithMultiplex       = (*Endpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*Endpoint)(nil)
@@ -464,10 +465,30 @@ func (e *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return packetConn, nil
 }
 
+type preferredDomainSnapshot interface {
+	PreferredDomain(name string, search bool) bool
+	RoutesDomain(name string) bool
+}
+
 func (e *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
-	snapshot := e.client.Snapshot()
-	return snapshot.PreferredDomain(domain, !strings.Contains(domain, ".")) ||
-		metadata.Destination.IsDomain() && len(metadata.DestinationAddresses) == 0 && snapshot.RoutesDomain(metadata.Destination.Fqdn)
+	return e.PreferredDomainWithStrategy(metadata, domain, C.DomainMatchStrategyAsIS)
+}
+
+func (e *Endpoint) PreferredDomainWithStrategy(metadata *adapter.InboundContext, domain string, strategy C.DomainMatchStrategy) bool {
+	return matchNetBirdPreferredDomain(e.client.Snapshot(), metadata, domain, strategy)
+}
+
+func matchNetBirdPreferredDomain(snapshot preferredDomainSnapshot, metadata *adapter.InboundContext, domain string, strategy C.DomainMatchStrategy) bool {
+	if snapshot.PreferredDomain(domain, !strings.Contains(domain, ".")) {
+		return true
+	}
+	if metadata == nil || !metadata.Destination.IsDomain() || len(metadata.DestinationAddresses) > 0 {
+		return false
+	}
+	if strategy == C.DomainMatchStrategySniffHostOnly {
+		return adapter.NormalizeDomainForMatch(metadata.Destination.Fqdn) == domain && snapshot.RoutesDomain(domain)
+	}
+	return snapshot.RoutesDomain(metadata.Destination.Fqdn)
 }
 
 func (e *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
