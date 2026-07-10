@@ -149,13 +149,36 @@ func (c *InboundContext) DomainForMatch() string {
 }
 
 func (c *InboundContext) DomainForRouteMatch() string {
+	return c.DomainForMatchWithStrategy(C.DomainMatchStrategyAsIS)
+}
+
+func (c *InboundContext) DomainForMatchWithStrategy(strategy C.DomainMatchStrategy) string {
 	var domain string
-	if c.SniffHost != "" {
-		domain = c.SniffHost
-	} else if c.Destination.IsDomain() {
-		domain = c.Destination.Fqdn
-	} else {
-		domain = c.Domain
+	switch strategy {
+	case C.DomainMatchStrategyPreferFQDN:
+		if c.Destination.IsDomain() {
+			domain = c.Destination.Fqdn
+		} else if c.SniffHost != "" {
+			domain = c.SniffHost
+		} else {
+			domain = c.Domain
+		}
+	case C.DomainMatchStrategyFQDNOnly:
+		if c.Destination.IsDomain() {
+			domain = c.Destination.Fqdn
+		}
+	case C.DomainMatchStrategySniffHostOnly:
+		if c.SniffHost != "" {
+			domain = c.SniffHost
+		}
+	default:
+		if c.SniffHost != "" {
+			domain = c.SniffHost
+		} else if c.Destination.IsDomain() {
+			domain = c.Destination.Fqdn
+		} else {
+			domain = c.Domain
+		}
 	}
 	return NormalizeDomainForMatch(domain)
 }

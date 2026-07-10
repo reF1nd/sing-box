@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/service"
@@ -13,15 +14,17 @@ import (
 var _ RuleItem = (*PreferredByItem)(nil)
 
 type PreferredByItem struct {
-	ctx          context.Context
-	outboundTags []string
-	outbounds    []adapter.OutboundWithPreferredRoutes
+	ctx                 context.Context
+	outboundTags        []string
+	outbounds           []adapter.OutboundWithPreferredRoutes
+	domainMatchStrategy C.DomainMatchStrategy
 }
 
-func NewPreferredByItem(ctx context.Context, outboundTags []string) *PreferredByItem {
+func NewPreferredByItem(ctx context.Context, outboundTags []string, domainMatchStrategy C.DomainMatchStrategy) *PreferredByItem {
 	return &PreferredByItem{
-		ctx:          ctx,
-		outboundTags: outboundTags,
+		ctx:                 ctx,
+		outboundTags:        outboundTags,
+		domainMatchStrategy: domainMatchStrategy,
 	}
 }
 
@@ -42,7 +45,7 @@ func (r *PreferredByItem) Start() error {
 }
 
 func (r *PreferredByItem) Match(metadata *adapter.InboundContext) bool {
-	domainHost := metadata.DomainForRouteMatch()
+	domainHost := metadata.DomainForMatchWithStrategy(r.domainMatchStrategy)
 	if domainHost != "" {
 		for _, outbound := range r.outbounds {
 			if outbound.PreferredDomain(metadata, domainHost) {
