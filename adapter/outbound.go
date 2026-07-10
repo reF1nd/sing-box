@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
@@ -32,6 +33,10 @@ type OutboundWithPreferredRoutes interface {
 	Outbound
 	PreferredDomain(metadata *InboundContext, domain string) bool
 	PreferredAddress(metadata *InboundContext, address netip.Addr) bool
+}
+
+type OutboundWithPreferredDomainStrategy interface {
+	PreferredDomainWithStrategy(metadata *InboundContext, domain string, strategy C.DomainMatchStrategy) bool
 }
 
 type OutboundWithMultiplex interface {
