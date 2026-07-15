@@ -6,13 +6,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCompareVersion(t *testing.T) {
+func TestCompareSemver(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, "1.3.0-beta.1", Parse("v1.3.0-beta1").String())
-	require.Equal(t, "1.3-beta1", Parse("v1.3.0-beta.1").BadString())
-	require.True(t, Parse("1.3.0").GreaterThan(Parse("1.3-beta1")))
-	require.True(t, Parse("1.3.0").GreaterThan(Parse("1.3.0-beta1")))
-	require.True(t, Parse("1.3.0-beta1").GreaterThan(Parse("1.3.0-alpha1")))
-	require.True(t, Parse("1.3.1").GreaterThan(Parse("1.3.0")))
-	require.True(t, Parse("1.4").GreaterThan(Parse("1.3")))
+
+	require.False(t, CompareSemver("1.13.0-rc.4", "1.13.0"))
+	require.True(t, CompareSemver("1.13.1", "1.13.0"))
+	require.False(t, CompareSemver("v1.13.0", "1.13.0"))
+	require.False(t, CompareSemver("1.13.0-", "1.13.0"))
+	require.True(t, CompareSemver("1.14.0-alpha.46-reF1nd.1", "1.14.0-alpha.46-reF1nd"))
+	require.False(t, CompareSemver("1.14.0-alpha.46-reF1nd", "1.14.0-alpha.46-reF1nd.1"))
+	require.True(t, CompareSemver("1.14.0-alpha.47-reF1nd", "1.14.0-alpha.46-reF1nd.9"))
+	require.True(t, CompareSemver("1.14.0-reF1nd.1", "1.14.0-reF1nd"))
+	require.True(t, CompareSemver("1.15.0-beta.2-reF1nd.1", "1.15.0-beta.2-reF1nd"))
+	require.False(t, CompareSemver("1.15.0-beta.2-reF1nd", "1.15.0-beta.2-reF1nd"))
 }
