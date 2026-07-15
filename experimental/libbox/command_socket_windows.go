@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	commandPipePath   = `\\.\pipe\ProtectedPrefix\Administrators\sing-box-windows`
+	commandPipePath   = `\\.\pipe\ProtectedPrefix\Administrators\sing-box-windows-reF1nd`
 	commandPipeAccess = windows.FILE_GENERIC_READ | windows.FILE_WRITE_DATA
 )
 
