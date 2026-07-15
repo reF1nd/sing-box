@@ -23,7 +23,7 @@ import (
 
 const (
 	updateInstallerDesktop = `winsta0\default`
-	updateProductName      = "sing-box"
+	updateProductName      = "sing-box-reF1nd"
 	seAssignPrimaryToken   = "SeAssignPrimaryTokenPrivilege"
 	seIncreaseQuota        = "SeIncreaseQuotaPrivilege"
 )
@@ -88,7 +88,7 @@ func (p *WindowsPlatform) installUpdate(installerPath string, sessionID uint32, 
 	if !badversion.IsValid(installerIdentity.version) {
 		return 0, status.Error(codes.InvalidArgument, "update installer has an invalid version")
 	}
-	if !badversion.IsValid(C.Version) || !badversion.Parse(installerIdentity.version).GreaterThan(badversion.Parse(C.Version)) {
+	if !badversion.IsValid(C.Version) || !badversion.CompareSemver(installerIdentity.version, C.Version) {
 		return UpdateNotNewer, nil
 	}
 	installerProcess, err := launchUpdateInstaller(installerFinalPath, sessionID)
