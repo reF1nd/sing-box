@@ -13,6 +13,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -385,4 +386,103 @@ func TestDirectIsEmptyConsidersDirectDomainStrategy(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.False(t, strategyOut.(*Outbound).IsEmpty())
+}
+
+func TestFlowDomainResolveOptionsDuringFirstDial(t *testing.T) {
+	transport := new(testFlowDNSTransport)
+	ctx := service.ContextWith[adapter.DNSTransportManager](context.Background(), &testFlowDNSTransportManager{transport: transport})
+	rawOutbound, err := NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("direct"), "direct", option.DirectOutboundOptions{
+		DialerOptions: option.DialerOptions{AbstractDialerOptions: option.AbstractDialerOptions{
+			DomainResolver: &option.DomainResolveOptions{
+				Server:       "resolver",
+				Strategy:     option.DomainStrategy(C.DomainStrategyIPv4Only),
+				Timeout:      badoption.Duration(3 * time.Second),
+				DisableCache: true,
+			},
+		}},
+	})
+	require.NoError(t, err)
+	outbound := rawOutbound.(*Outbound)
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().Logger())
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	require.NoError(t, outbound.Start(adapter.StartStateInitialize, scope))
+	expected := adapter.DNSQueryOptions{
+		Transport:             transport,
+		Strategy:              C.DomainStrategyIPv4Only,
+		Timeout:               3 * time.Second,
+		DisableCache:          true,
+		DisableReverseMapping: true,
+	}
+	require.Equal(t, expected, outbound.FlowDomainResolveOptions())
+	// Exercise an L3 resolver read concurrently with the first L4 dial, which
+	// initializes the resolve dialer. Cancellation avoids external network I/O.
+	dialCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	start := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		<-start
+		conn, dialErr := outbound.DialContext(dialCtx, N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:1"))
+		if conn != nil {
+			conn.Close()
+		}
+		result <- dialErr
+	}()
+	close(start)
+	for range 1000 {
+		require.Equal(t, expected, outbound.FlowDomainResolveOptions())
+	}
+	require.ErrorIs(t, <-result, context.Canceled)
+}
+
+func TestDirectFilterFlowDestinationAddresses(t *testing.T) {
+	v4 := netip.MustParseAddr("192.0.2.1")
+	v6 := netip.MustParseAddr("2001:db8::1")
+	tunAddr := netip.MustParseAddr("172.19.0.2")
+	dest := M.ParseSocksaddr("example.com:0")
+
+	o := &Outbound{
+		Adapter:              outbound.NewAdapter(C.TypeDirect, "direct", []string{N.NetworkICMP}, nil),
+		logger:               logger.NOP(),
+		directDomainStrategy: C.DomainStrategyIPv6Only,
+	}
+	filtered, err := o.FilterFlowDestinationAddresses(dest, []netip.Addr{v4, v6})
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{v6}, filtered)
+
+	_, err = o.FilterFlowDestinationAddresses(dest, []netip.Addr{v4})
+	require.Error(t, err)
+
+	o.directDomainStrategy = C.DomainStrategyAsIS
+	o.myAddresses.Store([]netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")})
+	_, err = o.FilterFlowDestinationAddresses(dest, []netip.Addr{tunAddr})
+	require.Error(t, err)
+	_, err = o.FilterFlowDestinationAddresses(dest, []netip.Addr{netip.MustParseAddr("::ffff:172.19.0.2")})
+	require.Error(t, err)
+
+	// IPv4-mapped IPv6 addresses must be treated as IPv4 by ipv4_only and rejected by ipv6_only.
+	mapped := netip.MustParseAddr("::ffff:192.0.2.1")
+	rawInput := []netip.Addr{mapped}
+	o.myAddresses.Store(nil)
+	o.directDomainStrategy = C.DomainStrategyIPv4Only
+	filtered, err = o.FilterFlowDestinationAddresses(dest, rawInput)
+	require.NoError(t, err)
+	require.True(t, rawInput[0].Is4In6(), "input slice must not be mutated in place")
+	require.Equal(t, []netip.Addr{v4}, filtered)
+	require.True(t, filtered[0].Is4())
+
+	o.directDomainStrategy = C.DomainStrategyIPv6Only
+	_, err = o.FilterFlowDestinationAddresses(dest, rawInput)
+	require.Error(t, err)
+}
+
+type testFlowDNSTransport struct{ adapter.DNSTransport }
+
+type testFlowDNSTransportManager struct {
+	adapter.DNSTransportManager
+	transport adapter.DNSTransport
+}
+
+func (m *testFlowDNSTransportManager) Transport(tag string) (adapter.DNSTransport, bool) {
+	return m.transport, tag == "resolver"
 }

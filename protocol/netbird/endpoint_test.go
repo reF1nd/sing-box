@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -150,4 +151,20 @@ func TestNetBirdInnerDomainResolver(t *testing.T) {
 	_, err = ep.exchangePeerDNS(t.Context(), new(mDNS.Msg).SetQuestion("peer.example.", mDNS.TypeA))
 	require.NoError(t, err)
 	require.Equal(t, adapter.DNSQueryOptions{}, dnsRouter.lastExchangeOpts)
+}
+
+func TestNetBirdLookupFlowDomainGuards(t *testing.T) {
+	client := netbird.NewClient(netbird.Options{Hostname: "test", AppName: "sing-box", AppVersion: "test"})
+	ep := &Endpoint{client: client}
+	var _ adapter.FlowOutboundDomainLookup = ep
+
+	// Unstarted endpoint must return ErrNotReady without touching DNS.
+	_, err := ep.LookupFlowDomain(t.Context(), "service.corp.internal")
+	require.ErrorIs(t, err, netbird.ErrNotReady)
+
+	// Started but suspended endpoint must return ErrSuspended.
+	ep.started.Store(true)
+	client.SetSuspended(true)
+	_, err = ep.LookupFlowDomain(t.Context(), "service.corp.internal")
+	require.ErrorIs(t, err, endpoint.ErrSuspended)
 }
