@@ -7,6 +7,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -40,6 +41,16 @@ type FlowOutbound interface {
 	Outbound
 	tun.Port
 	PreMatchFlow(network string, destination netip.Addr) PreMatchAction
+}
+
+type FlowOutboundDomainResolver interface {
+	FlowOutbound
+	FlowDomainResolveOptions() DNSQueryOptions
+}
+
+type FlowOutboundAddressFilter interface {
+	FlowOutbound
+	FilterFlowDestinationAddresses(destination M.Socksaddr, addresses []netip.Addr) ([]netip.Addr, error)
 }
 
 type OutboundRegistry interface {
