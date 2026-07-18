@@ -214,6 +214,10 @@ func (e *endpointBase) NewPacketConnectionEx(ctx context.Context, conn N.PacketC
 	e.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
+func (e *endpointBase) FlowDomainResolveOptions() adapter.DNSQueryOptions {
+	return e.innerDNSQueryOptions
+}
+
 func (e *endpointBase) prepareDestination(ctx context.Context, destination M.Socksaddr) (N.Dialer, []netip.Addr, error) {
 	dialer, err := e.handler.outboundDialer(ctx)
 	if err != nil {

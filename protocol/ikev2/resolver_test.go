@@ -89,3 +89,11 @@ func TestIKEv2MissingInnerResolverFailsBeforeInitialization(t *testing.T) {
 	_, err = NewServerEndpoint(ctx, nil, logger, "server", option.IKEv2ServerEndpointOptions{IKEv2EndpointOptions: options})
 	require.ErrorContains(t, err, "inner domain resolver")
 }
+
+func TestIKEv2FlowDomainResolveOptions(t *testing.T) {
+	expected := adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv4Only, DisableCache: true}
+	client := &ClientEndpoint{innerDNSQueryOptions: expected}
+	server := &ServerEndpoint{innerDNSQueryOptions: expected}
+	require.Equal(t, expected, client.FlowDomainResolveOptions())
+	require.Equal(t, expected, server.FlowDomainResolveOptions())
+}
