@@ -37,6 +37,8 @@ var (
 	_ dialer.PacketDialerWithDestination = (*Outbound)(nil)
 	_ dialer.DirectDialer                = (*Outbound)(nil)
 	_ adapter.FlowOutbound               = (*Outbound)(nil)
+	_ adapter.FlowOutboundDomainResolver = (*Outbound)(nil)
+	_ adapter.FlowOutboundAddressFilter  = (*Outbound)(nil)
 	_ adapter.InterfaceUpdateListener    = (*Outbound)(nil)
 )
 
@@ -88,6 +90,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}),
 		proxyProto: options.ProxyProtocol,
 	}
+	// Snapshot the eagerly resolved options before the dialer's lazy initialization
+	// can write them during the first concurrent L4 connection.
 	if resolveDialer, loaded := outboundDialer.(dialer.ResolveDialer); loaded {
 		outbound.domainResolveOptions = resolveDialer.QueryOptions()
 	}
@@ -156,6 +160,7 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 func (h *Outbound) isMyLoopbackAddress(addresses ...netip.Addr) bool {
 	for _, prefix := range h.myAddresses.Load() {
 		for _, address := range addresses {
+			address = address.Unmap()
 			if !C.IsDarwin && prefix.Addr() == address {
 				continue
 			}
@@ -258,6 +263,21 @@ func (h *Outbound) PreMatchFlow(network string, destination netip.Addr) adapter.
 		return adapter.PreMatchFlow
 	}
 	return adapter.PreMatchContinue
+}
+
+func (h *Outbound) FlowDomainResolveOptions() adapter.DNSQueryOptions {
+	return h.domainResolveOptions
+}
+
+func (h *Outbound) FilterFlowDestinationAddresses(destination M.Socksaddr, addresses []netip.Addr) ([]netip.Addr, error) {
+	filtered, err := h.applyDirectDomainStrategy(destination, addresses)
+	if err != nil {
+		return nil, err
+	}
+	if h.isMyLoopbackAddress(filtered...) {
+		return nil, E.New("loopback connection to TUN range")
+	}
+	return filtered, nil
 }
 
 func (h *Outbound) PortAddresses() (netip.Addr, netip.Addr) {
@@ -379,7 +399,22 @@ func (h *Outbound) resolveAndApplyDirectDomainStrategy(ctx context.Context, dest
 	return h.applyDirectDomainStrategy(destination, destinationAddresses)
 }
 
+func normalizeDirectAddresses(addresses []netip.Addr) []netip.Addr {
+	for i, addr := range addresses {
+		if addr.Is4In6() {
+			normalized := make([]netip.Addr, len(addresses))
+			copy(normalized, addresses[:i])
+			for ; i < len(addresses); i++ {
+				normalized[i] = addresses[i].Unmap()
+			}
+			return normalized
+		}
+	}
+	return addresses
+}
+
 func (h *Outbound) applyDirectDomainStrategy(destination M.Socksaddr, destinationAddresses []netip.Addr) ([]netip.Addr, error) {
+	destinationAddresses = normalizeDirectAddresses(destinationAddresses)
 	switch h.directDomainStrategy {
 	case C.DomainStrategyAsIS:
 		return destinationAddresses, nil
