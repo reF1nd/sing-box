@@ -168,3 +168,5 @@ func (s *ServerEndpoint) PreferredAddress(metadata *adapter.InboundContext, addr
 func (s *ServerEndpoint) PreferredDomain(metadata *adapter.InboundContext, domain string) bool {
 	return false
 }
+
+var _ adapter.FlowOutboundDomainResolver = (*ServerEndpoint)(nil)

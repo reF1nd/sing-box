@@ -305,3 +305,5 @@ func matchesSearchDomain(domain string, searchDomains []string) bool {
 		return mDNS.IsSubDomain(suffix, canonical)
 	})
 }
+
+var _ adapter.FlowOutboundDomainResolver = (*ClientEndpoint)(nil)
