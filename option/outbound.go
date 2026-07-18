@@ -83,6 +83,10 @@ type InnerDomainResolverOptionsWrapper interface {
 	TakeInnerDomainResolverOptions() *DomainResolveOptions
 }
 
+type DomainResolverOptionsWrapper interface {
+	TakeDomainResolverOptions() *DomainResolveOptions
+}
+
 type DialerOptions struct {
 	Detour OutboundReference `json:"detour,omitzero"`
 	AbstractDialerOptions

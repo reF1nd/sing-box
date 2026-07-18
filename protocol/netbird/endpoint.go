@@ -50,6 +50,7 @@ var (
 	_ adapter.Referrer                            = (*Endpoint)(nil)
 	_ adapter.OutboundWithMultiplex               = (*Endpoint)(nil)
 	_ adapter.OnDemandEndpoint                    = (*Endpoint)(nil)
+	_ adapter.FlowOutboundDomainLookup            = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination          = (*Endpoint)(nil)
 	_ tun.Port                                    = (*Endpoint)(nil)
 )
@@ -532,6 +533,14 @@ func (e *Endpoint) isStackFlow(network uint8, source netip.AddrPort, destination
 
 func (e *Endpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
 	return adapter.PreMatchFlow
+}
+
+func (e *Endpoint) LookupFlowDomain(ctx context.Context, domain string) ([]netip.Addr, error) {
+	err := e.prepareDial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return e.client.Lookup(ctx, domain)
 }
 
 func (e *Endpoint) PortAddresses() (netip.Addr, netip.Addr) {
