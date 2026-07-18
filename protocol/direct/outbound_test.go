@@ -386,3 +386,44 @@ func TestDirectIsEmptyConsidersDirectDomainStrategy(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, strategyOut.(*Outbound).IsEmpty())
 }
+
+func TestDirectFilterFlowDestinationAddresses(t *testing.T) {
+	v4 := netip.MustParseAddr("192.0.2.1")
+	v6 := netip.MustParseAddr("2001:db8::1")
+	tunAddr := netip.MustParseAddr("172.19.0.2")
+	dest := M.ParseSocksaddr("example.com:0")
+
+	o := &Outbound{
+		Adapter:              outbound.NewAdapter(C.TypeDirect, "direct", []string{N.NetworkICMP}, nil),
+		logger:               logger.NOP(),
+		directDomainStrategy: C.DomainStrategyIPv6Only,
+	}
+	filtered, err := o.FilterFlowDestinationAddresses(dest, []netip.Addr{v4, v6})
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{v6}, filtered)
+
+	_, err = o.FilterFlowDestinationAddresses(dest, []netip.Addr{v4})
+	require.Error(t, err)
+
+	o.directDomainStrategy = C.DomainStrategyAsIS
+	o.myAddresses.Store([]netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")})
+	_, err = o.FilterFlowDestinationAddresses(dest, []netip.Addr{tunAddr})
+	require.Error(t, err)
+	_, err = o.FilterFlowDestinationAddresses(dest, []netip.Addr{netip.MustParseAddr("::ffff:172.19.0.2")})
+	require.Error(t, err)
+
+	// IPv4-mapped IPv6 addresses must be treated as IPv4 by ipv4_only and rejected by ipv6_only.
+	mapped := netip.MustParseAddr("::ffff:192.0.2.1")
+	rawInput := []netip.Addr{mapped}
+	o.myAddresses.Store(nil)
+	o.directDomainStrategy = C.DomainStrategyIPv4Only
+	filtered, err = o.FilterFlowDestinationAddresses(dest, rawInput)
+	require.NoError(t, err)
+	require.True(t, rawInput[0].Is4In6(), "input slice must not be mutated in place")
+	require.Equal(t, []netip.Addr{v4}, filtered)
+	require.True(t, filtered[0].Is4())
+
+	o.directDomainStrategy = C.DomainStrategyIPv6Only
+	_, err = o.FilterFlowDestinationAddresses(dest, rawInput)
+	require.Error(t, err)
+}
