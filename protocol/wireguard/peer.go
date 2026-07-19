@@ -7,7 +7,6 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-tun"
@@ -55,12 +54,12 @@ type peerStack struct {
 	closed   bool
 }
 
-func (s *peerStack) prepare(context.Context) (N.Dialer, error) {
+func (s *peerStack) prepare(ctx context.Context) (N.Dialer, error) {
 	if !s.endpoint.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
 	}
-	if s.endpoint.suspended.Load() {
-		return nil, endpoint.ErrSuspended
+	if err := s.endpoint.ensureLinkStarted(ctx); err != nil {
+		return nil, err
 	}
 	return s.load()
 }
@@ -81,6 +80,9 @@ func (s *peerStack) load() (*device.PeerStack, error) {
 	options.PacketFrontHeadroom = w.wgDevice.FrontHeadroom()
 	options.PacketRearHeadroom = w.wgDevice.RearHeadroom()
 	stack, err := device.NewPeerStack(nil, options, func(packets []*buf.Buffer) {
+		if w.enqueuePendingWakeBuffersForPeer(s.peer, packets) {
+			return
+		}
 		buf.ReleaseMulti(s.peer.WriteBuffers(packets))
 	})
 	if err != nil {
