@@ -22,8 +22,9 @@ import (
 )
 
 var (
-	errMissingServerName         = E.New("missing server_name or insecure=true")
-	errRealityVerificationFailed = E.New("reality verification failed")
+	errMissingServerName            = E.New("missing server_name/certificate_server_name or insecure=true")
+	errInvalidCertificateServerName = E.New("invalid certificate_server_name")
+	errRealityVerificationFailed    = E.New("reality verification failed")
 )
 
 func resolveServerName(serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool) (string, error) {
@@ -33,7 +34,14 @@ func resolveServerName(serverAddress string, options option.OutboundTLSOptions, 
 	} else if serverAddress != "" {
 		serverName = serverAddress
 	}
-	if serverName == "" && !options.Insecure && !allowEmptyServerName {
+	if strings.TrimSpace(options.CertificateServerName) == "*" {
+		return "", E.Cause(errInvalidCertificateServerName, "wildcard '*' is not allowed")
+	}
+	verificationServerName := options.CertificateServerName
+	if verificationServerName == "" {
+		verificationServerName = serverName
+	}
+	if verificationServerName == "" && !options.Insecure && !allowEmptyServerName {
 		return "", errMissingServerName
 	}
 	return serverName, nil
