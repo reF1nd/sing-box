@@ -20,9 +20,20 @@ import (
 )
 
 var (
-	errMissingServerName         = E.New("missing server_name or insecure=true")
-	errRealityVerificationFailed = E.New("reality verification failed")
+	errMissingServerName            = E.New("missing server_name/certificate_server_name or insecure=true")
+	errInvalidCertificateServerName = E.New("invalid certificate_server_name")
+	errRealityVerificationFailed    = E.New("reality verification failed")
 )
+
+func validateVerificationServerName(certificateServerName string, verificationServerName string, insecure bool) error {
+	if strings.TrimSpace(certificateServerName) == "*" {
+		return E.Cause(errInvalidCertificateServerName, "wildcard '*' is not allowed")
+	}
+	if !insecure && strings.TrimSpace(verificationServerName) == "*" {
+		return E.Cause(errInvalidCertificateServerName, "wildcard '*' is not allowed")
+	}
+	return nil
+}
 
 func parseTLSSpoofOptions(serverName string, options option.OutboundTLSOptions) (string, tlsspoof.Method, error) {
 	spoof, method, err := tlsspoof.ParseOptions(options.Spoof, options.SpoofMethod)
