@@ -54,11 +54,13 @@ type peerStack struct {
 	closed   bool
 }
 
-func (s *peerStack) prepare(context.Context) (N.Dialer, error) {
+func (s *peerStack) prepare(ctx context.Context) (N.Dialer, error) {
 	if !s.endpoint.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
 	}
-	s.endpoint.resume()
+	if err := s.endpoint.ensureLinkStarted(ctx); err != nil {
+		return nil, err
+	}
 	return s.load()
 }
 

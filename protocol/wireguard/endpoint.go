@@ -38,6 +38,10 @@ import (
 	"go4.org/netipx"
 )
 
+const networkPauseGracePeriod = time.Second
+
+var errNetworkPaused = E.New("network is paused")
+
 var (
 	_ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*Endpoint)(nil)
@@ -80,6 +84,11 @@ type Endpoint struct {
 	bindAccess           sync.Mutex
 	started              atomic.Bool
 	innerDNSQueryOptions adapter.DNSQueryOptions
+	pauseAccess          sync.Mutex
+	pauseUpdated         chan struct{}
+	done                 chan struct{}
+	closeOnce            sync.Once
+	closeErr             error
 }
 
 type peerConfig struct {
@@ -102,6 +111,8 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		onDemand:       options.OnDemand,
 		listenPort:     options.ListenPort,
 		workers:        options.Workers,
+		pauseUpdated:   make(chan struct{}),
+		done:           make(chan struct{}),
 	}
 	if options.Detour.Tag != "" && options.ListenPort != 0 {
 		return nil, E.New("`listen_port` is conflict with `detour`")
@@ -369,11 +380,16 @@ func (w *Endpoint) start() error {
 	}
 	w.stateAccess.Lock()
 	defer w.stateAccess.Unlock()
+	select {
+	case <-w.done:
+		return net.ErrClosed
+	default:
+	}
 	w.pause = service.FromContext[pause.Manager](w.ctx)
 	if w.pause != nil {
 		w.pauseCallback = w.pause.RegisterCallback(w.onPauseUpdated)
 	}
-	if w.pause == nil || !w.pause.IsNetworkPaused() {
+	if !w.isNetworkPaused() {
 		err = w.link.Start()
 		if err != nil {
 			return err
@@ -384,20 +400,27 @@ func (w *Endpoint) start() error {
 }
 
 func (w *Endpoint) close() error {
-	w.stateAccess.Lock()
-	w.active = false
-	if w.pauseCallback != nil {
-		w.pause.UnregisterCallback(w.pauseCallback)
-		w.pauseCallback = nil
-	}
-	w.stateAccess.Unlock()
-	err := w.link.Close()
-	for _, peer := range w.peers {
-		if peer.stack != nil {
-			err = E.Errors(err, peer.stack.close())
+	w.closeOnce.Do(func() {
+		close(w.done)
+		w.stateAccess.Lock()
+		w.active = false
+		if w.pauseCallback != nil {
+			w.pause.UnregisterCallback(w.pauseCallback)
+			w.pauseCallback = nil
 		}
-	}
-	return err
+		w.stateAccess.Unlock()
+		var err error
+		if w.link != nil {
+			err = w.link.Close()
+		}
+		for _, peer := range w.peers {
+			if peer.stack != nil {
+				err = E.Errors(err, peer.stack.close())
+			}
+		}
+		w.closeErr = err
+	})
+	return w.closeErr
 }
 
 func (w *Endpoint) MultiplexEnabled() bool {
@@ -435,48 +458,128 @@ func (w *Endpoint) setIdle(idle bool) {
 }
 
 func (w *Endpoint) resume() {
-	if !w.idle.Load() {
+	if !w.idle.Load() && w.link != nil && w.link.Running() {
 		return
 	}
 	w.stateAccess.Lock()
 	defer w.stateAccess.Unlock()
-	if !w.active {
+	if !w.active || w.isNetworkPaused() {
 		return
 	}
 	w.resumeLocked()
 }
 
 func (w *Endpoint) resumeLocked() {
-	if !w.idle.Load() {
+	if !w.idle.Load() && w.link.Running() {
 		return
 	}
-	if w.pause == nil || !w.pause.IsNetworkPaused() {
-		w.startLink()
+	if w.isNetworkPaused() {
+		w.idle.Store(false)
+		return
 	}
-	w.idle.Store(false)
+	if err := w.startLink(); err == nil {
+		w.idle.Store(false)
+	}
 }
 
-func (w *Endpoint) startLink() {
+func (w *Endpoint) ensureLinkStarted(ctx context.Context) error {
+	if err := w.waitNetworkActive(ctx); err != nil {
+		return err
+	}
+	w.stateAccess.Lock()
+	defer w.stateAccess.Unlock()
+	select {
+	case <-w.done:
+		return net.ErrClosed
+	default:
+	}
+	if !w.active {
+		return net.ErrClosed
+	}
+	if w.isNetworkPaused() {
+		return errNetworkPaused
+	}
+	if !w.idle.Load() && w.link.Running() {
+		return nil
+	}
+	err := w.link.Start()
+	if err != nil {
+		return err
+	}
+	w.idle.Store(false)
+	return nil
+}
+
+func (w *Endpoint) waitNetworkActive(ctx context.Context) error {
+	if !w.isNetworkPaused() {
+		return nil
+	}
+	timer := time.NewTimer(networkPauseGracePeriod)
+	defer timer.Stop()
+	for w.isNetworkPaused() {
+		w.pauseAccess.Lock()
+		updated := w.pauseUpdated
+		w.pauseAccess.Unlock()
+		if !w.isNetworkPaused() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.ctx.Done():
+			return net.ErrClosed
+		case <-w.done:
+			return net.ErrClosed
+		case <-updated:
+		case <-timer.C:
+			if w.isNetworkPaused() {
+				return errNetworkPaused
+			}
+		}
+	}
+	return nil
+}
+
+func (w *Endpoint) isNetworkPaused() bool {
+	// Device sleep does not stop WireGuard or block outbound traffic.
+	// IsNetworkPaused uses atomic state, unlike the channel-based IsPaused.
+	return w.pause != nil && w.pause.IsNetworkPaused()
+}
+
+func (w *Endpoint) notifyPauseUpdated() {
+	w.pauseAccess.Lock()
+	close(w.pauseUpdated)
+	w.pauseUpdated = make(chan struct{})
+	w.pauseAccess.Unlock()
+}
+
+func (w *Endpoint) startLink() error {
 	err := w.link.Start()
 	if err != nil {
 		w.logger.Error(E.Cause(err, "start WireGuard"))
 	}
+	return err
 }
 
 func (w *Endpoint) updateBind(ctx context.Context) {
 	w.bindAccess.Lock()
 	defer w.bindAccess.Unlock()
-	if ctx.Err() != nil || !w.started.Load() {
+	if ctx.Err() != nil || !w.started.Load() || w.isNetworkPaused() {
 		return
 	}
 	w.stateAccess.Lock()
 	defer w.stateAccess.Unlock()
-	if !w.active {
+	if !w.active || w.idle.Load() || w.isNetworkPaused() {
 		return
 	}
-	err := w.link.Rebind()
+	var err error
+	if !w.link.Running() {
+		err = w.link.Start()
+	} else {
+		err = w.link.Rebind()
+	}
 	if err != nil {
-		w.logger.Error(E.Cause(err, "update bind"))
+		w.logger.Error(E.Cause(err, "update WireGuard bind after network change"))
 	}
 }
 
@@ -488,19 +591,21 @@ func (w *Endpoint) onPauseUpdated(event int) {
 }
 
 func (w *Endpoint) updateNetworkPause(paused bool) {
+	defer w.notifyPauseUpdated()
 	w.stateAccess.Lock()
 	defer w.stateAccess.Unlock()
-	if !w.active || paused != w.pause.IsNetworkPaused() {
+	if !w.active || w.pause == nil || paused != w.pause.IsNetworkPaused() {
 		return
 	}
 	if paused {
 		w.link.Suspend()
 	} else if !w.idle.Load() {
-		w.startLink()
+		_ = w.startLink()
 	}
 }
 
 func (w *Endpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
+	w.resume()
 	unmatched := w.wgDevice.WriteBuffers(packetBuffers)
 	if len(unmatched) > 0 {
 		w.writeUnmatched(unmatched)
@@ -655,7 +760,9 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	if !w.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
 	}
-	w.resume()
+	if err := w.ensureLinkStarted(ctx); err != nil {
+		return nil, err
+	}
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, w.innerDNSQueryOptions)
 		if err != nil {
@@ -673,7 +780,9 @@ func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination 
 	if !w.started.Load() {
 		return nil, netip.Addr{}, E.New("WireGuard is not ready yet")
 	}
-	w.resume()
+	if err := w.ensureLinkStarted(ctx); err != nil {
+		return nil, netip.Addr{}, err
+	}
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, w.innerDNSQueryOptions)
 		if err != nil {
