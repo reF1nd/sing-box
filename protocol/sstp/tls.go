@@ -28,6 +28,7 @@ func clientEAPTLS(ctx context.Context, logger log.ContextLogger, serverName stri
 	} else {
 		inner = option.OutboundTLSOptions{
 			DisableSNI:                 options.DisableSNI,
+			CertificateServerName:      options.CertificateServerName,
 			Insecure:                   options.Insecure,
 			Certificate:                options.Certificate,
 			CertificatePath:            options.CertificatePath,
