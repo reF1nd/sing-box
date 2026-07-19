@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	errMissingServerName         = E.New("missing server_name or insecure=true")
+	errMissingServerName         = E.New("missing server_name/certificate_server_name or insecure=true")
 	errRealityVerificationFailed = E.New("reality verification failed")
 )
 
