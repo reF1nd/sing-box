@@ -27,6 +27,13 @@ func ValidateSystemTLSOptions(ctx context.Context, options option.OutboundTLSOpt
 	if err != nil {
 		return SystemTLSValidated{}, err
 	}
+	verificationServerName := options.CertificateServerName
+	if verificationServerName == "" {
+		verificationServerName = options.ServerName
+	}
+	if err = validateVerificationServerName(options.CertificateServerName, verificationServerName, options.Insecure); err != nil {
+		return SystemTLSValidated{}, err
+	}
 	if options.Reality != nil && options.Reality.Enabled {
 		return SystemTLSValidated{}, E.New("reality is unsupported in ", engineName)
 	}
