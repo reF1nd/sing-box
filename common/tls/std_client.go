@@ -22,14 +22,15 @@ import (
 )
 
 type STDClientConfig struct {
-	ctx                  context.Context
-	config               *tls.Config
-	serverName           string
-	disableSNI           bool
-	verifyServerName     bool
-	certificatePinSHA256 []byte
-	handshakeTimeout     time.Duration
-	clientHello          clientHelloOptions
+	ctx                   context.Context
+	config                *tls.Config
+	serverName            string
+	certificateServerName string
+	disableSNI            bool
+	verifyServerName      bool
+	certificatePinSHA256  []byte
+	handshakeTimeout      time.Duration
+	clientHello           clientHelloOptions
 }
 
 func (c *STDClientConfig) ServerName() string {
@@ -44,20 +45,25 @@ func (c *STDClientConfig) SetServerName(serverName string) {
 			c.config.ServerName = ""
 		}
 		c.config.VerifyConnection = func(state tls.ConnectionState) error {
-			return VerifyCertificatePinSHA256(c.certificatePinSHA256, serverName, c.config.Time, state.PeerCertificates)
+			return VerifyCertificatePinSHA256(c.certificatePinSHA256, c.verificationServerName(), c.config.Time, state.PeerCertificates)
 		}
 		return
 	}
 	if c.disableSNI {
 		c.config.ServerName = ""
-		if c.verifyServerName {
-			c.config.VerifyConnection = verifyConnection(c.config.RootCAs, c.config.Time, serverName)
-		} else {
-			c.config.VerifyConnection = nil
-		}
-		return
+	} else {
+		c.config.ServerName = serverName
 	}
-	c.config.ServerName = serverName
+	if c.verifyServerName {
+		c.config.VerifyConnection = verifyConnection(c.config.RootCAs, c.config.Time, c.verificationServerName())
+	}
+}
+
+func (c *STDClientConfig) verificationServerName() string {
+	if c.certificateServerName != "" {
+		return c.certificateServerName
+	}
+	return c.serverName
 }
 
 func (c *STDClientConfig) NextProtos() []string {
@@ -119,7 +125,14 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 	} else if serverAddress != "" {
 		serverName = serverAddress
 	}
-	if serverName == "" && !options.Insecure && !allowEmptyServerName {
+	verificationServerName := options.CertificateServerName
+	if verificationServerName == "" {
+		verificationServerName = serverName
+	}
+	if err = validateVerificationServerName(options.CertificateServerName, verificationServerName, options.Insecure); err != nil {
+		return nil, err
+	}
+	if verificationServerName == "" && !options.Insecure && !allowEmptyServerName {
 		return nil, errMissingServerName
 	}
 
@@ -128,7 +141,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 	tlsConfig.RootCAs = adapter.RootPoolFromContext(ctx)
 	if options.Insecure {
 		tlsConfig.InsecureSkipVerify = options.Insecure
-	} else if options.DisableSNI {
+	} else if options.DisableSNI || options.CertificateServerName != "" {
 		tlsConfig.InsecureSkipVerify = true
 	}
 	if len(certificatePin) > 0 {
@@ -231,14 +244,15 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		return nil, err
 	}
 	var config Config = &STDClientConfig{
-		ctx:                  ctx,
-		config:               &tlsConfig,
-		serverName:           serverName,
-		disableSNI:           options.DisableSNI,
-		verifyServerName:     options.DisableSNI && !options.Insecure,
-		certificatePinSHA256: certificatePin,
-		handshakeTimeout:     handshakeTimeout,
-		clientHello:          clientHello,
+		ctx:                   ctx,
+		config:                &tlsConfig,
+		serverName:            serverName,
+		certificateServerName: options.CertificateServerName,
+		disableSNI:            options.DisableSNI,
+		verifyServerName:      (options.DisableSNI || options.CertificateServerName != "") && !options.Insecure && len(certificatePin) == 0 && len(options.CertificateSHA256) == 0 && len(options.CertificatePublicKeySHA256) == 0,
+		certificatePinSHA256:  certificatePin,
+		handshakeTimeout:      handshakeTimeout,
+		clientHello:           clientHello,
 	}
 	config.SetServerName(serverName)
 	if options.ECH != nil && options.ECH.Enabled {
