@@ -137,6 +137,9 @@ func (w *systemDevice) Read(bufs [][]byte, sizes []int, offset int) (count int, 
 			count = 1
 		}
 	}
+	if count > 0 && w.options.OnSystemPacket != nil {
+		w.options.OnSystemPacket()
+	}
 	return
 }
 
