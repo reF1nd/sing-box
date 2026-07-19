@@ -39,6 +39,18 @@ import (
 	"go4.org/netipx"
 )
 
+const (
+	networkPauseGracePeriod = time.Second
+	maxPendingWakePackets   = 64
+)
+
+type pendingWakePacket struct {
+	peer   *wireguard.Peer[struct{}]
+	buffer *buf.Buffer
+}
+
+var errNetworkPaused = E.New("network is paused")
+
 var (
 	_ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*Endpoint)(nil)
@@ -81,6 +93,16 @@ type Endpoint struct {
 	bindAccess           sync.Mutex
 	started              atomic.Bool
 	innerDNSQueryOptions adapter.DNSQueryOptions
+	wakeInFlight         atomic.Bool
+	pendingWakeAccess    sync.Mutex
+	pendingWakeQueue     []pendingWakePacket
+	pendingWakeClosed    bool
+	pendingWakeActive    atomic.Bool
+	pauseAccess          sync.Mutex
+	pauseUpdated         chan struct{}
+	done                 chan struct{}
+	closeOnce            sync.Once
+	closeErr             error
 }
 
 type peerConfig struct {
@@ -103,6 +125,8 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		onDemand:       options.OnDemand,
 		listenPort:     options.ListenPort,
 		workers:        options.Workers,
+		pauseUpdated:   make(chan struct{}),
+		done:           make(chan struct{}),
 	}
 	if options.Detour.Tag != "" && options.ListenPort != 0 {
 		return nil, E.New("`listen_port` is conflict with `detour`")
@@ -255,7 +279,12 @@ func (w *Endpoint) initialize() error {
 			return w.device.WriteInboundBuffers(packetBuffers)
 		},
 		NewOutboundQueue: func(write func(packetBuffers []*buf.Buffer)) io.Closer {
-			return w.device.NewOutboundQueue(write)
+			return w.device.NewOutboundQueue(func(packetBuffers []*buf.Buffer) {
+				if w.enqueuePendingWakeBuffers(packetBuffers) {
+					return
+				}
+				write(packetBuffers)
+			})
 		},
 	})
 	if err != nil {
@@ -394,11 +423,16 @@ func (w *Endpoint) start(scope *adapter.Scope) error {
 	}
 	w.stateAccess.Lock()
 	defer w.stateAccess.Unlock()
+	select {
+	case <-w.done:
+		return net.ErrClosed
+	default:
+	}
 	w.pause = service.FromContext[pause.Manager](w.ctx)
 	if w.pause != nil {
 		w.pauseCallback = w.pause.RegisterCallback(w.onPauseUpdated)
 	}
-	if !w.suspended.Load() && (w.pause == nil || !w.pause.IsNetworkPaused()) {
+	if !w.suspended.Load() && !w.isNetworkPaused() {
 		err = w.link.Start()
 		if err != nil {
 			return err
@@ -409,20 +443,35 @@ func (w *Endpoint) start(scope *adapter.Scope) error {
 }
 
 func (w *Endpoint) close() error {
-	w.stateAccess.Lock()
-	w.active = false
-	if w.pauseCallback != nil {
-		w.pause.UnregisterCallback(w.pauseCallback)
-		w.pauseCallback = nil
-	}
-	w.stateAccess.Unlock()
-	err := w.link.Close()
-	for _, peer := range w.peers {
-		if peer.stack != nil {
-			err = E.Errors(err, peer.stack.close())
+	w.closeOnce.Do(func() {
+		close(w.done)
+		w.notifyPauseUpdated()
+		w.stateAccess.Lock()
+		w.active = false
+		if w.pauseCallback != nil {
+			w.pause.UnregisterCallback(w.pauseCallback)
+			w.pauseCallback = nil
 		}
-	}
-	return err
+		w.pendingWakeAccess.Lock()
+		w.pendingWakeClosed = true
+		pending := w.pendingWakeQueue
+		w.pendingWakeQueue = nil
+		w.pendingWakeActive.Store(false)
+		w.pendingWakeAccess.Unlock()
+		w.stateAccess.Unlock()
+		releasePendingWake(pending)
+		var err error
+		if w.link != nil {
+			err = w.link.Close()
+		}
+		for _, peer := range w.peers {
+			if peer.stack != nil {
+				err = E.Errors(err, peer.stack.close())
+			}
+		}
+		w.closeErr = err
+	})
+	return w.closeErr
 }
 
 func (w *Endpoint) MultiplexEnabled() bool {
@@ -441,28 +490,311 @@ func (w *Endpoint) OnDemand() bool {
 }
 
 func (w *Endpoint) SetKeepIdleConnections(keep bool) {
+	var pending []pendingWakePacket
 	w.stateAccess.Lock()
-	defer w.stateAccess.Unlock()
 	suspended := !keep
 	if !w.active || w.suspended.Load() == suspended {
+		w.stateAccess.Unlock()
 		return
 	}
 	if suspended {
+		w.pendingWakeAccess.Lock()
 		w.suspended.Store(true)
+		pending = w.pendingWakeQueue
+		w.pendingWakeQueue = nil
+		w.pendingWakeActive.Store(false)
+		w.pendingWakeAccess.Unlock()
 		w.link.Suspend()
+		w.stateAccess.Unlock()
+		releasePendingWake(pending)
 		return
 	}
-	if w.pause == nil || !w.pause.IsNetworkPaused() {
-		w.startLink()
+	if w.isNetworkPaused() {
+		w.suspended.Store(false)
+		w.stateAccess.Unlock()
+		return
+	}
+	if err := w.startLink(); err == nil {
+		pending = w.markLinkRunningLocked()
+		w.stateAccess.Unlock()
+		w.flushPendingWake(pending)
+		return
 	}
 	w.suspended.Store(false)
+	w.stateAccess.Unlock()
 }
 
-func (w *Endpoint) startLink() {
+func (w *Endpoint) isNetworkPaused() bool {
+	return w.pause != nil && w.pause.IsNetworkPaused()
+}
+
+func (w *Endpoint) notifyPauseUpdated() {
+	w.pauseAccess.Lock()
+	if w.pauseUpdated != nil {
+		close(w.pauseUpdated)
+		w.pauseUpdated = make(chan struct{})
+	}
+	w.pauseAccess.Unlock()
+}
+
+func (w *Endpoint) pauseUpdatedChan() <-chan struct{} {
+	w.pauseAccess.Lock()
+	ch := w.pauseUpdated
+	w.pauseAccess.Unlock()
+	return ch
+}
+
+func (w *Endpoint) waitNetworkActive(ctx context.Context) error {
+	if !w.isNetworkPaused() {
+		return nil
+	}
+	timer := time.NewTimer(networkPauseGracePeriod)
+	defer timer.Stop()
+	for w.isNetworkPaused() {
+		updated := w.pauseUpdatedChan()
+		if !w.isNetworkPaused() {
+			return nil
+		}
+		select {
+		case <-w.done:
+			return net.ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			if !w.isNetworkPaused() {
+				return nil
+			}
+			return errNetworkPaused
+		case <-updated:
+		}
+	}
+	return nil
+}
+
+func (w *Endpoint) needsWake() bool {
+	return w.suspended.Load() || (w.link != nil && w.link.Pending())
+}
+
+func (w *Endpoint) shouldQueuePacket() bool {
+	return w.needsWake() || w.pendingWakeActive.Load()
+}
+
+func releasePendingWake(pending []pendingWakePacket) {
+	for _, entry := range pending {
+		if entry.buffer != nil {
+			entry.buffer.Release()
+		}
+	}
+}
+
+func (w *Endpoint) markLinkRunningLocked() []pendingWakePacket {
+	w.pendingWakeAccess.Lock()
+	w.suspended.Store(false)
+	pending := w.pendingWakeQueue
+	w.pendingWakeQueue = nil
+	w.pendingWakeActive.Store(false)
+	w.pendingWakeAccess.Unlock()
+	return pending
+}
+
+func (w *Endpoint) takePendingWake() []pendingWakePacket {
+	w.pendingWakeAccess.Lock()
+	pending := w.pendingWakeQueue
+	w.pendingWakeQueue = nil
+	w.pendingWakeActive.Store(false)
+	w.pendingWakeAccess.Unlock()
+	return pending
+}
+
+func (w *Endpoint) flushPendingWake(pending []pendingWakePacket) {
+	if len(pending) == 0 {
+		return
+	}
+	if w.wgDevice == nil {
+		releasePendingWake(pending)
+		return
+	}
+	var (
+		currentPeer *wireguard.Peer[struct{}]
+		batch       []*buf.Buffer
+	)
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if currentPeer != nil {
+			buf.ReleaseMulti(currentPeer.WriteBuffers(batch))
+		} else {
+			w.writeMainBuffers(batch)
+		}
+		batch = nil
+	}
+	for _, entry := range pending {
+		if entry.buffer == nil {
+			continue
+		}
+		if len(batch) > 0 && entry.peer != currentPeer {
+			flushBatch()
+		}
+		currentPeer = entry.peer
+		batch = append(batch, entry.buffer)
+	}
+	flushBatch()
+}
+
+func (w *Endpoint) enqueuePendingWakeBuffers(packetBuffers []*buf.Buffer) bool {
+	return w.enqueuePendingWakeBuffersForPeer(nil, packetBuffers)
+}
+
+func (w *Endpoint) enqueuePendingWakeBuffersForPeer(peer *wireguard.Peer[struct{}], packetBuffers []*buf.Buffer) bool {
+	if len(packetBuffers) == 0 {
+		return false
+	}
+	if !w.shouldQueuePacket() {
+		return false
+	}
+	var dropped []pendingWakePacket
+	w.pendingWakeAccess.Lock()
+	if w.pendingWakeClosed {
+		w.pendingWakeAccess.Unlock()
+		buf.ReleaseMulti(packetBuffers)
+		return true
+	}
+	if !w.shouldQueuePacket() {
+		w.pendingWakeAccess.Unlock()
+		return false
+	}
+	for _, packetBuffer := range packetBuffers {
+		if packetBuffer == nil {
+			continue
+		}
+		w.pendingWakeQueue = append(w.pendingWakeQueue, pendingWakePacket{
+			peer:   peer,
+			buffer: packetBuffer,
+		})
+	}
+	if excess := len(w.pendingWakeQueue) - maxPendingWakePackets; excess > 0 {
+		dropped = append(dropped, w.pendingWakeQueue[:excess]...)
+		copy(w.pendingWakeQueue, w.pendingWakeQueue[excess:])
+		clear(w.pendingWakeQueue[len(w.pendingWakeQueue)-excess:])
+		w.pendingWakeQueue = w.pendingWakeQueue[:len(w.pendingWakeQueue)-excess]
+	}
+	w.pendingWakeActive.Store(len(w.pendingWakeQueue) > 0)
+	w.pendingWakeAccess.Unlock()
+	releasePendingWake(dropped)
+	// Always request async drain after enqueuing so packets cannot be orphaned
+	// if Link.Pending() transitions back to false between unlock and schedule.
+	w.triggerAsyncWake()
+	return true
+}
+
+func (w *Endpoint) triggerAsyncWake() {
+	if !w.started.Load() {
+		return
+	}
+	select {
+	case <-w.done:
+		return
+	default:
+	}
+	if !w.wakeInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	go w.runAsyncWake()
+}
+
+func (w *Endpoint) runAsyncWake() {
+	for {
+		w.recoverAsyncOnce()
+		w.wakeInFlight.Store(false)
+		select {
+		case <-w.done:
+			return
+		default:
+		}
+		// Recheck for packets enqueued before wakeInFlight cleared; do not spin
+		// on Pending() alone when no queued packets remain.
+		if !w.pendingWakeActive.Load() || w.isNetworkPaused() {
+			return
+		}
+		if !w.wakeInFlight.CompareAndSwap(false, true) {
+			return
+		}
+	}
+}
+
+func (w *Endpoint) recoverAsyncOnce() {
+	w.stateAccess.Lock()
+	select {
+	case <-w.done:
+		w.stateAccess.Unlock()
+		releasePendingWake(w.takePendingWake())
+		return
+	default:
+	}
+	if !w.active || w.isNetworkPaused() {
+		w.stateAccess.Unlock()
+		releasePendingWake(w.takePendingWake())
+		return
+	}
+	if !w.suspended.Load() && w.link != nil && w.link.Running() {
+		pending := w.markLinkRunningLocked()
+		w.stateAccess.Unlock()
+		w.flushPendingWake(pending)
+		return
+	}
+	if err := w.startLink(); err != nil {
+		w.stateAccess.Unlock()
+		releasePendingWake(w.takePendingWake())
+		return
+	}
+	pending := w.markLinkRunningLocked()
+	w.stateAccess.Unlock()
+	w.flushPendingWake(pending)
+}
+
+func (w *Endpoint) ensureLinkStarted(ctx context.Context) error {
+	if err := w.waitNetworkActive(ctx); err != nil {
+		return err
+	}
+	w.stateAccess.Lock()
+	select {
+	case <-w.done:
+		w.stateAccess.Unlock()
+		return net.ErrClosed
+	default:
+	}
+	if !w.active {
+		w.stateAccess.Unlock()
+		return net.ErrClosed
+	}
+	if w.isNetworkPaused() {
+		w.stateAccess.Unlock()
+		return errNetworkPaused
+	}
+	if !w.suspended.Load() && w.link != nil && w.link.Running() {
+		pending := w.markLinkRunningLocked()
+		w.stateAccess.Unlock()
+		w.flushPendingWake(pending)
+		return nil
+	}
+	err := w.startLink()
+	if err != nil {
+		w.stateAccess.Unlock()
+		return err
+	}
+	pending := w.markLinkRunningLocked()
+	w.stateAccess.Unlock()
+	w.flushPendingWake(pending)
+	return nil
+}
+
+func (w *Endpoint) startLink() error {
 	err := w.link.Start()
 	if err != nil {
 		w.logger.Error(E.Cause(err, "start WireGuard"))
 	}
+	return err
 }
 
 func (w *Endpoint) updateBind(ctx context.Context) {
@@ -472,49 +804,82 @@ func (w *Endpoint) updateBind(ctx context.Context) {
 		return
 	}
 	w.stateAccess.Lock()
-	defer w.stateAccess.Unlock()
-	if !w.active {
+	if !w.active || w.isNetworkPaused() {
+		w.stateAccess.Unlock()
 		return
 	}
 	err := w.link.Rebind()
 	if err != nil {
+		w.stateAccess.Unlock()
 		w.logger.Error(E.Cause(err, "update bind"))
+		return
 	}
+	if w.link.Running() {
+		pending := w.markLinkRunningLocked()
+		w.stateAccess.Unlock()
+		w.flushPendingWake(pending)
+		return
+	}
+	w.stateAccess.Unlock()
 }
 
 func (w *Endpoint) onPauseUpdated(event int) {
 	switch event {
 	case pause.EventNetworkPause, pause.EventNetworkWake:
+		w.notifyPauseUpdated()
 		go w.updateNetworkPause(event == pause.EventNetworkPause)
 	}
 }
 
 func (w *Endpoint) updateNetworkPause(paused bool) {
 	w.stateAccess.Lock()
-	defer w.stateAccess.Unlock()
 	if !w.active || paused != w.pause.IsNetworkPaused() {
+		w.stateAccess.Unlock()
 		return
 	}
 	if paused {
 		w.link.Suspend()
-	} else if !w.suspended.Load() {
-		w.startLink()
+		w.stateAccess.Unlock()
+		releasePendingWake(w.takePendingWake())
+		return
 	}
+	if !w.suspended.Load() {
+		if err := w.startLink(); err == nil {
+			pending := w.markLinkRunningLocked()
+			w.stateAccess.Unlock()
+			w.flushPendingWake(pending)
+			return
+		}
+	}
+	w.stateAccess.Unlock()
 }
 
-func (w *Endpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
-	if w.suspended.Load() {
-		buf.ReleaseMulti(packetBuffers)
-		return nil
-	}
+func (w *Endpoint) writeMainBuffers(packetBuffers []*buf.Buffer) {
 	unmatched := w.wgDevice.WriteBuffers(packetBuffers)
 	if len(unmatched) > 0 {
 		w.writeUnmatched(unmatched)
 	}
+}
+
+func (w *Endpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
+	if len(packetBuffers) == 0 {
+		if w.shouldQueuePacket() {
+			w.triggerAsyncWake()
+		}
+		return nil
+	}
+	if w.enqueuePendingWakeBuffers(packetBuffers) {
+		return nil
+	}
+	w.writeMainBuffers(packetBuffers)
 	return nil
 }
 
 func (w *Endpoint) writeUnmatched(packetBuffers []*buf.Buffer) {
+	if w.device == nil {
+		buf.ReleaseMulti(packetBuffers)
+		return
+	}
 	headroom := w.device.FrontHeadroom()
 	inet4Address, inet6Address := w.device.PortAddresses()
 	replies := make([]*buf.Buffer, 0, len(packetBuffers))
@@ -596,8 +961,31 @@ func (w *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination 
 }
 
 func (w *Endpoint) WritePackets(packets [][]byte) error {
-	if !w.started.Load() || w.suspended.Load() {
+	if !w.started.Load() {
 		return E.New("WireGuard is not ready yet")
+	}
+	if w.shouldQueuePacket() {
+		if w.isNetworkPaused() {
+			return errNetworkPaused
+		}
+		front := w.wgDevice.FrontHeadroom()
+		rear := w.wgDevice.RearHeadroom()
+		buffers := make([]*buf.Buffer, 0, len(packets))
+		for _, packet := range packets {
+			b := buf.NewSize(front + len(packet) + rear)
+			b.Advance(front)
+			b.Write(packet)
+			buffers = append(buffers, b)
+		}
+		if len(buffers) == 0 {
+			w.triggerAsyncWake()
+			return nil
+		}
+		if w.enqueuePendingWakeBuffers(buffers) {
+			return nil
+		}
+		w.writeMainBuffers(buffers)
+		return nil
 	}
 	unmatched := w.wgDevice.WritePackets(packets)
 	if len(unmatched) > 0 {
@@ -660,8 +1048,8 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	if !w.started.Load() {
 		return nil, E.New("WireGuard is not ready yet")
 	}
-	if w.suspended.Load() {
-		return nil, endpoint.ErrSuspended
+	if err := w.ensureLinkStarted(ctx); err != nil {
+		return nil, err
 	}
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, w.innerDNSQueryOptions)
@@ -680,8 +1068,8 @@ func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination 
 	if !w.started.Load() {
 		return nil, netip.Addr{}, E.New("WireGuard is not ready yet")
 	}
-	if w.suspended.Load() {
-		return nil, netip.Addr{}, endpoint.ErrSuspended
+	if err := w.ensureLinkStarted(ctx); err != nil {
+		return nil, netip.Addr{}, err
 	}
 	if destination.IsDomain() {
 		destinationAddresses, err := w.dnsRouter.Lookup(ctx, destination.Fqdn, w.innerDNSQueryOptions)
