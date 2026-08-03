@@ -92,6 +92,7 @@ type ProviderRemote struct {
 
 	overrideDialer *option.OverrideDialerOptions
 	overrideTLS    *option.OverrideTLSOptions
+	overrideAnyTLS *option.OverrideAnyTLSOptions
 }
 
 type pendingCachePromotion struct {
@@ -183,6 +184,7 @@ func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory lo
 
 		overrideDialer: options.OverrideDialer,
 		overrideTLS:    options.OverrideTLS,
+		overrideAnyTLS: options.OverrideAnyTLS,
 
 		//nolint:staticcheck
 		downloadDetour: options.DownloadDetour,
@@ -1151,7 +1153,7 @@ func redactURLError(err error) error {
 }
 
 func (s *ProviderRemote) updateProviderFromContent(content string) error {
-	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, content, s.overrideDialer, s.overrideTLS, s.Tag())
+	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, content, s.overrideDialer, s.overrideTLS, s.overrideAnyTLS, s.Tag())
 	if err != nil {
 		return err
 	}

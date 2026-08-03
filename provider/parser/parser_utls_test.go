@@ -34,7 +34,7 @@ func TestOverrideTLSOptionRealityWithSPKIPinningRejected(t *testing.T) {
 		},
 	}}, nil, &option.OverrideTLSOptions{
 		CertificatePublicKeySHA256: &spki,
-	}, nil, "")
+	}, nil, nil, "")
 
 	_, err := tls.NewClient(context.Background(), logger.NOP(), "reality.example", *nodes[0].Options.(*option.VLESSOutboundOptions).TLS)
 	require.ErrorContains(t, err, "conflict with reality")

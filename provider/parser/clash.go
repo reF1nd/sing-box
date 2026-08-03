@@ -573,11 +573,13 @@ type AnyTLSOption struct {
 	DialerOptions            `yaml:",inline"`
 	ServerOptions            `yaml:",inline"`
 	TLSOptions               `yaml:",inline"`
-	Password                 string           `yaml:"password"`
-	UDP                      bool             `yaml:"udp,omitempty"`
-	IdleSessionCheckInterval clashDurationInt `yaml:"idle-session-check-interval,omitempty"`
-	IdleSessionTimeout       clashDurationInt `yaml:"idle-session-timeout,omitempty"`
-	MinIdleSession           int              `yaml:"min-idle-session,omitempty"`
+	Password                 string              `yaml:"password"`
+	UDP                      bool                `yaml:"udp,omitempty"`
+	IdleSessionCheckInterval clashDurationInt    `yaml:"idle-session-check-interval,omitempty"`
+	IdleSessionTimeout       clashDurationInt    `yaml:"idle-session-timeout,omitempty"`
+	MinIdleSession           int                 `yaml:"min-idle-session,omitempty"`
+	ClientMetadata           clashOptionalString `yaml:"client-metadata,omitempty"`
+	DisableReuse             bool                `yaml:"disable-reuse,omitempty"`
 }
 
 func (a *AnyTLSOption) Build() any {
@@ -590,6 +592,8 @@ func (a *AnyTLSOption) Build() any {
 		IdleSessionCheckInterval:    clashDuration(int64(a.IdleSessionCheckInterval), time.Second),
 		IdleSessionTimeout:          clashDuration(int64(a.IdleSessionTimeout), time.Second),
 		MinIdleSession:              a.MinIdleSession,
+		ClientMetadata:              a.ClientMetadata.Value,
+		DisableReuse:                a.DisableReuse,
 	}
 }
 
@@ -597,6 +601,24 @@ const (
 	clashHysteriaMinHopInterval      = 5
 	clashHysteria2DefaultHopInterval = 30
 )
+
+type clashOptionalString struct {
+	Value *string
+}
+
+func (s *clashOptionalString) UnmarshalYAML(value *yaml.Node) error {
+	s.Value = nil
+	node := derefClashYAMLNode(value)
+	if node == nil || node.Kind != yaml.ScalarNode || node.ShortTag() == "!!null" {
+		return nil
+	}
+	var decoded string
+	if err := node.Decode(&decoded); err != nil {
+		return nil
+	}
+	s.Value = &decoded
+	return nil
+}
 
 func clashHysteriaHopInterval(seconds int64) badoption.Duration {
 	if seconds < clashHysteriaMinHopInterval {
