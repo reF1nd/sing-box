@@ -79,6 +79,7 @@ proxies:
 		clashSub,
 		dialerOverride,
 		tlsOverride,
+		nil,
 		"sub",
 	)
 	require.NoError(t, err)
@@ -130,7 +131,7 @@ proxies:
 	})
 	nativeCtx := service.ContextWith[option.OutboundOptionsRegistry](t.Context(), outReg)
 	const nativeJSON = `{"outbounds":[{"type":"shadowsocks","tag":"native-ss","server":"192.0.2.50","server_port":8388,"method":"aes-128-gcm","password":"pw"}]}`
-	nativeOuts, _, err := ParseSubscription(nativeCtx, nativeJSON, dialerOverride, nil, "sub")
+	nativeOuts, _, err := ParseSubscription(nativeCtx, nativeJSON, dialerOverride, nil, nil, "sub")
 	require.NoError(t, err)
 	require.Len(t, nativeOuts, 1)
 	require.Equal(t, C.TypeShadowsocks, nativeOuts[0].Type)
@@ -143,7 +144,7 @@ proxies:
 	alpnOverride := &option.OverrideTLSOptions{
 		ALPN: common.Ptr(badoption.Listable[string]{"http/1.1"}),
 	}
-	alpnOuts, _, err := ParseSubscription(t.Context(), clashSub, nil, alpnOverride, "sub")
+	alpnOuts, _, err := ParseSubscription(t.Context(), clashSub, nil, alpnOverride, nil, "sub")
 	require.NoError(t, err)
 	for _, ob := range alpnOuts {
 		if ob.Type == C.TypeShadowTLS {

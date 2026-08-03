@@ -30,7 +30,7 @@ func TestOverrideTLSOptionNaiveWithSPKIPinningRejected(t *testing.T) {
 	}}, nil, &option.OverrideTLSOptions{
 		Enabled:                    common.Ptr(true),
 		CertificatePublicKeySHA256: &spki,
-	}, nil, "")
+	}, nil, nil, "")
 
 	opts := nodes[0].Options.(*option.NaiveOutboundOptions)
 	require.NotNil(t, opts.TLS)

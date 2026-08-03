@@ -727,3 +727,234 @@ proxies:
 	require.Equal(t, "http", snellOptions.ObfsOptions.ObfsMode)
 	require.Equal(t, "example.com", snellOptions.ObfsOptions.ObfsHost)
 }
+
+func TestParseClashAnyTLSDisableReuse(t *testing.T) {
+	outbounds, endpoints, err := ParseClashSubscription(context.Background(), `
+proxies:
+  - name: anytls-out
+    type: anytls
+    server: 127.0.0.1
+    port: 443
+    password: password
+    disable-reuse: true
+`)
+	require.NoError(t, err)
+	require.Empty(t, endpoints)
+	require.Len(t, outbounds, 1)
+
+	anyTLSOptions, ok := outbounds[0].Options.(*option.AnyTLSOutboundOptions)
+	require.True(t, ok)
+	require.True(t, anyTLSOptions.DisableReuse)
+}
+
+func TestParseClashAnyTLSClientMetadata(t *testing.T) {
+	t.Parallel()
+	outbounds, endpoints, err := ParseClashSubscription(t.Context(), `
+x-base: &base_anytls
+  type: anytls
+  server: 192.0.2.1
+  port: 443
+  password: password
+  client-metadata: inherited
+proxies:
+  - name: with-metadata
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: password
+    client-metadata: mihomo
+  - name: with-empty
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: password
+    client-metadata: ""
+  - name: with-null
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: password
+    client-metadata: null
+  - name: without-metadata
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: password
+  - name: merged-inherited
+    <<: *base_anytls
+  - name: merged-override-empty
+    <<: *base_anytls
+    client-metadata: ""
+  - name: with-numeric-scalar
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: password
+    client-metadata: 123
+  - name: with-seq-non-scalar
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: password
+    client-metadata: []
+  - name: with-map-non-scalar
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: password
+    client-metadata:
+      client: mihomo
+  - name: sibling-trojan
+    type: trojan
+    server: 192.0.2.2
+    port: 443
+    password: secret
+`)
+	require.NoError(t, err)
+	require.Empty(t, endpoints)
+	require.Len(t, outbounds, 10)
+
+	expected := []struct {
+		tag   string
+		value *string
+	}{
+		{tag: "with-metadata", value: new("mihomo")},
+		{tag: "with-empty", value: new("")},
+		{tag: "with-null", value: nil},
+		{tag: "without-metadata", value: nil},
+		{tag: "merged-inherited", value: new("inherited")},
+		{tag: "merged-override-empty", value: new("")},
+		{tag: "with-numeric-scalar", value: new("123")},
+		{tag: "with-seq-non-scalar", value: nil},
+		{tag: "with-map-non-scalar", value: nil},
+	}
+	for i, tc := range expected {
+		require.Equal(t, tc.tag, outbounds[i].Tag)
+		opts, ok := outbounds[i].Options.(*option.AnyTLSOutboundOptions)
+		require.True(t, ok)
+		if tc.value == nil {
+			require.Nil(t, opts.ClientMetadata)
+		} else {
+			require.NotNil(t, opts.ClientMetadata)
+			require.Equal(t, *tc.value, *opts.ClientMetadata)
+		}
+	}
+	require.Equal(t, "sibling-trojan", outbounds[9].Tag)
+	require.Equal(t, C.TypeTrojan, outbounds[9].Type)
+}
+
+func TestParseSubscriptionClashAnyTLSOverrides(t *testing.T) {
+	t.Parallel()
+	const subWithMetadata = `
+proxies:
+  - name: anytls-node
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: secret
+    idle-session-check-interval: 60
+    idle-session-timeout: 120
+    min-idle-session: 3
+    client-metadata: mihomo
+    disable-reuse: true
+`
+	const subWithEmpty = `
+proxies:
+  - name: anytls-node
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: secret
+    client-metadata: ""
+`
+	const subWithoutMetadata = `
+proxies:
+  - name: anytls-node
+    type: anytls
+    server: 192.0.2.1
+    port: 443
+    password: secret
+`
+	testCases := []struct {
+		name             string
+		content          string
+		override         *option.OverrideAnyTLSOptions
+		wantMetadata     *string
+		wantDisableReuse bool
+		checkDurations   bool
+	}{
+		{
+			name:         "unset metadata and nil override",
+			content:      subWithoutMetadata,
+			wantMetadata: nil,
+		},
+		{
+			name:             "clash metadata preserved without override",
+			content:          subWithMetadata,
+			wantMetadata:     new("mihomo"),
+			wantDisableReuse: true,
+			checkDurations:   true,
+		},
+		{
+			name:         "clash explicit empty metadata preserved without override",
+			content:      subWithEmpty,
+			wantMetadata: new(""),
+		},
+		{
+			name:             "override replaces clash metadata",
+			content:          subWithMetadata,
+			override:         &option.OverrideAnyTLSOptions{ClientMetadata: new("custom")},
+			wantMetadata:     new("custom"),
+			wantDisableReuse: true,
+			checkDurations:   true,
+		},
+		{
+			name:             "override clears clash metadata to empty",
+			content:          subWithMetadata,
+			override:         &option.OverrideAnyTLSOptions{ClientMetadata: new("")},
+			wantMetadata:     new(""),
+			wantDisableReuse: true,
+			checkDurations:   true,
+		},
+		{
+			name:         "override sets metadata when clash omitted",
+			content:      subWithoutMetadata,
+			override:     &option.OverrideAnyTLSOptions{ClientMetadata: new("custom")},
+			wantMetadata: new("custom"),
+		},
+		{
+			name:             "disable_reuse override keeps clash metadata",
+			content:          subWithMetadata,
+			override:         &option.OverrideAnyTLSOptions{DisableReuse: new(false)},
+			wantMetadata:     new("mihomo"),
+			wantDisableReuse: false,
+			checkDurations:   true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			outbounds, endpoints, err := ParseSubscription(t.Context(), tc.content, nil, nil, tc.override, "sub")
+			require.NoError(t, err)
+			require.Empty(t, endpoints)
+			require.Len(t, outbounds, 1)
+
+			opts, ok := outbounds[0].Options.(*option.AnyTLSOutboundOptions)
+			require.True(t, ok)
+			require.Equal(t, "secret", opts.Password)
+			require.Equal(t, tc.wantDisableReuse, opts.DisableReuse)
+			if tc.wantMetadata == nil {
+				require.Nil(t, opts.ClientMetadata)
+			} else {
+				require.NotNil(t, opts.ClientMetadata)
+				require.Equal(t, *tc.wantMetadata, *opts.ClientMetadata)
+			}
+			if tc.checkDurations {
+				require.Equal(t, 60*time.Second, opts.IdleSessionCheckInterval.Build())
+				require.Equal(t, 120*time.Second, opts.IdleSessionTimeout.Build())
+				require.Equal(t, 3, opts.MinIdleSession)
+			}
+		})
+	}
+}

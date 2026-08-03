@@ -38,13 +38,13 @@ func wrapSubscriptionParser(fn func(ctx context.Context, content string) ([]opti
 	}
 }
 
-func ParseSubscription(ctx context.Context, content string, overrideDialerOptions *option.OverrideDialerOptions, overrideTLSOptions *option.OverrideTLSOptions, providerTag string) ([]option.Outbound, []option.Endpoint, error) {
+func ParseSubscription(ctx context.Context, content string, overrideDialerOptions *option.OverrideDialerOptions, overrideTLSOptions *option.OverrideTLSOptions, overrideAnyTLSOptions *option.OverrideAnyTLSOptions, providerTag string) ([]option.Outbound, []option.Endpoint, error) {
 	var pErr error
 	for _, parser := range subscriptionParsers {
 		parsed, err := parser(ctx, content)
 		if len(parsed.outbounds) > 0 || len(parsed.endpoints) > 0 {
 			tags := providerTags(parsed.outbounds, parsed.endpoints)
-			return overrideOutboundsWithMeta(parsed.outbounds, overrideDialerOptions, overrideTLSOptions, tags, providerTag, parsed.generatedShadowTLSUsers),
+			return overrideOutboundsWithMeta(parsed.outbounds, overrideDialerOptions, overrideTLSOptions, overrideAnyTLSOptions, tags, providerTag, parsed.generatedShadowTLSUsers),
 				overrideEndpoints(parsed.endpoints, overrideDialerOptions, tags, providerTag),
 				nil
 		}
@@ -64,11 +64,11 @@ func providerTags(outbounds []option.Outbound, endpoints []option.Endpoint) []st
 	return tags
 }
 
-func overrideOutbounds(outbounds []option.Outbound, overrideDialerOptions *option.OverrideDialerOptions, overrideTLSOptions *option.OverrideTLSOptions, tags []string, providerTag string) []option.Outbound {
-	return overrideOutboundsWithMeta(outbounds, overrideDialerOptions, overrideTLSOptions, tags, providerTag, nil)
+func overrideOutbounds(outbounds []option.Outbound, overrideDialerOptions *option.OverrideDialerOptions, overrideTLSOptions *option.OverrideTLSOptions, overrideAnyTLSOptions *option.OverrideAnyTLSOptions, tags []string, providerTag string) []option.Outbound {
+	return overrideOutboundsWithMeta(outbounds, overrideDialerOptions, overrideTLSOptions, overrideAnyTLSOptions, tags, providerTag, nil)
 }
 
-func overrideOutboundsWithMeta(outbounds []option.Outbound, overrideDialerOptions *option.OverrideDialerOptions, overrideTLSOptions *option.OverrideTLSOptions, tags []string, providerTag string, generatedShadowTLSUsers map[int]bool) []option.Outbound {
+func overrideOutboundsWithMeta(outbounds []option.Outbound, overrideDialerOptions *option.OverrideDialerOptions, overrideTLSOptions *option.OverrideTLSOptions, overrideAnyTLSOptions *option.OverrideAnyTLSOptions, tags []string, providerTag string, generatedShadowTLSUsers map[int]bool) []option.Outbound {
 	var parsedOutbounds []option.Outbound
 	for i, outbound := range outbounds {
 		dialerOverride := overrideDialerOptions
@@ -124,6 +124,14 @@ func overrideOutboundsWithMeta(outbounds []option.Outbound, overrideDialerOption
 			options := outbound.Options.(*option.AnyTLSOutboundOptions)
 			options.DialerOptions = overrideDialerOption(options.DialerOptions, dialerOverride, tags, providerTag)
 			options.OutboundTLSOptionsContainer.TLS = overrideTLSOption(options.OutboundTLSOptionsContainer.TLS, overrideTLSOptions)
+			if overrideAnyTLSOptions != nil {
+				if overrideAnyTLSOptions.ClientMetadata != nil {
+					options.ClientMetadata = overrideAnyTLSOptions.ClientMetadata
+				}
+				if overrideAnyTLSOptions.DisableReuse != nil {
+					options.DisableReuse = *overrideAnyTLSOptions.DisableReuse
+				}
+			}
 			outbound.Options = options
 		case C.TypeShadowsocks:
 			options := outbound.Options.(*option.ShadowsocksOutboundOptions)
