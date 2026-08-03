@@ -23,6 +23,61 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOverrideAnyTLSOptions(t *testing.T) {
+	testCases := []struct {
+		name                   string
+		clientMetadata         *string
+		disableReuse           bool
+		override               *option.OverrideAnyTLSOptions
+		expectedClientMetadata *string
+		expectedDisableReuse   bool
+	}{
+		{
+			name: "preserve unset",
+		},
+		{
+			name:                   "preserve value",
+			clientMetadata:         common.Ptr("original-client/1.0"),
+			disableReuse:           true,
+			expectedClientMetadata: common.Ptr("original-client/1.0"),
+			expectedDisableReuse:   true,
+		},
+		{
+			name:           "clear",
+			clientMetadata: common.Ptr("original-client/1.0"),
+			disableReuse:   true,
+			override: &option.OverrideAnyTLSOptions{
+				ClientMetadata: common.Ptr(""),
+				DisableReuse:   common.Ptr(false),
+			},
+			expectedClientMetadata: common.Ptr(""),
+		},
+		{
+			name: "replace",
+			override: &option.OverrideAnyTLSOptions{
+				ClientMetadata: common.Ptr("custom-client/1.0"),
+				DisableReuse:   common.Ptr(true),
+			},
+			expectedClientMetadata: common.Ptr("custom-client/1.0"),
+			expectedDisableReuse:   true,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			outbounds := overrideOutbounds([]option.Outbound{{
+				Type: C.TypeAnyTLS,
+				Options: &option.AnyTLSOutboundOptions{
+					ClientMetadata: testCase.clientMetadata,
+					DisableReuse:   testCase.disableReuse,
+				},
+			}}, nil, nil, testCase.override, nil, "")
+			options := outbounds[0].Options.(*option.AnyTLSOutboundOptions)
+			require.Equal(t, testCase.expectedClientMetadata, options.ClientMetadata)
+			require.Equal(t, testCase.expectedDisableReuse, options.DisableReuse)
+		})
+	}
+}
+
 func TestOverrideTLSOptionCertificatePinAndConflicts(t *testing.T) {
 	pin := strings.Repeat("ab", 32)
 	outbounds := overrideOutbounds([]option.Outbound{{
@@ -38,7 +93,7 @@ func TestOverrideTLSOptionCertificatePinAndConflicts(t *testing.T) {
 		},
 	}}, nil, &option.OverrideTLSOptions{
 		CertificatePinSHA256: common.Ptr(pin),
-	}, nil, "")
+	}, nil, nil, "")
 	tlsOpts := outbounds[0].Options.(*option.TrojanOutboundOptions).TLS
 	require.Equal(t, pin, tlsOpts.CertificatePinSHA256)
 	_, err := tls.NewClient(context.Background(), logger.NOP(), "example.com", *tlsOpts)
@@ -58,7 +113,7 @@ func TestOverrideTLSOptionCertificatePinAndConflicts(t *testing.T) {
 		},
 	}}, nil, &option.OverrideTLSOptions{
 		CertificatePinSHA256: common.Ptr(pin),
-	}, nil, "")
+	}, nil, nil, "")
 	_, err = tls.NewClient(context.Background(), logger.NOP(), "example.com", *conflictOutbounds[0].Options.(*option.TrojanOutboundOptions).TLS)
 	require.ErrorContains(t, err, "conflict")
 
@@ -132,7 +187,7 @@ func TestOverrideOutboundsAppliesTLSPinToNaive(t *testing.T) {
 	pinVal := pin
 	overridden := overrideOutbounds(outbounds, nil, &option.OverrideTLSOptions{
 		CertificatePinSHA256: &pinVal,
-	}, []string{"naive-node"}, "sub")
+	}, nil, []string{"naive-node"}, "sub")
 	require.Len(t, overridden, 1)
 	naiveOpts, ok := overridden[0].Options.(*option.NaiveOutboundOptions)
 	require.True(t, ok)
@@ -304,7 +359,7 @@ func TestOverrideTLSOptionFullFieldCoverageAndHandshakePinning(t *testing.T) {
 			},
 		}}, nil, &option.OverrideTLSOptions{
 			CertificatePublicKeySHA256: common.Ptr(badoption.Listable[[]byte]{wrongSPKI}),
-		}, nil, "")
+		}, nil, nil, "")
 		mergedTLS := nodes[0].Options.(*option.TrojanOutboundOptions).TLS
 		require.Empty(t, mergedTLS.CertificatePinSHA256)
 		tlsCfg, err := tls.NewClient(context.Background(), logger.NOP(), "pin.example", *mergedTLS)
@@ -338,7 +393,7 @@ func TestOverrideTLSOptionFullFieldCoverageAndHandshakePinning(t *testing.T) {
 			},
 		}}, nil, &option.OverrideTLSOptions{
 			CertificatePublicKeySHA256: common.Ptr(badoption.Listable[[]byte]{spkiHash[:]}),
-		}, nil, "")
+		}, nil, nil, "")
 		goodCfg, err := tls.NewClient(context.Background(), logger.NOP(), "pin.example", *goodNodes[0].Options.(*option.TrojanOutboundOptions).TLS)
 		require.NoError(t, err)
 		require.NoError(t, runHandshake(goodCfg))
@@ -370,7 +425,7 @@ func TestOverrideTLSOptionFullFieldCoverageAndHandshakePinning(t *testing.T) {
 			CertificatePath:       common.Ptr(caPath),
 			ClientCertificatePath: common.Ptr(clientCertPath),
 			ClientKeyPath:         common.Ptr(clientKeyPath),
-		}, nil, "")
+		}, nil, nil, "")
 		mergedTLS := nodes[0].Options.(*option.TrojanOutboundOptions).TLS
 		require.Empty(t, mergedTLS.Certificate)
 		require.Empty(t, mergedTLS.ClientCertificate)
