@@ -1,0 +1,1398 @@
+name: Fork verification
+
+on:
+  push:
+    branches:
+      - reF1nd-testing-next
+      - reF1nd-stable-next
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: fork-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  GOWORK: "off"
+
+jobs:
+  prepare:
+    name: Prepare verification plan
+    if: github.repository == 'reF1nd/sing-box'
+    runs-on: ubuntu-24.04
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      go_version: ${{ steps.plan.outputs.go_version }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+      first_sha: ${{ steps.plan.outputs.first_sha }}
+      core_tip: ${{ steps.plan.outputs.core_tip }}
+      before_sha: ${{ steps.plan.outputs.before_sha }}
+      change_kind: ${{ steps.plan.outputs.change_kind }}
+      use_sing_ffi: ${{ steps.plan.outputs.use_sing_ffi }}
+      has_ebpf: ${{ steps.plan.outputs.has_ebpf }}
+      clients_mode: ${{ steps.plan.outputs.clients_mode }}
+      sfa_sha: ${{ steps.plan.outputs.sfa_sha }}
+      sfd_sha: ${{ steps.plan.outputs.sfd_sha }}
+      sfw_sha: ${{ steps.plan.outputs.sfw_sha }}
+      run_vet_baseline: ${{ steps.plan.outputs.run_vet_baseline }}
+      run_static: ${{ steps.plan.outputs.run_static }}
+      run_percommit: ${{ steps.plan.outputs.run_percommit }}
+      run_macos: ${{ steps.plan.outputs.run_macos }}
+      run_windows: ${{ steps.plan.outputs.run_windows }}
+      run_linux: ${{ steps.plan.outputs.run_linux }}
+      run_sfa: ${{ steps.plan.outputs.run_sfa }}
+      run_sfd: ${{ steps.plan.outputs.run_sfd }}
+      run_sfw: ${{ steps.plan.outputs.run_sfw }}
+      sfa_commits_mode: ${{ steps.plan.outputs.sfa_commits_mode }}
+      vet_matrix: ${{ steps.plan.outputs.vet_matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Run portable CI script self-tests
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/ci_selftest.py
+
+      - name: Compute verification plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_NAME: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/prepare.py \
+            --repo . \
+            --repository "$REPO_NAME" \
+            --ref-name "$REF_NAME" \
+            --head-sha "$HEAD_SHA" \
+            --before-sha "$BEFORE_SHA" \
+            --plan-out "$RUNNER_TEMP/plan.json" \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary-out "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verification plan
+        uses: actions/upload-artifact@v7
+        with:
+          name: fork-verify-plan
+          path: ${{ runner.temp }}/plan.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+  vet_baseline:
+    name: Capture vet baseline
+    needs: prepare
+    if: needs.prepare.outputs.run_vet_baseline == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Cache Go modules (writer)
+        uses: actions/cache@v5
+        with:
+          path: ~/go/pkg/mod
+          key: fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-${{ hashFiles('go.sum', 'test/go.sum') }}
+          restore-keys: |
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-
+
+      - name: Warm module cache and capture base vet baseline
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          CORE_TIP: ${{ needs.prepare.outputs.core_tip }}
+          EXPECTED_GO: ${{ needs.prepare.outputs.go_version }}
+        run: |
+          set -euo pipefail
+          actual_go=$(go env GOVERSION)
+          echo "Go version: $actual_go (expected go$EXPECTED_GO)"
+          [[ "$actual_go" == "go$EXPECTED_GO" ]]
+
+          export GOCACHE="$RUNNER_TEMP/gocache"
+          mkdir -p "$GOCACHE" "$RUNNER_TEMP/baseline"
+
+          # Download root & test modules for HEAD and base so downstream shards only restore.
+          go mod download
+          (cd test && go mod download)
+
+          git worktree add --detach "$RUNNER_TEMP/base-wt" "$BASE_SHA"
+          trap 'git worktree remove --force "$RUNNER_TEMP/base-wt" >/dev/null 2>&1 || true' EXIT
+
+          (
+            cd "$RUNNER_TEMP/base-wt"
+            go mod download
+            T=$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_OTHERS)
+            EBPF_TAGS="$T"
+            [[ -d protocol/ebpf ]] && EBPF_TAGS="${T},with_ebpf"
+
+            capture() {
+              local out_file=$1
+              shift
+              set +e
+              raw=$("$@" 2>&1)
+              rc=$?
+              set -e
+              if [[ $rc -eq 0 ]]; then
+                : > "$out_file"
+              elif [[ $rc -eq 1 ]]; then
+                printf '%s\n' "$raw" | grep -v '^go: downloading ' > "$out_file" || true
+                if [[ -z "$(tr -d '[:space:]' < "$out_file")" ]]; then
+                  echo "Unexpected empty vet baseline after exit 1:" >&2
+                  printf '%s\n' "$raw" >&2
+                  exit 1
+                fi
+              else
+                echo "Unexpected vet baseline exit $rc:" >&2
+                printf '%s\n' "$raw" >&2
+                exit "$rc"
+              fi
+            }
+
+            capture "$RUNNER_TEMP/baseline/darwin.log" \
+              env GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet -tags "$T" ./daemon ./experimental/libbox
+            capture "$RUNNER_TEMP/baseline/linux-arm64.log" \
+              env GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go vet -tags "$EBPF_TAGS" ./daemon ./experimental/libbox
+          )
+
+          # Validate captured baselines strictly via vet_baseline.sh
+          source .github/scripts/vet_baseline.sh
+          load_vet_baseline "$RUNNER_TEMP/baseline/darwin.log" >/dev/null
+          load_vet_baseline "$RUNNER_TEMP/baseline/linux-arm64.log" >/dev/null
+          echo "=== darwin.log ==="
+          cat "$RUNNER_TEMP/baseline/darwin.log"
+          echo "=== linux-arm64.log ==="
+          cat "$RUNNER_TEMP/baseline/linux-arm64.log"
+
+      - name: Upload vet baseline
+        uses: actions/upload-artifact@v7
+        with:
+          name: fork-verify-vet-baseline
+          path: ${{ runner.temp }}/baseline
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  verify_static_and_builds:
+    name: Static & cross builds (${{ matrix.group }})
+    needs: [prepare, vet_baseline]
+    if: needs.prepare.outputs.run_static == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [modules, linux, android, cross]
+    steps:
+      - name: Reclaim runner disk space
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Restore Go modules
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/go/pkg/mod
+          key: fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-${{ hashFiles('go.sum', 'test/go.sum') }}
+          restore-keys: |
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-
+
+      - name: Download vet baseline
+        uses: actions/download-artifact@v8
+        with:
+          name: fork-verify-vet-baseline
+          path: ${{ runner.temp }}/baseline
+
+      - name: Run verify_sing_box.sh (${{ matrix.group }})
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          echo "::remove-matcher owner=go::"
+          export GOCACHE="$RUNNER_TEMP/gocache"
+          mkdir -p "$GOCACHE"
+          bash .github/scripts/verify_sing_box.sh . \
+            --group "$GROUP" \
+            --vet-baseline "$RUNNER_TEMP/baseline" \
+            --strict-clean
+
+      - name: Verify #1 dual-module tidy
+        if: matrix.group == 'modules'
+        env:
+          FIRST_SHA: ${{ needs.prepare.outputs.first_sha }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/first-wt" "$FIRST_SHA"
+          trap 'git worktree remove --force "$RUNNER_TEMP/first-wt" >/dev/null 2>&1 || true' EXIT
+          (
+            cd "$RUNNER_TEMP/first-wt"
+            go mod tidy -diff
+            (cd test && go mod tidy -diff)
+          )
+
+      - name: Verify public Go modules via proxy.golang.org
+        if: matrix.group == 'modules'
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          CORE_TIP: ${{ needs.prepare.outputs.core_tip }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/verify_public_modules.py \
+            --scratchpad "$RUNNER_TEMP" \
+            --retries 3 \
+            ".:${BASE_SHA}..${CORE_TIP}"
+
+  percommit_vet:
+    name: Per-commit vet (shard ${{ matrix.shard }}, ${{ matrix.count }} commits)
+    needs: [prepare, vet_baseline]
+    if: needs.prepare.outputs.run_percommit == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJson(needs.prepare.outputs.vet_matrix) }}
+    steps:
+      - name: Reclaim runner disk space
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Restore Go modules
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/go/pkg/mod
+          key: fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-${{ hashFiles('go.sum', 'test/go.sum') }}
+          restore-keys: |
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-
+
+      - name: Download plan and vet baseline
+        uses: actions/download-artifact@v8
+        with:
+          name: fork-verify-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Download vet baseline
+        uses: actions/download-artifact@v8
+        with:
+          name: fork-verify-vet-baseline
+          path: ${{ runner.temp }}/baseline
+
+      - name: Run sharded percommit_vet.sh
+        env:
+          SHARD_ID: ${{ matrix.shard }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          CORE_TIP: ${{ needs.prepare.outputs.core_tip }}
+        run: |
+          set -euo pipefail
+          echo "::remove-matcher owner=go::"
+          python3 - "$RUNNER_TEMP/plan/plan.json" "$SHARD_ID" "$RUNNER_TEMP/commits.txt" <<'PY'
+          import json, sys
+          plan_path, shard_id, out_path = sys.argv[1:4]
+          with open(plan_path, encoding="utf-8") as fh:
+              plan = json.load(fh)
+          commits = plan["percommit"]["shards"].get(shard_id, [])
+          if not commits:
+              raise SystemExit(f"Shard {shard_id} has no commits in plan.json")
+          with open(out_path, "w", encoding="utf-8") as out:
+              for c in commits:
+                  out.write(c + "\n")
+          print(f"Shard {shard_id}: {len(commits)} commit(s)")
+          PY
+
+          export GOCACHE="$RUNNER_TEMP/gocache"
+          mkdir -p "$GOCACHE"
+          git worktree add --detach "$RUNNER_TEMP/percommit-wt" "$CORE_TIP"
+          trap 'git worktree remove --force "$RUNNER_TEMP/percommit-wt" >/dev/null 2>&1 || true' EXIT
+
+          set +e
+          bash "$GITHUB_WORKSPACE/.github/scripts/percommit_vet.sh" \
+            "$RUNNER_TEMP/percommit-wt" \
+            "$BASE_SHA" \
+            "$CORE_TIP" \
+            --commits "$RUNNER_TEMP/commits.txt" \
+            --vet-baseline "$RUNNER_TEMP/baseline" \
+            --darwin-cgo 0 \
+            --clean-below 10 2>&1 | tee "$RUNNER_TEMP/percommit.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+
+          {
+            echo "### Per-commit shard \`${SHARD_ID}\` (exit \`${rc}\`)"
+            grep -E '^SUMMARY ' "$RUNNER_TEMP/percommit.log" || true
+            echo '```text'
+            grep -E '^(OK|BASELINE|SKIP|FAIL)\s+[0-9a-f]{40}' "$RUNNER_TEMP/percommit.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          df -h /
+          exit "$rc"
+
+      - name: Upload shard log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: percommit-${{ needs.prepare.outputs.channel }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/percommit.log
+          retention-days: 14
+          overwrite: true
+          if-no-files-found: warn
+
+  verify_macos:
+    name: Native macOS (CGO build, vet & tests)
+    needs: prepare
+    if: needs.prepare.outputs.run_macos == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Cache Go modules (macOS)
+        uses: actions/cache@v5
+        with:
+          path: ~/go/pkg/mod
+          key: fork-verify-go-mod-macos-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-${{ hashFiles('go.sum', 'test/go.sum') }}
+          restore-keys: |
+            fork-verify-go-mod-macos-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-
+            fork-verify-go-mod-macos-${{ needs.prepare.outputs.channel }}-
+
+      - name: Build, vet (with base baseline) and test on macOS
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          EXPECTED_GO: ${{ needs.prepare.outputs.go_version }}
+        run: |
+          set -euo pipefail
+          echo "::remove-matcher owner=go::"
+          uname -m
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+          xcodebuild -version || true
+          [[ "$(go env GOVERSION)" == "go$EXPECTED_GO" ]]
+
+          export CGO_ENABLED=1
+          export GOCACHE="$RUNNER_TEMP/gocache"
+          mkdir -p "$GOCACHE" "$RUNNER_TEMP/baseline"
+
+          T=$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_OTHERS)
+          LDF=$(tr -d '\r\n' < release/LDFLAGS)
+
+          # Pre-download all modules for candidate and base so `go vet` never mixes `go: downloading ...` chatter into diagnostics.
+          go mod download
+          git worktree add --detach "$RUNNER_TEMP/base-wt" "$BASE_SHA"
+          trap 'git worktree remove --force "$RUNNER_TEMP/base-wt" >/dev/null 2>&1 || true' EXIT
+          (
+            cd "$RUNNER_TEMP/base-wt"
+            go mod download
+            BT=$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_OTHERS)
+            set +e
+            raw=$(go vet -tags "$BT" ./daemon ./experimental/libbox 2>&1)
+            rc=$?
+            set -e
+            if [[ $rc -eq 0 ]]; then
+              : > "$RUNNER_TEMP/baseline/darwin.log"
+            elif [[ $rc -eq 1 ]]; then
+              printf '%s\n' "$raw" | grep -v '^go: downloading ' > "$RUNNER_TEMP/baseline/darwin.log" || true
+              if [[ -z "$(tr -d '[:space:]' < "$RUNNER_TEMP/baseline/darwin.log")" ]]; then
+                echo "Unexpected empty macOS vet baseline after exit 1" >&2
+                printf '%s\n' "$raw" >&2
+                exit 1
+              fi
+            else
+              echo "Unexpected macOS base vet exit $rc" >&2
+              printf '%s\n' "$raw" >&2
+              exit "$rc"
+            fi
+          )
+
+          go build -tags "$T" -ldflags "$LDF" -o "$RUNNER_TEMP/sing-box" ./cmd/sing-box
+
+          source .github/scripts/vet_baseline.sh
+          base_vet=$(load_vet_baseline "$RUNNER_TEMP/baseline/darwin.log")
+          set +e
+          vet_out=$(go vet -tags "$T" ./... 2>&1)
+          vet_rc=$?
+          set -e
+          vet_clean=$(printf '%s\n' "$vet_out" | grep -v '^go: downloading ' || true)
+          if [[ $vet_rc -eq 0 ]]; then
+            echo "ok    native macOS vet"
+          elif matches_vet_baseline "$vet_rc" "$base_vet" "$vet_clean"; then
+            print_check_diagnostics "BASELINE native macOS vet" "$vet_rc" "$vet_clean"
+          else
+            print_check_diagnostics "FAIL native macOS vet" "$vet_rc" "$vet_out"
+            exit 1
+          fi
+
+          # Check root package without optional build tags
+          go test -count=1 .
+          # Full unit test suite with default tags (privileged via -exec sudo, matching upstream test.yml)
+          go test -count=1 -exec sudo -tags "$T" -ldflags "$LDF" ./...
+
+  verify_windows:
+    name: Native Windows (build, vet & tests)
+    needs: prepare
+    if: needs.prepare.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Cache Go modules (Windows)
+        uses: actions/cache@v5
+        with:
+          path: ~/go/pkg/mod
+          key: fork-verify-go-mod-windows-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-${{ hashFiles('go.sum', 'test/go.sum') }}
+          restore-keys: |
+            fork-verify-go-mod-windows-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-
+            fork-verify-go-mod-windows-${{ needs.prepare.outputs.channel }}-
+
+      - name: Build, vet (with base baseline) and test on Windows
+        shell: bash
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          EXPECTED_GO: ${{ needs.prepare.outputs.go_version }}
+        run: |
+          set -euo pipefail
+          echo "::remove-matcher owner=go::"
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+          [[ "$(go env GOVERSION)" == "go$EXPECTED_GO" ]]
+
+          export GOCACHE="$RUNNER_TEMP/gocache"
+          mkdir -p "$GOCACHE" "$RUNNER_TEMP/baseline"
+
+          T=$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_OTHERS)
+          TW=$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_WINDOWS)
+          LDF=$(tr -d '\r\n' < release/LDFLAGS)
+
+          # Pre-download all modules for candidate and base before vet.
+          go mod download
+          git worktree add --detach "$RUNNER_TEMP/base-wt" "$BASE_SHA"
+          trap 'git worktree remove --force "$RUNNER_TEMP/base-wt" >/dev/null 2>&1 || true' EXIT
+          (
+            cd "$RUNNER_TEMP/base-wt"
+            go mod download
+            BTW=$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_WINDOWS)
+            win_base_pkgs=(./daemon ./experimental/libbox)
+            [[ -d experimental/desktop ]] && win_base_pkgs+=(./experimental/desktop)
+            [[ -d experimental/boxdd ]] && win_base_pkgs+=(./experimental/boxdd)
+            set +e
+            raw=$(go vet -tags "$BTW" "${win_base_pkgs[@]}" 2>&1)
+            rc=$?
+            set -e
+            if [[ $rc -eq 0 ]]; then
+              : > "$RUNNER_TEMP/baseline/windows.log"
+            elif [[ $rc -eq 1 ]]; then
+              printf '%s\n' "$raw" | grep -v '^go: downloading ' > "$RUNNER_TEMP/baseline/windows.log" || true
+              if [[ -z "$(tr -d '[:space:]' < "$RUNNER_TEMP/baseline/windows.log")" ]]; then
+                echo "Unexpected empty Windows vet baseline after exit 1" >&2
+                printf '%s\n' "$raw" >&2
+                exit 1
+              fi
+            else
+              echo "Unexpected Windows base vet exit $rc" >&2
+              printf '%s\n' "$raw" >&2
+              exit "$rc"
+            fi
+          )
+
+          go build -tags "$TW" -ldflags "$LDF" -o "$RUNNER_TEMP/sing-box.exe" ./cmd/sing-box
+
+          source .github/scripts/vet_baseline.sh
+          base_vet=$(load_vet_baseline "$RUNNER_TEMP/baseline/windows.log")
+          set +e
+          vet_out=$(go vet -tags "$TW" ./... 2>&1)
+          vet_rc=$?
+          set -e
+          vet_clean=$(printf '%s\n' "$vet_out" | grep -v '^go: downloading ' || true)
+          if [[ $vet_rc -eq 0 ]]; then
+            echo "ok    native Windows vet"
+          elif matches_vet_baseline "$vet_rc" "$base_vet" "$vet_clean"; then
+            print_check_diagnostics "BASELINE native Windows vet" "$vet_rc" "$vet_clean"
+          else
+            print_check_diagnostics "FAIL native Windows vet" "$vet_rc" "$vet_out"
+            exit 1
+          fi
+
+          # Check root package without optional tags, then run tests with upstream test.yml tags
+          go test -count=1 .
+          go test -count=1 -tags "$T" -ldflags "$LDF" ./...
+
+  test_linux:
+    name: Linux unit & integration tests
+    needs: prepare
+    if: needs.prepare.outputs.run_linux == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Reclaim runner disk space
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Restore Go modules
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/go/pkg/mod
+          key: fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-${{ hashFiles('go.sum', 'test/go.sum') }}
+          restore-keys: |
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-
+
+      - name: Run Linux root module tests
+        env:
+          HAS_EBPF: ${{ needs.prepare.outputs.has_ebpf }}
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0
+          export GOCACHE="$RUNNER_TEMP/gocache"
+          mkdir -p "$GOCACHE"
+          T=$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_OTHERS)
+          LDF=$(tr -d '\r\n' < release/LDFLAGS)
+          TAGS="$T"
+          [[ "$HAS_EBPF" == "true" ]] && TAGS="${T},with_ebpf"
+
+          # Verify optional build tags are not leaked into untagged root package tests
+          go test -count=1 .
+
+          # Full root module tests (privileged via -exec sudo, matching upstream test.yml)
+          go test -count=1 -exec sudo -tags "$TAGS" -ldflags "$LDF" ./...
+
+      - name: Run curated test/ pure-Go integration suite
+        env:
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          HAS_EBPF: ${{ needs.prepare.outputs.has_ebpf }}
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0
+          export GOCACHE="$RUNNER_TEMP/gocache"
+          T=$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_OTHERS)
+          LDF=$(tr -d '\r\n' < release/LDFLAGS)
+          case ",$T," in
+            *,with_gvisor,*) TAGS="$T" ;;
+            *) TAGS="${T},with_gvisor" ;;
+          esac
+          [[ "$HAS_EBPF" == "true" ]] && TAGS="${TAGS},with_ebpf"
+
+          # Compile once, then run pure-Go suites cleanly with explicit non-zero execution checks.
+          (cd test && go test -c -tags "$TAGS" -ldflags "$LDF" -o "$RUNNER_TEMP/testmod.test" .)
+
+          run_suite() {
+            local name=$1 pattern=$2 log_file=$3
+            echo "=== Running $name ($pattern) ==="
+            (cd test && "$RUNNER_TEMP/testmod.test" -test.v -test.count=1 -test.timeout=15m -test.run "$pattern") 2>&1 | tee "$log_file"
+            local run_cnt
+            run_cnt=$(grep -c '^=== RUN ' "$log_file" || true)
+            if [[ "$run_cnt" -eq 0 ]]; then
+              echo "FAIL: suite $name matched 0 tests (pattern=$pattern)" >&2
+              exit 1
+            fi
+            echo "Suite $name executed $run_cnt test/subtest entries."
+          }
+
+          BASE_PATTERN='^(TestHTTPSelf|TestAnyTLSSelf|TestAnyTLSFallback|TestTrojanSelf|TestTrojanPlainSelf|TestSnellSelf|TestSnellUDPDomainMapping|TestChainedInbound)$'
+          run_suite "pure-go-common" "$BASE_PATTERN" "$RUNNER_TEMP/test-pure-common.log"
+          run_suite "pure-go-vmess" '^TestVMessAuto$/^(self|packetaddr)$' "$RUNNER_TEMP/test-vmess-self.log"
+
+          if [[ "$CHANNEL" == "testing" ]]; then
+            TESTING_PATTERN='^(TestMASQUESelfToSelf|TestMASQUEAdvertiseRoutes|TestMASQUEReservedAddressModes|TestMASQUEFourNodeShadowsocksTopology|TestWireGuardMixedPeerDataPlane|TestHTTPOutboundUDPFastOpen|TestHTTPOutboundUDPFastOpenRejected|TestHTTPOutboundUDPFastOpenBeforeResponse|TestHTTPOutboundUDPFastOpenHTTP2Fallback|TestEarlyConnectUDPHTTP1|TestEarlyConnectUDPHTTP2|TestEarlyConnectUDPHTTP3Datagram|TestEarlyConnectUDPHTTP3Capsule)$'
+            run_suite "pure-go-testing" "$TESTING_PATTERN" "$RUNNER_TEMP/test-pure-testing.log"
+          fi
+
+          # Run TestHysteria2Self alone to avoid CPU contention timeouts.
+          run_suite "pure-go-hysteria2" '^TestHysteria2Self$' "$RUNNER_TEMP/test-hysteria2.log"
+
+      - name: Run curated test/ Docker interop suite
+        run: |
+          set -euo pipefail
+          docker version
+          docker info >/dev/null
+          DOCKER_PATTERN='^(TestTrojanOutbound|TestHysteria2Inbound|TestHysteria2Outbound|TestShadowsocks|TestShadowsocks2022)$'
+          (cd test && "$RUNNER_TEMP/testmod.test" -test.v -test.count=1 -test.timeout=20m -test.run "$DOCKER_PATTERN") 2>&1 | tee "$RUNNER_TEMP/test-docker.log"
+          run_cnt=$(grep -c '^=== RUN ' "$RUNNER_TEMP/test-docker.log" || true)
+          if [[ "$run_cnt" -eq 0 ]]; then
+            echo "FAIL: docker interop suite matched 0 tests" >&2
+            exit 1
+          fi
+          {
+            echo "### Linux \`test/\` curated coverage"
+            echo "- Executed: \`pure-go-common\`, \`pure-go-vmess\` (\`TestVMessAuto/{self,packetaddr}\`), \`pure-go-testing\` (testing only), \`TestHysteria2Self\`, and Docker interop (\`${DOCKER_PATTERN}\`)."
+            echo "- Not gated here (kernel/external/flaky): \`TestBrutal*\`, \`TestKTLS*\`, \`TestHysteriaSelf\`, \`TestV2RayHTTPUpgrade\`, \`TestTUICDomainUDP\`, \`TestVMessAuto/{inbound,outbound}\` (external \`v2fly/v2fly-core\` container)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-tests-${{ needs.prepare.outputs.channel }}
+          path: ${{ runner.temp }}/test-*.log
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: ignore
+
+  verify_sfa:
+    name: Verify SFA (libbox arm64 + Gradle + Lint)
+    needs: prepare
+    if: needs.prepare.outputs.run_sfa == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository & Android submodule
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize clients/android submodule and verify SHA
+        env:
+          EXPECTED_SFA_SHA: ${{ needs.prepare.outputs.sfa_sha }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+        run: |
+          set -euo pipefail
+          git submodule update --init -- clients/android
+          actual_sha=$(git -C clients/android rev-parse HEAD)
+          echo "clients/android HEAD=$actual_sha expected=$EXPECTED_SFA_SHA"
+          [[ "$actual_sha" == "$EXPECTED_SFA_SHA" ]]
+
+          upstream_branch=$([[ "$CHANNEL" == "testing" ]] && echo "dev" || echo "main")
+          git -C clients/android fetch --no-tags origin "$upstream_branch" || true
+          git -C clients/android fetch --no-tags https://github.com/SagerNet/sing-box-for-android.git "refs/heads/${upstream_branch}:refs/remotes/upstream/${upstream_branch}" || true
+          sfa_base=$(python3 .github/scripts/check_android_reports.py \
+            --mode resolve-base \
+            --sfa-dir clients/android \
+            --ref "origin/${upstream_branch}" \
+            --ref "refs/remotes/upstream/${upstream_branch}")
+          test -n "$sfa_base"
+          version_name=$(grep '^VERSION_NAME=' clients/android/version.properties | cut -d'=' -f2 | tr -d '\r\n')
+          sfa_go=$(grep '^GO_VERSION=' clients/android/version.properties | cut -d'=' -f2 | tr -d '\r\n')
+          echo "SFA base=$sfa_base version=$version_name go=$sfa_go"
+          {
+            echo "SFA_BASE=$sfa_base"
+            echo "SFA_VERSION=$version_name"
+            echo "SFA_GO_VERSION=$sfa_go"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Restore Go modules
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/go/pkg/mod
+          key: fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-${{ hashFiles('go.sum', 'test/go.sum') }}
+          restore-keys: |
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+
+      - name: Setup OpenJDK 17 (for libbox build)
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Cache Kotlin compiler 2.4.10
+        if: needs.prepare.outputs.use_sing_ffi == 'true'
+        id: cache-kotlin
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/kotlinc
+          key: fork-verify-kotlin-linux-2.4.10
+
+      - name: Setup Kotlin 2.4.10
+        if: needs.prepare.outputs.use_sing_ffi == 'true' && steps.cache-kotlin.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.4.10/kotlin-compiler-2.4.10.zip -o kotlin.zip
+          echo '473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d  kotlin.zip' | sha256sum -c -
+          unzip -q kotlin.zip
+          rm -f kotlin.zip
+
+      - name: Build single-arch libbox AARs (android/arm64)
+        env:
+          USE_SING_FFI: ${{ needs.prepare.outputs.use_sing_ffi }}
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          EXPECTED_GO: ${{ needs.prepare.outputs.go_version }}
+        run: |
+          set -euo pipefail
+          if [[ "$SFA_GO_VERSION" != "go$EXPECTED_GO" ]]; then
+            echo "::notice::SFA version.properties declares $SFA_GO_VERSION while core uses go$EXPECTED_GO"
+          fi
+          export GOCACHE="$RUNNER_TEMP/aar-gocache"
+          mkdir -p "$GOCACHE" "$RUNNER_TEMP/aar"
+
+          if [[ "$USE_SING_FFI" == "true" ]]; then
+            export KOTLIN_HOME="$RUNNER_TEMP/kotlinc"
+            export PATH="$KOTLIN_HOME/bin:$PATH"
+            make lib_android TARGET=android/arm64 VERSION="$SFA_VERSION" OUT="$RUNNER_TEMP/aar"
+          else
+            git tag -f "v${SFA_VERSION}" HEAD
+            make lib_install
+            export PATH="$(go env GOPATH)/bin:$PATH"
+            go run ./cmd/internal/build_libbox -target android -platform android/arm64
+            mv libbox.aar libbox-legacy.aar "$RUNNER_TEMP/aar/"
+          fi
+
+          for aar in "$RUNNER_TEMP/aar/libbox.aar" "$RUNNER_TEMP/aar/libbox-legacy.aar"; do
+            test -s "$aar"
+            aar_entries=$(unzip -Z1 "$aar")
+            grep -qx 'classes.jar' <<<"$aar_entries"
+            grep -qx 'jni/arm64-v8a/libbox.so' <<<"$aar_entries"
+            sha256sum "$aar"
+          done
+
+          mkdir -p clients/android/app/libs
+          cp "$RUNNER_TEMP/aar/libbox.aar" "$RUNNER_TEMP/aar/libbox-legacy.aar" clients/android/app/libs/
+          rm -rf "$GOCACHE"
+
+      - name: Setup OpenJDK 21 (for AGP 9 Gradle & Lint)
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6.2.0
+        with:
+          cache-disabled: true
+
+      - name: Run SFA Spotless, unit tests, Kotlin compiles, and Legacy Lint
+        env:
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          SFA_COMMITS_MODE: ${{ needs.prepare.outputs.sfa_commits_mode }}
+          SFA_SHA: ${{ needs.prepare.outputs.sfa_sha }}
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx6g -Dorg.gradle.workers.max=4"
+        run: |
+          set -euo pipefail
+          java_ver=$(java -version 2>&1)
+          grep -q 'version "21\.' <<<"$java_ver"
+          chmod +x clients/android/gradlew
+
+          mapfile -t sfa_commits < <(git -C clients/android rev-list --reverse "${SFA_BASE}..${SFA_SHA}")
+          if [[ ${#sfa_commits[@]} -eq 0 || -z ${sfa_commits[0]} ]]; then
+            echo "FAIL: no SFA fork commits found in ${SFA_BASE}..${SFA_SHA}" >&2
+            exit 1
+          fi
+
+          # 1. Spotless (allow only verified unmodified upstream files)
+          set +e
+          (cd clients/android && ./gradlew :app:spotlessCheck --console=plain --continue) 2>&1 | tee "$RUNNER_TEMP/spotless.log"
+          spotless_rc=${PIPESTATUS[0]}
+          set -e
+          python3 .github/scripts/check_android_reports.py \
+            --mode spotless \
+            --sfa-dir clients/android \
+            --base "$SFA_BASE" \
+            --log "$RUNNER_TEMP/spotless.log" \
+            --exit-code "$spotless_rc"
+
+          # 2. Unit tests & multi-variant Kotlin compilation
+          (
+            cd clients/android
+            ./gradlew \
+              :app:testOtherDebugUnitTest \
+              :app:compileOtherDebugKotlin \
+              :app:compilePlayDebugKotlin \
+              :app:compileOtherLegacyDebugKotlin \
+              --console=plain --continue
+          )
+
+          # 3. Dual-baseline Legacy Lint (minSdk 21 NewApi==0 + exact baseline delta check)
+          rm -f clients/android/app/build/reports/lint-results-otherLegacyDebug.* "$RUNNER_TEMP/lint-cand.xml" "$RUNNER_TEMP/lint-base.xml"
+          set +e
+          (cd clients/android && ./gradlew :app:lintOtherLegacyDebug --console=plain) 2>&1 | tee "$RUNNER_TEMP/lint-cand.log"
+          lint_cand_rc=${PIPESTATUS[0]}
+          set -e
+          if [[ -f clients/android/app/build/reports/lint-results-otherLegacyDebug.xml ]]; then
+            cp clients/android/app/build/reports/lint-results-otherLegacyDebug.xml "$RUNNER_TEMP/lint-cand.xml"
+          fi
+          cp clients/android/app/build/reports/lint-results-otherLegacyDebug.txt "$RUNNER_TEMP/lint-cand.txt" || true
+
+          # Baseline ref: stable uses SFA_BASE; testing uses first fork commit (#1) which implements createAutoRedirectListener.
+          if [[ "$CHANNEL" == "testing" ]]; then
+            lint_base_ref="${sfa_commits[0]}"
+          else
+            lint_base_ref="$SFA_BASE"
+          fi
+          trap 'git -C clients/android checkout -q --detach "$SFA_SHA" >/dev/null 2>&1 || true' EXIT
+          git -C clients/android checkout -q --detach "$lint_base_ref"
+          rm -f clients/android/app/build/reports/lint-results-otherLegacyDebug.*
+          set +e
+          (cd clients/android && ./gradlew :app:lintOtherLegacyDebug --console=plain) 2>&1 | tee "$RUNNER_TEMP/lint-base.log"
+          lint_base_rc=${PIPESTATUS[0]}
+          set -e
+          if [[ -f clients/android/app/build/reports/lint-results-otherLegacyDebug.xml ]]; then
+            cp clients/android/app/build/reports/lint-results-otherLegacyDebug.xml "$RUNNER_TEMP/lint-base.xml"
+          fi
+          cp clients/android/app/build/reports/lint-results-otherLegacyDebug.txt "$RUNNER_TEMP/lint-base.txt" || true
+          git -C clients/android checkout -q --detach "$SFA_SHA"
+
+          python3 .github/scripts/check_android_reports.py \
+            --mode lint \
+            --sfa-dir clients/android \
+            --xml "$RUNNER_TEMP/lint-cand.xml" \
+            --baseline-xml "$RUNNER_TEMP/lint-base.xml" \
+            --log "$RUNNER_TEMP/lint-cand.log" \
+            --baseline-log "$RUNNER_TEMP/lint-base.log" \
+            --exit-code "$lint_cand_rc" \
+            --baseline-exit-code "$lint_base_rc" \
+            --channel "$CHANNEL"
+
+          # 4. Per-commit Kotlin compile when SFA pointer changed
+          if [[ "$SFA_COMMITS_MODE" == "series" ]]; then
+            echo "=== Running SFA per-commit :app:compileOtherDebugKotlin ($SFA_BASE..$SFA_SHA) ==="
+            for c in "${sfa_commits[@]}"; do
+              echo "--- Compiling SFA commit $c ($(git -C clients/android log -1 --format=%s "$c")) ---"
+              git -C clients/android checkout -q --detach "$c"
+              (cd clients/android && ./gradlew :app:compileOtherDebugKotlin --console=plain)
+            done
+            git -C clients/android checkout -q --detach "$SFA_SHA"
+          fi
+
+      - name: Upload SFA reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sfa-reports-${{ needs.prepare.outputs.channel }}
+          path: |
+            ${{ runner.temp }}/spotless.log
+            ${{ runner.temp }}/lint-cand.log
+            ${{ runner.temp }}/lint-base.log
+            ${{ runner.temp }}/lint-cand.*
+            ${{ runner.temp }}/lint-base.*
+            clients/android/app/build/test-results/
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: ignore
+
+  verify_sfd:
+    name: Verify SFD & Dashboard
+    needs: prepare
+    if: needs.prepare.outputs.run_sfd == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize clients/desktop recursively and verify SHA
+        env:
+          EXPECTED_SFD_SHA: ${{ needs.prepare.outputs.sfd_sha }}
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive -- clients/desktop
+          actual_sha=$(git -C clients/desktop rev-parse HEAD)
+          echo "clients/desktop HEAD=$actual_sha expected=$EXPECTED_SFD_SHA"
+          [[ "$actual_sha" == "$EXPECTED_SFD_SHA" ]]
+          echo "dashboard HEAD=$(git -C clients/desktop/dashboard rev-parse HEAD)"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          package_json_file: clients/desktop/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: clients/desktop/package.json
+          cache: pnpm
+          cache-dependency-path: |
+            clients/desktop/pnpm-lock.yaml
+            clients/desktop/dashboard/pnpm-lock.yaml
+
+      - name: Verify Dashboard & Desktop
+        env:
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+        run: |
+          set -euo pipefail
+          node --version
+          pnpm --version
+
+          # Verify dashboard and desktop declare compatible packageManager
+          d_pm=$(jq -r '.packageManager // empty' clients/desktop/package.json)
+          db_pm=$(jq -r '.packageManager // empty' clients/desktop/dashboard/package.json)
+          echo "packageManager desktop=$d_pm dashboard=$db_pm"
+          if [[ -n "$d_pm" && -n "$db_pm" && "$d_pm" != "$db_pm" ]]; then
+            echo "::warning::Desktop ($d_pm) and Dashboard ($db_pm) declare different packageManager versions"
+          fi
+
+          # Verify Dashboard's started_service.proto is wire-compatible (subset of RPCs, message fields, and enums) with core's daemon/started_service.proto
+          python3 .github/scripts/check_proto_compat.py \
+            daemon/started_service.proto \
+            clients/desktop/dashboard/proto/daemon/started_service.proto \
+            "$CHANNEL"
+
+          (
+            cd clients/desktop/dashboard
+            pnpm install --frozen-lockfile --ignore-scripts --config.confirmModulesPurge=false
+            pnpm generate
+            # Verify generated protobuf descriptor exports StartedService.methods (incl. GetEBPFDiagnostics) and eBPF diagnostics roundtrip
+            cat > src/__ci_proto_check.test.ts <<'TS'
+          import { describe, expect, it } from "vitest";
+          import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
+          import {
+            EBPFDiagnosticsResponseSchema,
+            EBPFUDPNATDiagnosticsSchema,
+            StartedService,
+          } from "./gen/daemon/started_service_pb.ts";
+          describe("generated protobuf contract", () => {
+            it("exports GetEBPFDiagnostics and roundtrips eBPF diagnostics", () => {
+              expect(Array.isArray(StartedService.methods)).toBe(true);
+              expect(StartedService.methods.some((m) => m.name === "GetEBPFDiagnostics")).toBe(true);
+              const resp = create(EBPFDiagnosticsResponseSchema, { schemaVersion: 40 });
+              const respDec = fromBinary(EBPFDiagnosticsResponseSchema, toBinary(EBPFDiagnosticsResponseSchema, resp));
+              expect(respDec.schemaVersion).toBe(40);
+              const nat = create(EBPFUDPNATDiagnosticsSchema, { replyRejectedDrops: 7n });
+              const natDec = fromBinary(EBPFUDPNATDiagnosticsSchema, toBinary(EBPFUDPNATDiagnosticsSchema, nat));
+              expect(natDec.replyRejectedDrops).toBe(7n);
+            });
+          });
+          TS
+            trap 'rm -f src/__ci_proto_check.test.ts' EXIT
+            pnpm exec vitest run src/__ci_proto_check.test.ts
+            rm -f src/__ci_proto_check.test.ts
+            pnpm test
+            pnpm lint
+            pnpm lint:css
+            if jq -e '.scripts["check:locales"]' package.json >/dev/null; then
+              pnpm check:locales
+            else
+              echo "check:locales not defined in dashboard/package.json (skipping)"
+            fi
+            pnpm build
+            test -z "$(git status --porcelain)"
+          )
+
+          (
+            cd clients/desktop
+            pnpm install --frozen-lockfile --ignore-scripts --config.confirmModulesPurge=false
+            pnpm generate
+            pnpm typecheck
+            pnpm build
+            for f in build/linux-*.sh; do
+              [[ -f "$f" ]] && bash -n "$f"
+            done
+            ruby -ryaml -e 'YAML.load_file(ARGV[0]); puts "electron-builder.yml OK"' electron-builder.yml
+            test -z "$(git status --porcelain)"
+          )
+
+  verify_sfw_library:
+    name: Verify SFW library & native deps
+    needs: prepare
+    if: needs.prepare.outputs.run_sfw == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize clients/windows and verify SHA
+        env:
+          EXPECTED_SFW_SHA: ${{ needs.prepare.outputs.sfw_sha }}
+        run: |
+          set -euo pipefail
+          git submodule update --init -- clients/windows
+          actual_sha=$(git -C clients/windows rev-parse HEAD)
+          echo "clients/windows HEAD=$actual_sha expected=$EXPECTED_SFW_SHA"
+          [[ "$actual_sha" == "$EXPECTED_SFW_SHA" ]]
+          sfw_ver=$(sed -n 's/.*<Version>\(.*\)<\/Version>.*/\1/p; T; q' clients/windows/Directory.Build.props | tr -d '\r\n')
+          test -n "$sfw_ver"
+          echo "SFW_VERSION=$sfw_ver" >> "$GITHUB_ENV"
+          echo "SFW version: $sfw_ver"
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: false
+
+      - name: Restore Go modules
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/go/pkg/mod
+          key: fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-${{ hashFiles('go.sum', 'test/go.sum') }}
+          restore-keys: |
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.go_version }}-
+            fork-verify-go-mod-linux-${{ needs.prepare.outputs.channel }}-
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Build Windows libbox and collect native assets
+        env:
+          CORE_SHA: ${{ github.sha }}
+          SFW_SHA: ${{ needs.prepare.outputs.sfw_sha }}
+        run: |
+          set -euo pipefail
+          export GOCACHE="$RUNNER_TEMP/sfw-gocache"
+          mkdir -p "$GOCACHE"
+          git tag -f "v${SFW_VERSION}" HEAD
+          make -C clients/windows libbox VERSION="$SFW_VERSION"
+
+          for f in \
+            clients/windows/build/nuget/SagerNet.Libbox.0.0.0-local.nupkg \
+            clients/windows/build/native/win-x64/libcronet.dll \
+            clients/windows/build/native/win-arm64/libcronet.dll \
+            clients/windows/build/native/win-x64/WinDivert64.sys \
+            clients/windows/build/native/win-x64/wintun.dll \
+            clients/windows/build/native/win-arm64/wintun.dll \
+            clients/windows/build/native/win-x64/licenses/wintun.txt \
+            clients/windows/build/native/win-arm64/licenses/wintun.txt; do
+            test -s "$f"
+          done
+
+          mkdir -p "$RUNNER_TEMP/sfw-bundle"
+          cp -a clients/windows/build/nuget "$RUNNER_TEMP/sfw-bundle/"
+          cp -a clients/windows/build/native "$RUNNER_TEMP/sfw-bundle/"
+          (
+            cd "$RUNNER_TEMP/sfw-bundle"
+            find nuget native -type f | LC_ALL=C sort | xargs sha256sum > manifest.sha256
+          )
+          jq -n \
+            --arg core_sha "$CORE_SHA" \
+            --arg sfw_sha "$SFW_SHA" \
+            --arg version "$SFW_VERSION" \
+            '{core_sha: $core_sha, sfw_sha: $sfw_sha, version: $version}' \
+            > "$RUNNER_TEMP/sfw-bundle/meta.json"
+          rm -rf "$GOCACHE"
+
+      - name: Upload Windows native bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: sfw-verify-native
+          path: ${{ runner.temp }}/sfw-bundle
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+          if-no-files-found: error
+
+  verify_sfw:
+    name: Verify SFW (WinUI 3 / NativeAOT x64)
+    needs: [prepare, verify_sfw_library]
+    if: needs.prepare.outputs.run_sfw == 'true'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize clients/windows and verify SHA
+        shell: bash
+        env:
+          EXPECTED_SFW_SHA: ${{ needs.prepare.outputs.sfw_sha }}
+        run: |
+          set -euo pipefail
+          git submodule update --init -- clients/windows
+          actual_sha=$(git -C clients/windows rev-parse HEAD)
+          [[ "$actual_sha" == "$EXPECTED_SFW_SHA" ]]
+
+      - name: Download Windows native bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: sfw-verify-native
+          path: clients/windows/build
+
+      - name: Verify bundle metadata, hashes and SFW static checks
+        shell: bash
+        env:
+          CORE_SHA: ${{ github.sha }}
+          SFW_SHA: ${{ needs.prepare.outputs.sfw_sha }}
+        run: |
+          set -euo pipefail
+          (
+            cd clients/windows/build
+            sha256sum -c manifest.sha256
+          )
+          meta_core=$(jq -r '.core_sha' clients/windows/build/meta.json | tr -d '\r\n')
+          meta_sfw=$(jq -r '.sfw_sha' clients/windows/build/meta.json | tr -d '\r\n')
+          meta_ver=$(jq -r '.version' clients/windows/build/meta.json | tr -d '\r\n')
+          [[ "$meta_core" == "$CORE_SHA" && "$meta_sfw" == "$SFW_SHA" && -n "$meta_ver" ]]
+          echo "SFW_VERSION=$meta_ver" >> "$GITHUB_ENV"
+
+          # Static checks from sfw.md (XML/XAML, NSIS block balance, removed legacy quit symbols)
+          cd clients/windows
+          if git grep -nE 'RequestQuit|CancelQuit|SFW\.Quit\.|exitRequest|exitWait|dialog\.Updated' HEAD -- Installer SFW; then
+            echo "FAIL: legacy quit negotiation symbol found in SFW" >&2
+            exit 1
+          fi
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" - <<'PY'
+          import glob, re, xml.etree.ElementTree as ET
+          xml_files = [
+              "Directory.Build.props",
+              "SFW/SFW.csproj",
+              "Service/Service.csproj",
+              "Installer/Support/InstallerSupport.csproj",
+              "SFW/app.manifest",
+              "Service/app.manifest",
+              "SFW/MainWindow.xaml",
+              "SFW/Activity/GroupCard.xaml",
+              "SFW/Settings/SettingsPage.xaml",
+          ]
+          for xf in xml_files:
+              ET.parse(xf)
+          for path in sorted(glob.glob("Installer/*.nsi") + glob.glob("Installer/*.nsh")):
+              if_depth = do_depth = 0
+              for lineno, line in enumerate(open(path, encoding="utf-8"), 1):
+                  s = re.sub(r";.*$", "", line).strip()
+                  if re.match(r"\$\{(If|IfNot|Unless)\b", s):
+                      if_depth += 1
+                  elif re.match(r"\$\{(EndIf|EndUnless)\b", s):
+                      if_depth -= 1
+                  if re.match(r"\$\{Do\b", s):
+                      do_depth += 1
+                  elif re.match(r"\$\{Loop(?:While|Until)?\b", s):
+                      do_depth -= 1
+                  assert if_depth >= 0, f"{path}:{lineno} negative If depth"
+                  assert do_depth >= 0, f"{path}:{lineno} negative Do depth"
+              assert if_depth == 0, f"{path}: unbalanced If depth={if_depth}"
+              assert do_depth == 0, f"{path}: unbalanced Do depth={do_depth}"
+          print("SFW XML/XAML & NSIS balance OK")
+          PY
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Build SFW x64 (unsigned NativeAOT verification)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./clients/windows/Build.ps1 -Architecture x64 -Version $env:SFW_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($bin in @(
+            'clients/windows/build/SFW-win-x64/SFW-reF1nd.exe',
+            'clients/windows/build/SFW-win-x64/SFW.Service-reF1nd.exe'
+          )) {
+            $item = Get-Item -LiteralPath $bin -ErrorAction Stop
+            if ($item.Length -le 0) { throw "Empty output binary: $bin" }
+            Write-Host "OK $($item.FullName) ($($item.Length) bytes)"
+          }
+
+  verify_result:
+    name: Verify overall result
+    if: always() && github.repository == 'reF1nd/sing-box'
+    runs-on: ubuntu-24.04
+    needs:
+      - prepare
+      - vet_baseline
+      - verify_static_and_builds
+      - percommit_vet
+      - verify_macos
+      - verify_windows
+      - test_linux
+      - verify_sfa
+      - verify_sfd
+      - verify_sfw_library
+      - verify_sfw
+    steps:
+      - name: Validate every scheduled job succeeded
+        env:
+          R_PREPARE: ${{ needs.prepare.result }}
+          R_BASELINE: ${{ needs.vet_baseline.result }}
+          R_STATIC: ${{ needs.verify_static_and_builds.result }}
+          R_PERCOMMIT: ${{ needs.percommit_vet.result }}
+          R_MACOS: ${{ needs.verify_macos.result }}
+          R_WINDOWS: ${{ needs.verify_windows.result }}
+          R_LINUX: ${{ needs.test_linux.result }}
+          R_SFA: ${{ needs.verify_sfa.result }}
+          R_SFD: ${{ needs.verify_sfd.result }}
+          R_SFW_LIB: ${{ needs.verify_sfw_library.result }}
+          R_SFW: ${{ needs.verify_sfw.result }}
+          E_BASELINE: ${{ needs.prepare.outputs.run_vet_baseline }}
+          E_STATIC: ${{ needs.prepare.outputs.run_static }}
+          E_PERCOMMIT: ${{ needs.prepare.outputs.run_percommit }}
+          E_MACOS: ${{ needs.prepare.outputs.run_macos }}
+          E_WINDOWS: ${{ needs.prepare.outputs.run_windows }}
+          E_LINUX: ${{ needs.prepare.outputs.run_linux }}
+          E_SFA: ${{ needs.prepare.outputs.run_sfa }}
+          E_SFD: ${{ needs.prepare.outputs.run_sfd }}
+          E_SFW: ${{ needs.prepare.outputs.run_sfw }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CHANGE_KIND: ${{ needs.prepare.outputs.change_kind }}
+        run: |
+          set -euo pipefail
+          fail=0
+          check_job() {
+            local name=$1 expected=$2 actual=$3
+            printf '| `%s` | `%s` | `%s` |\n' "$name" "$expected" "$actual" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$expected" == "true" && "$actual" != "success" ]]; then
+              echo "FAIL: expected job '$name' to succeed, got '$actual'" >&2
+              fail=1
+            elif [[ "$expected" != "true" && "$actual" == "failure" ]]; then
+              echo "FAIL: job '$name' failed unexpectedly" >&2
+              fail=1
+            fi
+          }
+          {
+            echo "## Fork Verification Summary (\`${CHANNEL}\` / \`${CHANGE_KIND}\`)"
+            echo ""
+            echo "| Job | Expected | Result |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          check_job "prepare" "true" "$R_PREPARE"
+          check_job "vet_baseline" "$E_BASELINE" "$R_BASELINE"
+          check_job "verify_static_and_builds" "$E_STATIC" "$R_STATIC"
+          check_job "percommit_vet" "$E_PERCOMMIT" "$R_PERCOMMIT"
+          check_job "verify_macos" "$E_MACOS" "$R_MACOS"
+          check_job "verify_windows" "$E_WINDOWS" "$R_WINDOWS"
+          check_job "test_linux" "$E_LINUX" "$R_LINUX"
+          check_job "verify_sfa" "$E_SFA" "$R_SFA"
+          check_job "verify_sfd" "$E_SFD" "$R_SFD"
+          check_job "verify_sfw_library" "$E_SFW" "$R_SFW_LIB"
+          check_job "verify_sfw" "$E_SFW" "$R_SFW"
+
+          exit "$fail"
+
+  cache_gc:
+    name: Cache GC
+    if: always() && github.repository == 'reF1nd/sing-box'
+    runs-on: ubuntu-24.04
+    needs: [verify_result]
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout cache_gc.py
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          submodules: false
+          sparse-checkout: .github/scripts/cache_gc.py
+          persist-credentials: false
+
+      - name: Prune superseded fork-verify caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/cache_gc.py
