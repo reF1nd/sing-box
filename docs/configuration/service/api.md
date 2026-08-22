@@ -18,6 +18,10 @@ The bundled `sing-box api` client can query this service. For eBPF runtime
 diagnostics, use `sing-box api ebpf`; add `--deep` for on-demand inspection of
 owned programs and maps. See [eBPF troubleshooting](/manual/misc/ebpf-troubleshooting/).
 
+When [experimental observability](/configuration/experimental/observability/) is enabled,
+the dedicated `/observability/v1` HTTP API is also mounted on this listener and uses the
+same `secret` and TLS configuration.
+
 ### Structure
 
 ```json
