@@ -25,6 +25,7 @@ import (
 	"github.com/sagernet/sing-box/experimental/cachefile"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/experimental/deprecated"
+	"github.com/sagernet/sing-box/experimental/observability"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
@@ -173,6 +174,7 @@ func New(options Options) (instance *Box, err error) {
 	if experimentalOptions.V2RayAPI != nil && experimentalOptions.V2RayAPI.Listen != "" {
 		needV2RayAPI = true
 	}
+	needObservability := experimentalOptions.Observability != nil && experimentalOptions.Observability.Enabled
 	needAPIService := common.Any(options.Services, func(it option.Service) bool {
 		return it.Type == C.TypeAPI
 	})
@@ -273,8 +275,9 @@ func New(options Options) (instance *Box, err error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
-	if needClashAPI || needAPIService || options.PlatformLogWriter != nil {
-		trafficManager := trafficcontrol.NewManager()
+	var trafficManager *trafficcontrol.Manager
+	if needClashAPI || needAPIService || needObservability || options.PlatformLogWriter != nil {
+		trafficManager = trafficcontrol.NewManager()
 		service.MustRegisterPtr(ctx, trafficManager)
 		router.AppendTracker(trafficManager)
 		baseServices = append(baseServices, trafficManager)
@@ -461,6 +464,19 @@ func New(options Options) (instance *Box, err error) {
 		if err != nil {
 			return nil, E.Cause(err, "initialize platform interface")
 		}
+	}
+	if needObservability {
+		observabilityService, observabilityErr := observability.New(
+			ctx,
+			logFactory.NewLogger("observability"),
+			trafficManager,
+			*experimentalOptions.Observability,
+		)
+		if observabilityErr != nil {
+			return nil, E.Cause(observabilityErr, "create observability service")
+		}
+		service.MustRegister[observability.Service](ctx, observabilityService)
+		runtimeServices = append(runtimeServices, observabilityService)
 	}
 	if needClashAPI {
 		clashServer, err := experimental.NewClashServer(ctx, logFactory.(log.ObservableFactory), common.PtrValueOrDefault(experimentalOptions.ClashAPI))
