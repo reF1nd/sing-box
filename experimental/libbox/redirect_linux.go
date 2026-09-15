@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
@@ -116,6 +117,27 @@ func (w *autoRedirectHandlerWrapper) WriteLog(level int32, message string) {
 	default:
 		w.logger.Error(message)
 	}
+}
+
+// NewAutoRedirectListener must run in the root service. The caller owns the
+// returned descriptor and transfers it to the app through Binder.
+func NewAutoRedirectListener(inet6 bool, socketContext string) (int32, error) {
+	address := "0.0.0.0:0"
+	if inet6 {
+		address = "[::]:0"
+	}
+	listenConfig := net.ListenConfig{KeepAlive: 10 * time.Minute}
+	listener, err := withSocketCreateContext(socketContext, func() (net.Listener, error) {
+		return listenConfig.Listen(context.Background(), "tcp", address)
+	})
+	if err != nil {
+		return -1, err
+	}
+	defer listener.Close()
+	fd, err := control.Conn0(listener.(*net.TCPListener), func(fd uintptr) (int, error) {
+		return unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0)
+	})
+	return int32(fd), err
 }
 
 func NewAutoRedirectService(options []byte, handler AutoRedirectHandler) (AutoRedirectSession, error) {
