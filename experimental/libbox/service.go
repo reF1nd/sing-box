@@ -54,14 +54,14 @@ func (w *platformInterfaceWrapper) UsePlatformInterface() bool {
 	return true
 }
 
-func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
+func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions, androidVPNRouteBypass bool) (tun.Tun, error) {
 	if len(options.IncludeUID) > 0 || len(options.ExcludeUID) > 0 {
 		return nil, E.New("platform: unsupported uid options")
 	}
 	if len(options.IncludeAndroidUser) > 0 {
 		return nil, E.New("platform: unsupported android_user option")
 	}
-	tunOptions, err := newTunOptions(options, platformOptions)
+	tunOptions, err := newTunOptions(options, platformOptions, androidVPNRouteBypass)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +325,11 @@ func (w *bridgeSessionWrapper) Close() error {
 
 func (w *platformInterfaceWrapper) UsePlatformAutoRedirect() bool {
 	return w.iif.UsePlatformAutoRedirect()
+}
+
+func (w *platformInterfaceWrapper) CreateAutoRedirectListener(inet6 bool) (int, error) {
+	fd, err := w.iif.CreateAutoRedirectListener(inet6)
+	return int(fd), err
 }
 
 func (w *platformInterfaceWrapper) LookupUser(username string) (*adapter.PlatformUser, error) {
