@@ -22,6 +22,7 @@ type TunOptions struct {
 	DNSServerAddress         []string
 	MTU                      int32
 	AutoRoute                bool
+	AndroidVPNRouteBypass    bool
 	StrictRoute              bool
 	Inet4RouteAddress        []RoutePrefix
 	Inet6RouteAddress        []RoutePrefix
@@ -58,7 +59,7 @@ func mapRoutePrefix(prefixes []netip.Prefix) []RoutePrefix {
 	})
 }
 
-func newTunOptions(options *tun.Options, platformOptions option.TunPlatformOptions) (TunOptions, error) {
+func newTunOptions(options *tun.Options, platformOptions option.TunPlatformOptions, androidVPNRouteBypass bool) (TunOptions, error) {
 	routeRanges, err := options.BuildAutoRouteRanges(true)
 	if err != nil {
 		return TunOptions{}, err
@@ -69,6 +70,7 @@ func newTunOptions(options *tun.Options, platformOptions option.TunPlatformOptio
 		DNSMode:                  options.DNSModeOrDefault(),
 		MTU:                      int32(options.MTU),
 		AutoRoute:                options.AutoRoute,
+		AndroidVPNRouteBypass:    androidVPNRouteBypass,
 		StrictRoute:              options.StrictRoute,
 		Inet4RouteAddress:        mapRoutePrefix(options.Inet4RouteAddress),
 		Inet6RouteAddress:        mapRoutePrefix(options.Inet6RouteAddress),

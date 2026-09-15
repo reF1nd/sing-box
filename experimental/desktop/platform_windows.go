@@ -70,7 +70,7 @@ func (p *WindowsPlatform) UsePlatformInterface() bool {
 	return false
 }
 
-func (p *WindowsPlatform) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
+func (p *WindowsPlatform) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions, androidVPNRouteBypass bool) (tun.Tun, error) {
 	return nil, os.ErrInvalid
 }
 
@@ -248,6 +248,10 @@ func (p *WindowsPlatform) CreateBridge(options adapter.BridgeOptions) (adapter.B
 
 func (p *WindowsPlatform) UsePlatformAutoRedirect() bool {
 	return false
+}
+
+func (p *WindowsPlatform) CreateAutoRedirectListener(inet6 bool) (int, error) {
+	return -1, os.ErrInvalid
 }
 
 func (p *WindowsPlatform) CreateAutoRedirect(options adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
