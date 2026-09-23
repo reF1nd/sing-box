@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
@@ -131,6 +132,14 @@ func mergeOptionsList(ctx context.Context, optionsList []*OptionsEntry) (option.
 	return mergedOptions, nil
 }
 
+// configCheckerFunc exposes check to the Clash API, which reloads through the
+// same path as SIGHUP.
+type configCheckerFunc func() error
+
+func (f configCheckerFunc) CheckConfig() error {
+	return f()
+}
+
 func create(ctx context.Context, options option.Options) (*box.Box, context.CancelFunc, error) {
 	if disableColor {
 		if options.Log == nil {
@@ -139,6 +148,7 @@ func create(ctx context.Context, options option.Options) (*box.Box, context.Canc
 		options.Log.DisableColor = true
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	service.MustRegister[adapter.ConfigChecker](ctx, configCheckerFunc(check))
 	instance, err := box.New(box.Options{
 		Context:                    ctx,
 		Options:                    options,
