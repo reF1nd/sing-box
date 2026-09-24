@@ -18,6 +18,17 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+func tailcatUDPDialerOptions(udpGSO *bool) *option.DialerOptions {
+	if udpGSO == nil {
+		return nil
+	}
+	return &option.DialerOptions{
+		AbstractDialerOptions: option.AbstractDialerOptions{
+			UDPGSO: udpGSO,
+		},
+	}
+}
+
 func newEnvironment(ctx context.Context, logger logger.ContextLogger, derpDialer N.Dialer, queryOptions adapter.DNSQueryOptions, wireGuardOptions *option.DialerOptions) (tailscale.Environment, error) {
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)

@@ -202,6 +202,7 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 					ReuseAddr:          s.options.ReuseAddr,
 					UDPFragment:        s.options.UDPFragment,
 					UDPFragmentDefault: s.options.UDPFragmentDefault,
+					UDPGSO:             s.options.UDPGSO,
 				},
 			})
 			if dialerErr != nil {
@@ -221,7 +222,9 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 				}
 			}
 			if udpDialer != nil {
-				packetConn = udpDialer.NewUDPListenerConn(s.logger, M.NetworkFromNetAddr(N.NetworkUDP, listenAddress), packetConn.(*net.UDPConn))
+				if udpConn := s.listener.UDPConn(); udpConn != nil {
+					packetConn = udpDialer.NewUDPListenerConn(s.logger, M.NetworkFromNetAddr(N.NetworkUDP, listenAddress), udpConn)
+				}
 			}
 			packetConn = dialer.WrapUDPPacketConnCleanup(packetConn, selfBypassCleanup)
 		}
