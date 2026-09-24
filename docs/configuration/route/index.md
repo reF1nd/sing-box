@@ -127,6 +127,12 @@ Enable process path search for logging.
 
 Process path search is enabled automatically when `process_name`, `process_path` or `process_path_regex` rules exist.
 
+On Android CLI, socket UIDs identify application packages first. Logging and package/user rules
+use this identity without forcing a procfs file-descriptor scan for identified applications;
+executable paths may be absent. Rules using `process_name`, `process_path`, or `process_path_regex`
+still resolve full paths when needed for matching. Native processes without a package mapping
+use short-lived snapshots for best-effort path information.
+
 #### find_neighbor
 
 !!! question "Since sing-box 1.14.0"
