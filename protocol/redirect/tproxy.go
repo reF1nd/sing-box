@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/redir"
+	"github.com/sagernet/sing-box/common/udpgso"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -32,19 +33,21 @@ func RegisterTProxy(registry *inbound.Registry) {
 
 type TProxy struct {
 	inbound.Adapter
-	ctx      context.Context
-	router   adapter.Router
-	logger   log.ContextLogger
-	listener *listener.Listener
-	udpNat   *tun.UDPNat
+	ctx        context.Context
+	router     adapter.Router
+	logger     log.ContextLogger
+	listener   *listener.Listener
+	udpNat     *tun.UDPNat
+	disableGSO bool
 }
 
 func NewTProxy(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TProxyInboundOptions) (adapter.Inbound, error) {
 	tproxy := &TProxy{
-		Adapter: inbound.NewAdapter(C.TypeTProxy, tag),
-		ctx:     ctx,
-		router:  router,
-		logger:  logger,
+		Adapter:    inbound.NewAdapter(C.TypeTProxy, tag),
+		ctx:        ctx,
+		router:     router,
+		logger:     logger,
+		disableGSO: udpgso.Disabled(options.UDPGSO),
 	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
@@ -131,6 +134,7 @@ func (t *TProxy) preparePacketConnection(source M.Socksaddr, destination M.Socks
 		listener:    t.listener,
 		source:      source.AddrPort(),
 		destination: destination,
+		disableGSO:  t.disableGSO,
 	}
 	return true, ctx, writer, func(it error) {
 		writer.close()
@@ -142,6 +146,7 @@ type tproxyPacketWriter struct {
 	listener    *listener.Listener
 	source      netip.AddrPort
 	destination M.Socksaddr
+	disableGSO  bool
 	access      sync.Mutex
 	conn        *net.UDPConn
 	batchWriter N.PacketBatchWriter
@@ -236,6 +241,13 @@ func (w *tproxyPacketWriter) cachedConnLocked() (*net.UDPConn, error) {
 	return w.conn, nil
 }
 
+func (w *tproxyPacketWriter) packetConnForBatch(conn *net.UDPConn) net.PacketConn {
+	if w.disableGSO {
+		return bufio.NewUDPConnWithoutGSO(conn)
+	}
+	return conn
+}
+
 func (w *tproxyPacketWriter) cachedBatchWriter() (N.PacketBatchWriter, error) {
 	w.access.Lock()
 	defer w.access.Unlock()
@@ -246,7 +258,7 @@ func (w *tproxyPacketWriter) cachedBatchWriter() (N.PacketBatchWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	writer, created := bufio.CreatePacketBatchWriter(bufio.NewPacketConn(conn))
+	writer, created := bufio.CreatePacketBatchWriter(bufio.NewPacketConn(w.packetConnForBatch(conn)))
 	if created {
 		w.batchWriter = writer
 	}
