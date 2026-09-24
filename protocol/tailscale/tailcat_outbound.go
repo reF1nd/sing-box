@@ -40,6 +40,7 @@ type TailcatOutbound struct {
 	logger    logger.ContextLogger
 	dnsRouter adapter.DNSRouter
 	dialer    N.Dialer
+	udpGSO    *bool
 	options   tailcat.ClientOptions
 	client    *tailcat.Client
 }
@@ -88,6 +89,7 @@ func NewTailcatOutbound(ctx context.Context, router adapter.Router, logger log.C
 		logger:    logger,
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
 		dialer:    outboundDialer,
+		udpGSO:    options.UDPGSO,
 		options: tailcat.ClientOptions{
 			PrivateKey:      privateKey,
 			PresharedKey:    presharedKey,
@@ -103,7 +105,7 @@ func (o *TailcatOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) 
 	if stage != adapter.StartStateInitialize {
 		return nil
 	}
-	environment, err := newEnvironment(o.ctx, o.logger, o.dialer, o.dialer.(dialer.ResolveDialer).QueryOptions(), nil)
+	environment, err := newEnvironment(o.ctx, o.logger, o.dialer, o.dialer.(dialer.ResolveDialer).QueryOptions(), tailcatUDPDialerOptions(o.udpGSO))
 	if err != nil {
 		return err
 	}

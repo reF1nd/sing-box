@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
+	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
 )
@@ -143,6 +144,48 @@ func TestWrapUDPPacketConnCleanupPreservesUDPBatchIO(t *testing.T) {
 		require.NotNil(t, wrappedReader)
 		require.True(t, wrappedWriterOK, "UDPEgressConn batch writer must be preserved")
 		require.NotNil(t, wrappedWriter)
+
+		require.NoError(t, wrapped.Close())
+		require.NoError(t, wrapped.Close())
+		require.Equal(t, int32(1), cleanupCalls.Load())
+		require.True(t, fdAliveAtCleanup.Load(), "cleanup must execute before underlying UDP FD closes")
+	})
+
+	t.Run("udp_conn_without_gso_keeps_batch_io_and_disable_gso", func(t *testing.T) {
+		udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		require.NoError(t, err)
+
+		noGSOConn := bufio.NewUDPConnWithoutGSO(udpConn)
+		rawPacketConn := bufio.NewPacketConn(noGSOConn)
+		_, rawReaderOK := bufio.CreatePacketBatchReadWaiter(rawPacketConn)
+		_, rawWriterOK := bufio.CreatePacketBatchWriter(rawPacketConn)
+
+		var cleanupCalls atomic.Int32
+		var fdAliveAtCleanup atomic.Bool
+		wrapped := WrapUDPPacketConnCleanup(noGSOConn, func() {
+			cleanupCalls.Add(1)
+			rawConn, rawErr := udpConn.SyscallConn()
+			if rawErr == nil {
+				_ = rawConn.Control(func(uintptr) {
+					fdAliveAtCleanup.Store(true)
+				})
+			}
+		})
+
+		wrappedPacketConn := bufio.NewPacketConn(wrapped)
+		wrappedReader, wrappedReaderOK := bufio.CreatePacketBatchReadWaiter(wrappedPacketConn)
+		wrappedWriter, wrappedWriterOK := bufio.CreatePacketBatchWriter(wrappedPacketConn)
+
+		require.True(t, N.IsGSODisabled(wrapped), "DisableGSO policy must remain visible through cleanup wrapper")
+		require.True(t, N.IsGSODisabled(wrappedPacketConn), "DisableGSO policy must remain visible after bufio.NewPacketConn")
+		require.Equal(t, rawReaderOK, wrappedReaderOK)
+		require.Equal(t, rawWriterOK, wrappedWriterOK)
+		if runtime.GOOS == "linux" {
+			require.True(t, wrappedReaderOK, "Linux UDP batch read waiter must be preserved when udp_gso is disabled")
+			require.NotNil(t, wrappedReader)
+			require.True(t, wrappedWriterOK, "Linux UDP batch writer must be preserved when udp_gso is disabled")
+			require.NotNil(t, wrappedWriter)
+		}
 
 		require.NoError(t, wrapped.Close())
 		require.NoError(t, wrapped.Close())

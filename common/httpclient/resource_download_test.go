@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/interrupt"
 	boxTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
@@ -286,4 +287,17 @@ func TestResourceDownloadPoolRotationAndIsolatedFallback(t *testing.T) {
 	require.NotSame(t, ordinaryFallback[0], ordinaryFallback[len(ordinaryFallback)-1], "reset should allocate fresh ordinary fallback state")
 	require.NotSame(t, downloadFallback[0], downloadFallback[len(downloadFallback)-1], "reset should allocate fresh download fallback state")
 	access.Unlock()
+}
+
+func TestResourceDownloadDialerPreservesUpstreamGSO(t *testing.T) {
+	enabledTrue, enabledFalse := true, false
+	for _, enabled := range []*bool{nil, &enabledTrue, &enabledFalse} {
+		raw, err := dialer.NewDefault(context.Background(), option.DialerOptions{
+			AbstractDialerOptions: option.AbstractDialerOptions{UDPGSO: enabled},
+		})
+		require.NoError(t, err)
+		wrapped := resourceDownloadDialer(raw, true)
+		want := enabled != nil && !*enabled
+		require.Equal(t, want, N.IsGSODisabled(wrapped))
+	}
 }

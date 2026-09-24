@@ -39,6 +39,7 @@ type TailcatInbound struct {
 	router  adapter.Router
 	logger  log.ContextLogger
 	dialer  N.Dialer
+	udpGSO  *bool
 	detour  string
 	options tailcat.ServerOptions
 	server  *tailcat.Server
@@ -84,6 +85,7 @@ func NewTailcatInbound(ctx context.Context, router adapter.Router, logger log.Co
 		router:  router,
 		logger:  logger,
 		dialer:  outboundDialer,
+		udpGSO:  options.UDPGSO,
 		detour:  options.Detour.Tag,
 		options: tailcat.ServerOptions{
 			PrivateKey:   privateKey,
@@ -115,7 +117,7 @@ func (i *TailcatInbound) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	if stage != adapter.StartStatePostStart {
 		return nil
 	}
-	environment, err := newEnvironment(i.ctx, i.logger, i.dialer, i.dialer.(dialer.ResolveDialer).QueryOptions(), nil)
+	environment, err := newEnvironment(i.ctx, i.logger, i.dialer, i.dialer.(dialer.ResolveDialer).QueryOptions(), tailcatUDPDialerOptions(i.udpGSO))
 	if err != nil {
 		return err
 	}

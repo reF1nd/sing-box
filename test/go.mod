@@ -6,13 +6,14 @@ require github.com/sagernet/sing-box v0.0.0
 
 replace (
 	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.8
-	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261203041424-e431e8ea17bd
+	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261203041547-fd02a6cddbee
+	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261223121001-b46d6d09a188
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
 	github.com/sagernet/sing-box => ../
-	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261223121200-485a6e26096a
+	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261223121225-c52ab2096520
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f
-	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261223142927-ed2dce2807ca
-	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261223144618-7e318979e455
+	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261223143127-0413944865b8
+	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261223145459-4d4ecad70b87
 )
 
 require (
