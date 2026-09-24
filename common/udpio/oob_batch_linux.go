@@ -350,20 +350,21 @@ func (w *oobPacketBatchReadWaiter) releaseBuffers() {
 }
 
 type oobPacketBatchWriter struct {
-	offload   datagramBatchOffload
-	rawConn   syscall.RawConn
-	ipv6      bool
-	access    sync.Mutex
-	names     []unix.RawSockaddrAny
-	iovecs    []unix.Iovec
-	messages  []mmsghdr
-	pending   []mmsghdr
-	drops     DatagramWriteDrops
-	writeErr  syscall.Errno
-	writeFunc func(uintptr) bool
+	offload    datagramBatchOffload
+	disableGSO bool
+	rawConn    syscall.RawConn
+	ipv6       bool
+	access     sync.Mutex
+	names      []unix.RawSockaddrAny
+	iovecs     []unix.Iovec
+	messages   []mmsghdr
+	pending    []mmsghdr
+	drops      DatagramWriteDrops
+	writeErr   syscall.Errno
+	writeFunc  func(uintptr) bool
 }
 
-func newOOBPacketBatchWriter(conn *net.UDPConn, ipv6 bool) (OOBPacketBatchWriter, bool) {
+func newOOBPacketBatchWriter(conn *net.UDPConn, ipv6 bool, disableGSO bool) (OOBPacketBatchWriter, bool) {
 	if conn == nil {
 		return nil, false
 	}
@@ -371,9 +372,18 @@ func newOOBPacketBatchWriter(conn *net.UDPConn, ipv6 bool) (OOBPacketBatchWriter
 	if err != nil {
 		return nil, false
 	}
-	writer := &oobPacketBatchWriter{rawConn: rawConn, ipv6: ipv6}
+	writer := &oobPacketBatchWriter{
+		offload:    datagramBatchOffload{disabled: disableGSO},
+		disableGSO: disableGSO,
+		rawConn:    rawConn,
+		ipv6:       ipv6,
+	}
 	writer.writeFunc = writer.write
 	return writer, true
+}
+
+func (w *oobPacketBatchWriter) DisableGSO() bool {
+	return w.disableGSO
 }
 
 func (w *oobPacketBatchWriter) WriteOOBPacketBatch(buffers []*buf.Buffer, oobs [][]byte, destinations []M.Socksaddr) error {

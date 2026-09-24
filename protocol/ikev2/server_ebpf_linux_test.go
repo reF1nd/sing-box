@@ -211,4 +211,50 @@ func TestIKEv2ServerListenUDPEBPFSelfBypassLifecycle(t *testing.T) {
 		require.NoError(t, scope.Close())
 		require.Equal(t, 0, registry.unregisterCalls)
 	})
+
+	t.Run("udp_gso_disabled_propagates_through_self_bypass_wrapper", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			udpGSO      *bool
+			wantDisable bool
+		}{
+			{name: "default_gso", udpGSO: nil, wantDisable: false},
+			{name: "disabled_gso", udpGSO: new(false), wantDisable: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				registry := newTestEBPFSelfBypassRegistry(true)
+				logger := log.NewNOPFactory().Logger()
+				scope := adapter.NewScope(t.Context(), logger)
+				server := &ServerEndpoint{
+					endpointBase: endpointBase{
+						logger:  logger,
+						network: &testEBPFSelfBypassNetworkManager{registry: registry},
+					},
+					ctx: t.Context(),
+					options: option.IKEv2ServerEndpointOptions{
+						ListenOptions: option.ListenOptions{
+							Listen: new(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+							UDPGSO: tc.udpGSO,
+						},
+					},
+				}
+				packetConn, err := server.listenUDP(scope, 0)
+				require.NoError(t, err)
+				conn := bufio.NewPacketConn(packetConn)
+				require.Same(t, packetConn, conn)
+				require.Equal(t, tc.wantDisable, N.IsGSODisabled(conn))
+				_, readBatchOK := bufio.CreatePacketBatchReadWaiter(conn)
+				require.True(t, readBatchOK)
+				_, writeBatchOK := bufio.CreatePacketBatchWriter(conn)
+				require.True(t, writeBatchOK)
+				udpConn, ok := common.Cast[*net.UDPConn](packetConn)
+				require.True(t, ok)
+				require.NotNil(t, udpConn)
+				require.NoError(t, packetConn.Close())
+				require.Equal(t, 1, registry.unregisterCalls)
+				require.Equal(t, []bool{true}, registry.unregisterFDAlive)
+				_ = scope.Close()
+			})
+		}
+	})
 }
