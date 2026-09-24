@@ -8,6 +8,6 @@ func newOOBPacketBatchReadWaiter(*net.UDPConn, int) (OOBPacketBatchReadWaiter, b
 	return nil, false
 }
 
-func newOOBPacketBatchWriter(*net.UDPConn, bool) (OOBPacketBatchWriter, bool) {
+func newOOBPacketBatchWriter(*net.UDPConn, bool, bool) (OOBPacketBatchWriter, bool) {
 	return nil, false
 }

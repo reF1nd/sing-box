@@ -40,6 +40,7 @@ func (d *DefaultDialer) Bind(interfaceName string, interfaceIndex int, local net
 		udpListener:         d.udpListener,
 		baseControl:         d.baseControl,
 		bindAddressNoPort:   d.bindAddressNoPort,
+		disableGSO:          d.disableGSO,
 		netns:               d.netns,
 		bindInterface:       interfaceName,
 		connectionManager:   d.connectionManager,
