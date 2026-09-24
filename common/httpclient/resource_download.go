@@ -29,3 +29,7 @@ func (d downloadDialer) DialContext(ctx context.Context, network string, destina
 func (d downloadDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return d.Dialer.ListenPacket(interrupt.ContextWithIsResourceDownload(ctx, true), destination)
 }
+
+func (d downloadDialer) Upstream() any {
+	return d.Dialer
+}

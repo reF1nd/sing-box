@@ -36,7 +36,7 @@ func newHTTP3RoundTripper(
 	baseTLSConfig tls.Config,
 	options option.QUICOptions,
 ) *http3.Transport {
-	quicConfig := NewQUICConfig(options)
+	quicConfig := qtls.ConfigWithGSO(NewQUICConfig(options), rawDialer)
 	if handshakeTimeout := baseTLSConfig.HandshakeTimeout(); handshakeTimeout > 0 {
 		quicConfig.HandshakeIdleTimeout = handshakeTimeout
 	}

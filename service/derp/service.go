@@ -265,7 +265,7 @@ func (d *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				return err
 			}
 			scope.Add(d.stunListener.Close)
-			go stun.Serve(stunConn.(*net.UDPConn))
+			go stun.Serve(common.MustCast[*net.UDPConn](stunConn))
 		}
 	case adapter.StartStatePostStart:
 		for _, options := range d.meshWith {

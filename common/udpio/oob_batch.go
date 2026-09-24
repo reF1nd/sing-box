@@ -52,5 +52,9 @@ func NewOOBPacketBatchReadWaiter(conn *net.UDPConn, oobSize int) (OOBPacketBatch
 }
 
 func NewOOBPacketBatchWriter(conn *net.UDPConn, ipv6 bool) (OOBPacketBatchWriter, bool) {
-	return newOOBPacketBatchWriter(conn, ipv6)
+	return newOOBPacketBatchWriter(conn, ipv6, false)
+}
+
+func NewOOBPacketBatchWriterWithOptions(conn *net.UDPConn, ipv6 bool, disableGSO bool) (OOBPacketBatchWriter, bool) {
+	return newOOBPacketBatchWriter(conn, ipv6, disableGSO)
 }

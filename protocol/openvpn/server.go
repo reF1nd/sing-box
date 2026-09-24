@@ -202,6 +202,7 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 					ReuseAddr:          s.options.ReuseAddr,
 					UDPFragment:        s.options.UDPFragment,
 					UDPFragmentDefault: s.options.UDPFragmentDefault,
+					UDPGSO:             s.options.UDPGSO,
 				},
 			})
 			if dialerErr != nil {
@@ -214,13 +215,16 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		if err == nil {
 			tuneOpenVPNUDPSocket(packetConn)
 			if udpDialer != nil {
-				anchorCleanup, err = udpDialer.OnUDPSocketCreated(packetConn)
-				if err != nil {
-					_ = s.listener.Close()
-					return err
+				udpConn := s.listener.UDPConn()
+				if udpConn != nil {
+					anchorCleanup, err = udpDialer.OnUDPSocketCreated(udpConn)
+					if err != nil {
+						_ = s.listener.Close()
+						return err
+					}
+					packetConn = udpDialer.NewUDPListenerConn(s.logger, M.NetworkFromNetAddr(N.NetworkUDP, listenAddress), udpConn)
+					packetConn = dialer.WrapUDPPacketConnCleanup(packetConn, anchorCleanup)
 				}
-				packetConn = udpDialer.NewUDPListenerConn(s.logger, M.NetworkFromNetAddr(N.NetworkUDP, listenAddress), packetConn.(*net.UDPConn))
-				packetConn = dialer.WrapUDPPacketConnCleanup(packetConn, anchorCleanup)
 			}
 		}
 	}
