@@ -13,6 +13,7 @@ import (
 	commonEBPF "github.com/CHIZI-0618/sing-ebpf"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/common/udpgso"
 	"github.com/sagernet/sing-box/common/udpio"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
@@ -156,7 +157,7 @@ func (s *internalListenerSet) start(
 			}
 		}
 		if spec.network == N.NetworkUDP {
-			batchWriter, created := udpio.NewOOBPacketBatchWriter(current.UDPConn(), spec.ipv6)
+			batchWriter, created := udpio.NewOOBPacketBatchWriterWithOptions(current.UDPConn(), spec.ipv6, udpgso.Disabled(nil))
 			if created {
 				if spec.ipv6 {
 					s.udp6Batch = batchWriter

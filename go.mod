@@ -213,6 +213,12 @@ replace github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-
 
 replace github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
 
-replace github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261203041424-e431e8ea17bd
+replace github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261203041547-fd02a6cddbee
 
-replace github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261203041825-8f23a3b8bd8f
+replace github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261203042108-9cafacf330a2
+
+replace github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261203041427-500b35f52a2b
+
+replace github.com/sagernet/tailscale => github.com/reF1nd/tailscale v1.106.1-sing-box-1.15-mod.1.0.20261126073511-9f0f2047d552
+
+replace github.com/sagernet/wireguard-go => github.com/reF1nd/wireguard-go v0.0.8-0.20261126060006-feba8217c4a5
