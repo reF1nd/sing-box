@@ -88,9 +88,9 @@ require (
 
 replace (
 	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.6
-	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261203041424-e431e8ea17bd
+	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261203041547-fd02a6cddbee
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
-	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261211032104-e76f15bbe2b8
+	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261219095925-0d0c022083fb
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261218105704-5a03077e072e
 )
@@ -212,3 +212,9 @@ require (
 )
 
 tool github.com/sagernet/sing-ffi/cmd/sing-ffi
+
+replace github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261219095627-a0b7c8581d69
+
+replace github.com/sagernet/tailscale => github.com/reF1nd/tailscale v1.106.3-sing-box-1.15-mod.1.0.20261204143143-ac0198eec919
+
+replace github.com/sagernet/wireguard-go => github.com/reF1nd/wireguard-go v0.0.8-0.20261218101756-2bac026ba84a
