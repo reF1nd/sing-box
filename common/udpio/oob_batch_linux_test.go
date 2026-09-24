@@ -488,3 +488,85 @@ func TestOOBPacketBatchSkipsTruncatedMessagesAndContinues(t *testing.T) {
 	}
 	buf.ReleaseMulti(nextBuffers)
 }
+
+func TestDatagramBatchOffloadRespectsDisabled(t *testing.T) {
+	payload1 := []byte("packet-1")
+	payload2 := []byte("packet-2")
+	var addr unix.RawSockaddrAny
+	namelen := M.AddrPortToRawSockaddrAny(&addr, netip.MustParseAddrPort("127.0.0.1:5353"), false)
+	makeMessages := func() ([]unix.Iovec, []mmsghdr) {
+		iovs := []unix.Iovec{
+			{Base: &payload1[0]},
+			{Base: &payload2[0]},
+		}
+		iovs[0].SetLen(len(payload1))
+		iovs[1].SetLen(len(payload2))
+		msgs := make([]mmsghdr, 2)
+		for i := range msgs {
+			msgs[i].msgHdr.Name = (*byte)(unsafe.Pointer(&addr))
+			msgs[i].msgHdr.Namelen = namelen
+			msgs[i].msgHdr.Iov = &iovs[i]
+			msgs[i].msgHdr.SetIovlen(1)
+		}
+		return iovs, msgs
+	}
+
+	// Disabled: must pass both messages directly without UDP_SEGMENT cmsg.
+	var disabledOffload datagramBatchOffload
+	disabledOffload.disabled = true
+	_, disabledMsgs := makeMessages()
+	var disabledCalls int
+	sent, errno := disabledOffload.sendWith(0, disabledMsgs, 0, func(_ int, msgs []mmsghdr, _ int) (int, unix.Errno) {
+		disabledCalls++
+		if len(msgs) != 2 {
+			t.Fatalf("disabled offload grouped messages: got len=%d, want 2", len(msgs))
+		}
+		for i, msg := range msgs {
+			if msg.msgHdr.Controllen != 0 {
+				t.Fatalf("disabled offload set control data on msg %d", i)
+			}
+		}
+		return len(msgs), 0
+	})
+	if errno != 0 || sent != 2 || disabledCalls != 1 {
+		t.Fatalf("disabled offload sendWith = (%d, %v), calls=%d", sent, errno, disabledCalls)
+	}
+
+	// Enabled: must group into 1 message with UDP_SEGMENT cmsg and preserve partial-write fallback on EMSGSIZE.
+	var enabledOffload datagramBatchOffload
+	_, enabledMsgs := makeMessages()
+	var sawSegment bool
+	var fallbackCalls int
+	sent, errno = enabledOffload.sendWith(0, enabledMsgs, 0, func(_ int, msgs []mmsghdr, _ int) (int, unix.Errno) {
+		if len(msgs) == 1 && msgs[0].msgHdr.Controllen > 0 {
+			oob := unsafe.Slice(msgs[0].msgHdr.Control, int(msgs[0].msgHdr.Controllen))
+			if containsPacketInfo(oob, unix.IPPROTO_UDP, unix.UDP_SEGMENT) {
+				sawSegment = true
+			}
+			return 0, unix.EMSGSIZE
+		}
+		fallbackCalls++
+		return len(msgs), 0
+	})
+	if errno != 0 || sent != 2 || !sawSegment || fallbackCalls != 1 {
+		t.Fatalf("enabled offload sendWith = (%d, %v), sawSegment=%v fallbackCalls=%d", sent, errno, sawSegment, fallbackCalls)
+	}
+	if enabledOffload.disabled {
+		t.Fatal("EMSGSIZE must not permanently disable offload")
+	}
+
+	// Policy method on oobPacketBatchWriter reflects immutable configured policy.
+	sender, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	wOff, ok := NewOOBPacketBatchWriterWithOptions(sender, false, true)
+	if !ok || !N.IsGSODisabled(wOff) {
+		t.Fatalf("NewOOBPacketBatchWriterWithOptions(disableGSO=true): ok=%v disabled=%v", ok, N.IsGSODisabled(wOff))
+	}
+	wOn, ok := NewOOBPacketBatchWriterWithOptions(sender, false, false)
+	if !ok || N.IsGSODisabled(wOn) {
+		t.Fatalf("NewOOBPacketBatchWriterWithOptions(disableGSO=false): ok=%v disabled=%v", ok, N.IsGSODisabled(wOn))
+	}
+}
