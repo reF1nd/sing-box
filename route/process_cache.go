@@ -2,15 +2,18 @@ package route
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/process"
 )
 
 type processCacheKey struct {
+	Generation  uint64
 	Network     string
 	Source      netip.AddrPort
 	Destination netip.AddrPort
@@ -24,6 +27,7 @@ type processCacheEntry struct {
 
 func (r *Router) findProcessInfoCached(ctx context.Context, network string, source netip.AddrPort, destination netip.AddrPort, level process.FindLevel) (*adapter.ConnectionOwner, error) {
 	key := processCacheKey{
+		Generation:  r.processCacheGeneration.Load(),
 		Network:     network,
 		Source:      source,
 		Destination: destination,
@@ -33,7 +37,9 @@ func (r *Router) findProcessInfoCached(ctx context.Context, network string, sour
 		return entry.result, entry.err
 	}
 	result, err := process.FindProcessInfo(r.processSearcher, ctx, network, source, destination, level)
-	r.processCache.Add(key, processCacheEntry{result: result, err: err})
+	if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && key.Generation == r.processCacheGeneration.Load() {
+		r.processCache.Add(key, processCacheEntry{result: result, err: err})
+	}
 	return result, err
 }
 
@@ -51,12 +57,29 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
 	} else if metadata.Destination.IsIP() {
 		originDestination = metadata.Destination.AddrPort()
 	}
-	processInfo, err := r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, level)
+	initialLevel := level
+	if r.lazyAndroidProcessPath {
+		initialLevel = process.FindLevelOwner
+	}
+	processInfo, err := r.findProcessInfoCached(ctx, metadata.Network, metadata.Source.AddrPort(), originDestination, initialLevel)
 	if err != nil {
 		r.logger.InfoContext(ctx, "failed to search process: ", err)
 		return
 	}
 	metadata.ProcessInfo = processInfo
+	if r.lazyAndroidProcessPath {
+		// Capture the socket tuple before DNS/routing rewrites the destination.
+		// Metadata copies share one lookup and an immutable result.
+		network, source := metadata.Network, metadata.Source.AddrPort()
+		metadata.ProcessInfoResolver = sync.OnceValue(func() *adapter.ConnectionOwner {
+			fullInfo, lookupErr := r.findProcessInfoCached(ctx, network, source, originDestination, process.FindLevelPath)
+			if lookupErr != nil {
+				r.logger.DebugContext(ctx, "find process path: ", lookupErr)
+				return processInfo
+			}
+			return fullInfo
+		})
+	}
 	if len(processInfo.ProcessPaths) > 0 {
 		processPath := strings.Join(processInfo.ProcessPaths, ", ")
 		if processInfo.UserName != "" {
