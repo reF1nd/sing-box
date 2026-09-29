@@ -215,6 +215,9 @@ func (c *Client) connect(ctx context.Context) (bool, error) {
 	err = current.run()
 	c.access.Lock()
 	c.current = nil
+	if !c.suspended && ctx.Err() == nil && c.ctx.Err() == nil {
+		c.httpClient.ReportTunnelError(err)
+	}
 	c.access.Unlock()
 	current.access.Lock()
 	established := current.ready
