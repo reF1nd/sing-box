@@ -95,9 +95,28 @@ type http3DatagramStream interface {
 type datagramStream struct {
 	http3DatagramStream
 	datagramsEnabled bool
+	clientErrors     bool
 	onClose          func()
 	writeAccess      sync.Mutex
 	closed           atomic.Bool
+}
+
+func (s *datagramStream) wrapError(err error) error {
+	if !s.clientErrors || err == nil || s.closed.Load() {
+		return err
+	}
+	if streamError, ok := errors.AsType[*quic.StreamError](err); ok && !streamError.Remote {
+		return err
+	}
+	if applicationError, ok := errors.AsType[*quic.ApplicationError](err); ok && !applicationError.Remote {
+		return err
+	}
+	return wrapHTTP3Error(err)
+}
+
+func (s *datagramStream) Read(p []byte) (int, error) {
+	n, err := s.http3DatagramStream.Read(p)
+	return n, s.wrapError(err)
 }
 
 func (s *datagramStream) Write(p []byte) (int, error) {
@@ -106,7 +125,8 @@ func (s *datagramStream) Write(p []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	return s.http3DatagramStream.Write(p)
+	n, err := s.http3DatagramStream.Write(p)
+	return n, s.wrapError(err)
 }
 
 func (s *datagramStream) SendDatagram(payload []byte) error {
@@ -120,7 +140,15 @@ func (s *datagramStream) SendDatagram(payload []byte) error {
 	if tooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
 		return &DatagramTooLargeError{MaxPayloadSize: int(tooLarge.MaxDatagramPayloadSize) - VarintLen(uint64(s.StreamID()/4))}
 	}
-	return err
+	return s.wrapError(err)
+}
+
+func (s *datagramStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	datagram, err := s.http3DatagramStream.ReceiveDatagram(ctx)
+	if s.clientErrors && err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return datagram, s.wrapError(err)
 }
 
 func (s *datagramStream) Close() error {
