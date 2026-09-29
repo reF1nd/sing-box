@@ -60,7 +60,10 @@ func (c *Client) OpenTunnel(ctx context.Context, request *ClientTunnelRequest) (
 
 func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (net.Conn, DatagramStream, error) {
 	if c.http3Available() && !c.http3ExtendedConnectUnsupported.Load() {
-		stream, err := c.http3.OpenTunnel(ctx, request)
+		attemptCtx, cancel := c.http3AttemptContext(ctx)
+		stream, err := c.http3.OpenTunnel(attemptCtx, request)
+		err = http3AttemptError(ctx, attemptCtx, err)
+		cancel()
 		if err == nil {
 			c.clearHTTP3Broken()
 			return nil, stream, nil
