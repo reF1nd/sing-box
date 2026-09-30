@@ -94,6 +94,9 @@ type Endpoint struct {
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
+	if err := options.TCPCongestionControl.Validate(); err != nil {
+		return nil, err
+	}
 	stateDirectory := filemanager.BasePath(ctx, os.ExpandEnv(cmp.Or(options.StateDirectory, "tailscale")))
 	stateDirectory, _ = filepath.Abs(stateDirectory)
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
@@ -233,23 +236,24 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		gso = *options.SystemInterfaceGSO
 	}
 	tailscaleEndpoint.deviceOptions = device.Options{
-		Context:             ctx,
-		Logger:              logger,
-		System:              options.SystemInterface,
-		GSO:                 gso,
-		Handler:             tailscaleEndpoint,
-		UDPTimeout:          cmp.Or(time.Duration(options.UDPTimeout), C.UDPTimeout),
-		ICMPTimeout:         C.ICMPTimeout,
-		InterfaceFinder:     networkManager.InterfaceFinder(),
-		Name:                options.SystemInterfaceName,
-		NamePrefix:          "tailscale",
-		MTU:                 mtu,
-		PacketFrontHeadroom: tailscale.PacketFrontHeadroom,
-		PacketRearHeadroom:  tailscale.PacketRearHeadroom,
-		RouteByDestination:  client.OutboundQueue,
-		StackFlow:           tailscaleEndpoint.isStackFlow,
-		InterfaceRoute:      true,
-		Configuration:       device.Configuration{MTU: mtu},
+		TCPCongestionControl: string(options.TCPCongestionControl),
+		Context:              ctx,
+		Logger:               logger,
+		System:               options.SystemInterface,
+		GSO:                  gso,
+		Handler:              tailscaleEndpoint,
+		UDPTimeout:           cmp.Or(time.Duration(options.UDPTimeout), C.UDPTimeout),
+		ICMPTimeout:          C.ICMPTimeout,
+		InterfaceFinder:      networkManager.InterfaceFinder(),
+		Name:                 options.SystemInterfaceName,
+		NamePrefix:           "tailscale",
+		MTU:                  mtu,
+		PacketFrontHeadroom:  tailscale.PacketFrontHeadroom,
+		PacketRearHeadroom:   tailscale.PacketRearHeadroom,
+		RouteByDestination:   client.OutboundQueue,
+		StackFlow:            tailscaleEndpoint.isStackFlow,
+		InterfaceRoute:       true,
+		Configuration:        device.Configuration{MTU: mtu},
 	}
 	if options.InnerDomainResolver != nil {
 		innerDNSOpts, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
