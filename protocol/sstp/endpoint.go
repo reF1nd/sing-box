@@ -57,6 +57,9 @@ type endpointBase struct {
 }
 
 func newEndpointBase(ctx context.Context, router adapter.Router, logger log.ContextLogger, identity endpoint.Adapter, handler endpointHandler, options option.SSTPEndpointOptions, udpTimeout time.Duration) (*endpointBase, error) {
+	if err := options.TCPCongestionControl.Validate(); err != nil {
+		return nil, err
+	}
 	innerDNSQueryOptions, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
 	if err != nil {
 		return nil, err
@@ -80,7 +83,8 @@ func newEndpointBase(ctx context.Context, router adapter.Router, logger log.Cont
 		gso = *options.GSO
 	}
 	e.deviceOptions = &device.Options{
-		Context:             ctx,
+		TCPCongestionControl: string(options.TCPCongestionControl),
+		Context:              ctx,
 		Logger:              logger,
 		System:              options.System,
 		GSO:                 gso,

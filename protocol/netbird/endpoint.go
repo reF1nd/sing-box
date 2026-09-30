@@ -84,6 +84,9 @@ type Endpoint struct {
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NetBirdEndpointOptions) (adapter.Endpoint, error) {
+	if err := options.TCPCongestionControl.Validate(); err != nil {
+		return nil, err
+	}
 	stateDirectory := filemanager.BasePath(ctx, os.ExpandEnv(cmp.Or(options.StateDirectory, "netbird")))
 	stateDirectory, _ = filepath.Abs(stateDirectory)
 	for _, it := range service.FromContext[adapter.OutboundManager](ctx).Outbounds() {
@@ -239,7 +242,8 @@ func newDeviceOptions(
 		stackFlow = handler.isStackFlow
 	}
 	return device.Options{
-		Context:             ctx,
+		TCPCongestionControl: string(options.TCPCongestionControl),
+		Context:              ctx,
 		Logger:              logger,
 		System:              options.System,
 		GSO:                 gso,

@@ -5,8 +5,9 @@ import "github.com/sagernet/sing/common/json/badoption"
 type NetBirdEndpointOptions struct {
 	DialerOptions
 	InnerDomainResolver *DomainResolveOptions      `json:"inner_domain_resolver,omitempty"`
-	System              bool                       `json:"system,omitempty"`
-	GSO             *bool                      `json:"gso,omitempty"`
+	System               bool                       `json:"system,omitempty"`
+	GSO                  *bool                      `json:"gso,omitempty"`
+	TCPCongestionControl TCPCongestionControl       `json:"tcp_congestion_control,omitempty" enum:"reno,cubic,bbr"`
 	Name            string                     `json:"name,omitempty"`
 	MTU             uint32                     `json:"mtu,omitempty"`
 	UDPMapping      UDPNATBehavior             `json:"udp_mapping,omitempty"`
