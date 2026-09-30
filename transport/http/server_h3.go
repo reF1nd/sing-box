@@ -20,13 +20,12 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-quic"
-	congestion_meta2 "github.com/sagernet/sing-quic/congestion_meta2"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
 
 func init() {
-	ConfigureHTTP3ListenerFunc = func(ctx context.Context, logger logger.Logger, listener *listener.Listener, handler http.Handler, tlsConfig tls.ServerConfig, options option.QUICOptions) (io.Closer, error) {
+	ConfigureHTTP3ListenerFunc = func(ctx context.Context, logger logger.Logger, listener *listener.Listener, handler http.Handler, tlsConfig tls.ServerConfig, options option.QUICOptions, congestionControl option.H3CongestionControl) (io.Closer, error) {
 		err := qtls.ConfigureHTTP3(tlsConfig)
 		if err != nil {
 			return nil, err
@@ -35,6 +34,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
+		listenerCtx := ctx
 		quicConfig := httpclient.NewQUICConfig(options)
 		if quicConfig.MaxIncomingStreams == 0 {
 			quicConfig.MaxIncomingStreams = 1 << 60
@@ -51,7 +51,8 @@ func init() {
 			Handler:         handler,
 			EnableDatagrams: true,
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
-				conn.SetCongestionControl(congestion_meta2.NewBbrSenderWithProfile(conn.InitialPacketSize(), congestion_meta2.ProfileStandard))
+				applyH3Congestion(listenerCtx, conn, congestionControl, true)
+				ctx = context.WithValue(ctx, h3CongestionContextKey{}, congestionControl)
 				return log.ContextWithNewID(ctx)
 			},
 		}
@@ -81,12 +82,14 @@ func init() {
 		return &datagramStream{
 			http3DatagramStream: streamer.HTTPStream(),
 			datagramsEnabled:    settingser.Settings().EnableDatagrams,
+			bypassIPCongestion:  ctx.Value(h3CongestionContextKey{}) == option.H3CongestionNone,
 		}, true
 	}
 }
 
 type http3DatagramStream interface {
 	DatagramStream
+	SendDatagramWithoutCongestionControl([]byte) error
 	StreamID() quic.StreamID
 	CancelRead(quic.StreamErrorCode)
 	SetWriteDeadline(time.Time) error
@@ -94,11 +97,12 @@ type http3DatagramStream interface {
 
 type datagramStream struct {
 	http3DatagramStream
-	datagramsEnabled bool
-	clientErrors     bool
-	onClose          func()
-	writeAccess      sync.Mutex
-	closed           atomic.Bool
+	datagramsEnabled   bool
+	bypassIPCongestion bool
+	clientErrors       bool
+	onClose            func()
+	writeAccess        sync.Mutex
+	closed             atomic.Bool
 }
 
 func (s *datagramStream) wrapError(err error) error {
@@ -129,11 +133,22 @@ func (s *datagramStream) Write(p []byte) (int, error) {
 	return n, s.wrapError(err)
 }
 
-func (s *datagramStream) SendDatagram(payload []byte) error {
+func (s *datagramStream) SendDatagram(payload []byte) error { return s.sendDatagram(payload, false) }
+
+func (s *datagramStream) SendIPDatagram(payload []byte) error {
+	return s.sendDatagram(payload, s.bypassIPCongestion)
+}
+
+func (s *datagramStream) sendDatagram(payload []byte, bypass bool) error {
 	if !s.datagramsEnabled {
 		return ErrDatagramUnsupported
 	}
-	err := s.http3DatagramStream.SendDatagram(payload)
+	var err error
+	if bypass {
+		err = s.http3DatagramStream.SendDatagramWithoutCongestionControl(payload)
+	} else {
+		err = s.http3DatagramStream.SendDatagram(payload)
+	}
 	if err == nil {
 		return nil
 	}

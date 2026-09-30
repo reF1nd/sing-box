@@ -7,16 +7,17 @@ import (
 )
 
 type SSTPEndpointOptions struct {
-	InnerDomainResolver *DomainResolveOptions      `json:"inner_domain_resolver,omitempty"`
-	System              bool                       `json:"system,omitempty"`
-	Name                string                     `json:"name,omitempty"`
-	MTU                 uint32                     `json:"mtu,omitempty"`
-	GSO                 *bool                      `json:"gso,omitempty"`
-	UDPMapping          UDPNATBehavior             `json:"udp_mapping,omitempty"`
-	UDPFiltering        UDPNATBehavior             `json:"udp_filtering,omitempty"`
-	UDPNATMax           uint32                     `json:"udp_nat_max,omitempty"`
-	AuthMethods         badoption.Listable[string] `json:"auth_methods,omitempty" enum:"mschapv2,eap-mschapv2,peap,mschap,chap,pap,eap-tls,eap-md5"`
-	MPPE                bool                       `json:"mppe,omitempty"`
+	InnerDomainResolver  *DomainResolveOptions      `json:"inner_domain_resolver,omitempty"`
+	System               bool                       `json:"system,omitempty"`
+	Name                 string                     `json:"name,omitempty"`
+	MTU                  uint32                     `json:"mtu,omitempty"`
+	GSO                  *bool                      `json:"gso,omitempty"`
+	TCPCongestionControl TCPCongestionControl       `json:"tcp_congestion_control,omitempty" enum:"reno,cubic,bbr"`
+	UDPMapping           UDPNATBehavior             `json:"udp_mapping,omitempty"`
+	UDPFiltering         UDPNATBehavior             `json:"udp_filtering,omitempty"`
+	UDPNATMax            uint32                     `json:"udp_nat_max,omitempty"`
+	AuthMethods          badoption.Listable[string] `json:"auth_methods,omitempty" enum:"mschapv2,eap-mschapv2,peap,mschap,chap,pap,eap-tls,eap-md5"`
+	MPPE                 bool                       `json:"mppe,omitempty"`
 }
 
 func (o *SSTPEndpointOptions) TakeInnerDomainResolverOptions() *DomainResolveOptions {

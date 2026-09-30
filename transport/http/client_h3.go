@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/httpclient"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-quic"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -30,21 +31,22 @@ func init() {
 }
 
 type http3ClientImpl struct {
-	dialer           N.Dialer
-	tlsConfig        aTLS.Config
-	server           M.Socksaddr
-	authority        string
-	headers          http.Header
-	authorization    string
-	quicConfig       *quic.Config
-	allowFallback    bool
-	rotationInterval time.Duration
-	transport        *http3.Transport
-	closeIdle        *atomic.Bool
-	access           sync.Mutex
-	conn             *http3Conn
-	draining         map[*http3Conn]struct{}
-	dial             *dialOffer
+	dialer            N.Dialer
+	tlsConfig         aTLS.Config
+	server            M.Socksaddr
+	authority         string
+	headers           http.Header
+	authorization     string
+	quicConfig        *quic.Config
+	congestionControl option.H3CongestionControl
+	allowFallback     bool
+	rotationInterval  time.Duration
+	transport         *http3.Transport
+	closeIdle         *atomic.Bool
+	access            sync.Mutex
+	conn              *http3Conn
+	draining          map[*http3Conn]struct{}
+	dial              *dialOffer
 }
 
 type http3Conn struct {
@@ -75,17 +77,18 @@ func newHTTP3Client(options ClientOptions, authorization string, closeIdle *atom
 		headers.Del("Host")
 	}
 	return &http3ClientImpl{
-		dialer:           dialer,
-		tlsConfig:        options.TLSConfig,
-		server:           options.Server,
-		authority:        authority,
-		headers:          headers,
-		authorization:    authorization,
-		quicConfig:       quicConfig,
-		allowFallback:    !options.DisableVersionFallback,
-		rotationInterval: options.ConnectionRotationInterval,
-		transport:        &http3.Transport{EnableDatagrams: true, DisableCompression: true},
-		closeIdle:        closeIdle,
+		dialer:            dialer,
+		tlsConfig:         options.TLSConfig,
+		server:            options.Server,
+		authority:         authority,
+		headers:           headers,
+		authorization:     authorization,
+		quicConfig:        quicConfig,
+		congestionControl: options.H3CongestionControl,
+		allowFallback:     !options.DisableVersionFallback,
+		rotationInterval:  options.ConnectionRotationInterval,
+		transport:         &http3.Transport{EnableDatagrams: true, DisableCompression: true},
+		closeIdle:         closeIdle,
 	}, nil
 }
 
@@ -151,6 +154,7 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 		quicConn.CloseWithError(0, "")
 		return nil, net.ErrClosed
 	}
+	applyH3Congestion(ctx, quicConn, c.congestionControl, false)
 	c.conn = &http3Conn{ClientConn: c.transport.NewClientConn(quicConn), streams: 1}
 	if c.rotationInterval > 0 {
 		c.conn.rotateAt = time.Now().Add(c.rotationInterval)
@@ -342,6 +346,7 @@ func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request *ClientTunnelR
 	return &datagramStream{
 		http3DatagramStream: stream,
 		datagramsEnabled:    conn.Settings().EnableDatagrams,
+		bypassIPCongestion:  c.congestionControl == option.H3CongestionNone && request.protocol != connectUDPProtocol,
 		clientErrors:        true,
 		onClose:             func() { c.release(conn, keepSession) },
 	}, nil

@@ -84,10 +84,10 @@ require github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
 
 replace (
 	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.8
-	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261203041547-fd02a6cddbee
+	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261224152835-ef22bacde5a1
 	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261223121007-12cf03d6104f
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
-	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261223121225-c52ab2096520
+	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261223121228-7e56d114a735
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261223143127-0413944865b8
 	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261223145459-4d4ecad70b87
