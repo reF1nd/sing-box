@@ -114,7 +114,8 @@ func newDeviceOptions(ctx context.Context, logger log.ContextLogger, handler tun
 		gso = *options.GSO
 	}
 	return &device.Options{
-		Context:         ctx,
+		TCPCongestionControl: string(options.TCPCongestionControl),
+		Context:              ctx,
 		Logger:          logger,
 		System:          options.System,
 		GSO:             gso,
