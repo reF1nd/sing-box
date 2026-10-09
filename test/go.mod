@@ -5,7 +5,7 @@ go 1.26.0
 require github.com/sagernet/sing-box v0.0.0
 
 replace (
-	github.com/anytls/sing-anytls => github.com/reF1nd/sing-anytls v0.0.14-0.20260803151749-763fb5bccb9d
+	github.com/anytls/sing-anytls => github.com/reF1nd/sing-anytls-old v0.0.14-0.20270101073316-19aa4dc80cd6
 	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.61.0-sing-box-mod.16.0.20261203102705-dbe82d0ff22f
 	github.com/sagernet/sing-box => ../
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20270101072914-4cc52c7b916f
