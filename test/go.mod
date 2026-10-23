@@ -231,7 +231,7 @@ replace github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-bo
 
 replace github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261204143337-26df4835fa7d
 
-replace github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261204143208-d439c236cb97
+replace github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261204143236-8da2af0c7330
 
 replace github.com/sagernet/tailscale => github.com/reF1nd/tailscale v1.106.3-sing-box-1.15-mod.1.0.20261204143143-ac0198eec919
 
