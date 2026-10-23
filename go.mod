@@ -213,7 +213,7 @@ require (
 
 tool github.com/sagernet/sing-ffi/cmd/sing-ffi
 
-replace github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261219095627-a0b7c8581d69
+replace github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261219103624-7c009e10dd50
 
 replace github.com/sagernet/tailscale => github.com/reF1nd/tailscale v1.106.3-sing-box-1.15-mod.1.0.20261204143143-ac0198eec919
 
