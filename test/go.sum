@@ -217,10 +217,10 @@ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZN
 github.com/prometheus/client_model v0.0.0-20190812154241-14fe0d1b01d4/go.mod h1:xMI15A0UPsDsEKsMN9yxemIoYk6Tm2C1GtYGdfGttqA=
 github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
-github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161525-9e1f613abe51 h1:+ZPkKsGbEU4on4yKQKlwAC+1JH1j2BqtULiQkkr/tJg=
-github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161525-9e1f613abe51/go.mod h1:kLhxSpLBNhUxQc4aLAR4uuvLp6DMFz15QDlzE7y0hvY=
-github.com/reF1nd/sing v0.9.7-0.20261231123739-57d7a723a529 h1:bWmoymEkpFXBmgU28TpAyl7QU2jz51jk31OcvIvTb50=
-github.com/reF1nd/sing v0.9.7-0.20261231123739-57d7a723a529/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
+github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161533-cfe46631fcfe h1:dCpNuHYXPp3mAZafd7Pkja207x99yK6780bVIohMWXQ=
+github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161533-cfe46631fcfe/go.mod h1:kLhxSpLBNhUxQc4aLAR4uuvLp6DMFz15QDlzE7y0hvY=
+github.com/reF1nd/sing v0.9.7-0.20261231142234-dc55b7b122b8 h1:FcbmFIyEGGpF1tAUErcDffAfzD02ACFCcx85fh1M9eI=
+github.com/reF1nd/sing v0.9.7-0.20261231142234-dc55b7b122b8/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
 github.com/reF1nd/sing-anytls v0.0.0-20270101065324-a2fbfa7cadea h1:f748WoY0b0vWo18MnqoF4PkphREM2fZXgZsHopX9l4w=
 github.com/reF1nd/sing-anytls v0.0.0-20270101065324-a2fbfa7cadea/go.mod h1:VRKLnj0ObEsN228h+zuzf91p+6sjtYE8SBaLPVsBy5o=
 github.com/reF1nd/sing-ebpf v0.1.0-beta.8.0.20261231122039-75aefa12ddb2 h1:ufnipKsBW108WK3U3RUBcLh1K3+YpLclZQ6VetghnKw=
