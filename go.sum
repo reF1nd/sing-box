@@ -235,6 +235,8 @@ github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
 github.com/reF1nd/quic-go v0.61.0-sing-box-mod.16.0.20261203102705-dbe82d0ff22f h1:K8TMDTsm3sRQI1/tZgN7+Jf5tGYn0/mXC+HGWQkHVPI=
 github.com/reF1nd/quic-go v0.61.0-sing-box-mod.16.0.20261203102705-dbe82d0ff22f/go.mod h1:4JZ5DuMe1zsiMRdETvHFWFqCcvbBuZa0PYqpc4jYQhE=
+github.com/reF1nd/sing v0.9.7-0.20261231172830-98970d097354 h1:79/cMyKQjLSfcpGepxXhUkl1le5t1fFYX5ksc4xso0U=
+github.com/reF1nd/sing v0.9.7-0.20261231172830-98970d097354/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
 github.com/reF1nd/sing-anytls-old v0.0.14-0.20270101073316-19aa4dc80cd6 h1:lYHA2HHsokHnfQtIcTRm+zN47Fr+fSGFUmz47MCTnxk=
 github.com/reF1nd/sing-anytls-old v0.0.14-0.20270101073316-19aa4dc80cd6/go.mod h1:k+Y2AmeDV+z9daPjsy5xemgbR1x3IqcLiigYEhajeuM=
 github.com/reF1nd/sing-ebpf v0.1.0-beta.8.0.20261231172707-198bbd128016 h1:M9nOXCuRieSntMQfXaXjM620uRn1SkzsET+1Uc9Y9wc=
@@ -330,8 +332,6 @@ github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077 h1:L1pxwVWz02wU/o
 github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077/go.mod h1:xLnfdiJbSp8rNqYEdIW/6eDO4mVoogml14Bh2hSiFpM=
 github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b h1:dgnXJAbP71bzUrl31YvQNO3DGqQq20tz7h8MaroD4fY=
 github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b/go.mod h1:8kslHG4VvYNihcco+i6uxIX7qbT8A56T0y5q7U44ZaQ=
-github.com/sagernet/sing v0.9.7-0.20261230095658-58e6c43ce4bb h1:PAPUO14JLb51ZkrQbQHF99JnbNyKBr/xSuLOngOPulA=
-github.com/sagernet/sing v0.9.7-0.20261230095658-58e6c43ce4bb/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
 github.com/sagernet/sing-cloudflared v0.1.4-0.20261215151234-52a3a5dde868 h1:G20n8jPbe7OLidQ/QNKQk0BcrgCmqfg7a3DL7vtNsaY=
 github.com/sagernet/sing-cloudflared v0.1.4-0.20261215151234-52a3a5dde868/go.mod h1:XEqEDYRCAYLaoPjZ1ifVWJg5iWAJHL2gOAXe/PM28Cg=
 github.com/sagernet/sing-mux v0.3.10-0.20261230102415-5a3948a84c7e h1:e2MPN5513yJ8hgfggvut0ZjlnyA2or9jC/P/XQtd2KE=
