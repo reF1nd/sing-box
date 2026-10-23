@@ -91,6 +91,8 @@ replace (
 	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.4.0.20261211072332-a7752d594999
 	github.com/anytls/sing-anytls => github.com/reF1nd/sing-anytls-old v0.0.14-0.20261009171641-358fdab236d2
 	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.61.0-sing-box-mod.16.0.20261203102705-dbe82d0ff22f
+	// Keep the stable sing implementation for sing-ebpf and all consumers.
+	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261206174525-8efcaf2d7aee
 	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261211072346-3479572e33a3
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261211072345-dd6cfb405854
