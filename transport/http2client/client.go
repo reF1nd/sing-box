@@ -166,6 +166,18 @@ func (c *Client) dialConn(ctx context.Context, offer *dialOffer) (*clientConn, n
 	return cc, nil, nil
 }
 
+func (c *Client) ActiveStreams() int {
+	c.access.Lock()
+	defer c.access.Unlock()
+	var count int
+	for _, cc := range c.conns {
+		cc.access.Lock()
+		count += len(cc.streams)
+		cc.access.Unlock()
+	}
+	return count
+}
+
 func (c *Client) SetKeepIdleConnections(keep bool) {
 	c.closeIdle.Store(!keep)
 	if !keep {

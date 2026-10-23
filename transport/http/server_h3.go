@@ -97,12 +97,75 @@ type http3DatagramStream interface {
 
 type datagramStream struct {
 	http3DatagramStream
+	requestStream      *http3.RequestStream
 	datagramsEnabled   bool
 	bypassIPCongestion bool
 	clientErrors       bool
 	onClose            func()
 	writeAccess        sync.Mutex
 	closed             atomic.Bool
+	closeOnce          sync.Once
+	closeErr           error
+	// responseDone is set for fast open client streams and closed once the
+	// response was read; responseErr is valid after that.
+	responseDone   chan struct{}
+	responseErr    error
+	handshakeState atomic.Int32
+	handshakeTimer *time.Timer
+}
+
+func (s *datagramStream) readResponse() {
+	defer close(s.responseDone)
+	response, err := s.requestStream.ReadResponse()
+	if s.handshakeTimer != nil {
+		s.handshakeTimer.Stop()
+	}
+	if err != nil {
+		switch s.handshakeState.Load() {
+		case handshakeTimedOut:
+			s.responseErr = context.DeadlineExceeded
+		case handshakeClosed:
+			s.responseErr = net.ErrClosed
+		default:
+			s.handshakeState.CompareAndSwap(handshakePending, handshakeFailed)
+			s.responseErr = s.wrapError(E.Cause(err, "HTTP/3 CONNECT"))
+		}
+		_ = s.abortAndClose()
+		return
+	}
+	if response.StatusCode != http.StatusOK {
+		switch s.handshakeState.Load() {
+		case handshakeTimedOut:
+			s.responseErr = context.DeadlineExceeded
+		case handshakeClosed:
+			s.responseErr = net.ErrClosed
+		default:
+			s.handshakeState.CompareAndSwap(handshakePending, handshakeFailed)
+			s.responseErr = statusError(response)
+		}
+		_ = s.abortAndClose()
+		return
+	}
+	if !s.handshakeState.CompareAndSwap(handshakePending, handshakeSucceeded) {
+		if s.handshakeState.Load() == handshakeTimedOut {
+			s.responseErr = context.DeadlineExceeded
+		} else {
+			s.responseErr = net.ErrClosed
+		}
+		_ = s.abortAndClose()
+	}
+}
+
+func (s *datagramStream) waitResponse(ctx context.Context) error {
+	if s.responseDone == nil {
+		return nil
+	}
+	select {
+	case <-s.responseDone:
+		return s.responseErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *datagramStream) wrapError(err error) error {
@@ -119,6 +182,9 @@ func (s *datagramStream) wrapError(err error) error {
 }
 
 func (s *datagramStream) Read(p []byte) (int, error) {
+	if err := s.waitResponse(context.Background()); err != nil {
+		return 0, err
+	}
 	n, err := s.http3DatagramStream.Read(p)
 	return n, s.wrapError(err)
 }
@@ -143,6 +209,9 @@ func (s *datagramStream) sendDatagram(payload []byte, bypass bool) error {
 	if !s.datagramsEnabled {
 		return ErrDatagramUnsupported
 	}
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
 	var err error
 	if bypass {
 		err = s.http3DatagramStream.SendDatagramWithoutCongestionControl(payload)
@@ -159,6 +228,9 @@ func (s *datagramStream) sendDatagram(payload []byte, bypass bool) error {
 }
 
 func (s *datagramStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	if err := s.waitResponse(ctx); err != nil {
+		return nil, err
+	}
 	datagram, err := s.http3DatagramStream.ReceiveDatagram(ctx)
 	if s.clientErrors && err != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -166,17 +238,25 @@ func (s *datagramStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return datagram, s.wrapError(err)
 }
 
+func (s *datagramStream) abortAndClose() error {
+	s.closed.Store(true)
+	s.closeOnce.Do(func() {
+		s.SetWriteDeadline(time.Now())
+		s.writeAccess.Lock()
+		s.CancelRead(0)
+		s.closeErr = s.http3DatagramStream.Close()
+		s.writeAccess.Unlock()
+		if s.onClose != nil {
+			s.onClose()
+		}
+	})
+	return s.closeErr
+}
+
 func (s *datagramStream) Close() error {
-	if s.closed.Swap(true) {
-		return nil
+	s.handshakeState.CompareAndSwap(handshakePending, handshakeClosed)
+	if s.handshakeTimer != nil {
+		s.handshakeTimer.Stop()
 	}
-	s.SetWriteDeadline(time.Now())
-	s.CancelRead(0)
-	s.writeAccess.Lock()
-	err := s.http3DatagramStream.Close()
-	s.writeAccess.Unlock()
-	if s.onClose != nil {
-		s.onClose()
-	}
-	return err
+	return s.abortAndClose()
 }

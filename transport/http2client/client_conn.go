@@ -136,17 +136,22 @@ func (cc *clientConn) openStream(request Request, keep bool) (*StreamConn, error
 	if request.Protocol != "" && !cc.extended {
 		return nil, ErrExtendedConnectUnsupported
 	}
+	var headersWritten chan struct{}
+	if request.NotifyHeadersWritten {
+		headersWritten = make(chan struct{})
+	}
 	stream := &StreamConn{
-		conn:          cc,
-		id:            cc.nextID,
-		keepSession:   keep,
-		sendWindow:    cc.initialSend,
-		receiveWindow: receiveWindow{available: int(cc.config.StreamReceiveWindow)},
-		response:      make(chan struct{}),
-		readable:      make(chan struct{}, 1),
-		written:       make(chan writeResult, 1),
-		readDeadline:  pipe.MakeDeadline(),
-		writeDeadline: pipe.MakeDeadline(),
+		conn:           cc,
+		id:             cc.nextID,
+		keepSession:    keep,
+		headersWritten: headersWritten,
+		sendWindow:     cc.initialSend,
+		receiveWindow:  receiveWindow{available: int(cc.config.StreamReceiveWindow)},
+		response:       make(chan struct{}),
+		readable:       make(chan struct{}, 1),
+		written:        make(chan writeResult, 1),
+		readDeadline:   pipe.MakeDeadline(),
+		writeDeadline:  pipe.MakeDeadline(),
 	}
 	if cc.nextID == 1 && cc.config.ConnectionRotationInterval > 0 {
 		cc.rotateAt = time.Now().Add(cc.config.ConnectionRotationInterval)
@@ -157,9 +162,20 @@ func (cc *clientConn) openStream(request Request, keep bool) (*StreamConn, error
 		cc.draining = true
 	}
 	if !request.ResponseDeadline.IsZero() {
-		stream.responseTimer = time.AfterFunc(time.Until(request.ResponseDeadline), stream.responseTimeout)
+		gen := stream.responseTimerGen
+		stream.responseTimer = time.AfterFunc(time.Until(request.ResponseDeadline), func() {
+			stream.responseTimeout(gen)
+		})
 	}
-	cc.queueControl(func(w *frameWriter) error { return w.writeHeaders(stream.id, request) })
+	cc.queueControl(func(w *frameWriter) error {
+		if err := w.writeHeaders(stream.id, request); err != nil {
+			return err
+		}
+		if stream.headersWritten != nil {
+			w.onFlush = append(w.onFlush, stream)
+		}
+		return nil
+	})
 	return stream, nil
 }
 
@@ -203,6 +219,7 @@ func (cc *clientConn) close(err error) {
 		cc.pingTimer.Stop()
 	}
 	for _, stream := range cc.streams {
+		stream.finishHeadersWritten()
 		stream.fail(err)
 	}
 	cc.control = nil

@@ -234,7 +234,10 @@ func (c *http3ClientImpl) openRequestStream(ctx context.Context, extendedConnect
 	}
 }
 
-func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request, extendedConnect bool, keepSession bool) (*http3.RequestStream, *http3Conn, error) {
+// openStream sends the request after opening a request stream (and waiting for the
+// peer's SETTINGS when extendedConnect is set). Unless fastOpen is set, it also
+// waits for a successful response; with fastOpen the caller reads it.
+func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request, extendedConnect bool, keepSession bool, fastOpen bool) (*http3.RequestStream, *http3Conn, error) {
 	openCtx := ctx
 	var cancel context.CancelFunc
 	if c.allowFallback {
@@ -263,7 +266,7 @@ func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request,
 	})
 	var response *http.Response
 	err = stream.SendRequestHeader(request)
-	if err == nil {
+	if err == nil && !fastOpen {
 		response, err = stream.ReadResponse()
 	}
 	if !stop() {
@@ -279,7 +282,7 @@ func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request,
 		}
 		return nil, nil, wrapHTTP3Error(E.Cause(err, "HTTP/3 CONNECT"))
 	}
-	if response.StatusCode != http.StatusOK {
+	if !fastOpen && response.StatusCode != http.StatusOK {
 		stream.CancelRead(0)
 		stream.Close()
 		c.release(conn, keepSession)
@@ -315,7 +318,7 @@ func (c *http3ClientImpl) DialContext(ctx context.Context, destination M.Socksad
 		URL:    &url.URL{Host: destination.String()},
 		Host:   destination.String(),
 		Header: buildRequestHeader(c.headers, c.authorization, false),
-	}, false, keepSession)
+	}, false, keepSession, false)
 	if err != nil {
 		return nil, err
 	}
@@ -339,17 +342,33 @@ func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request *ClientTunnelR
 		URL:    &requestURL,
 		Host:   c.authority,
 		Header: header,
-	}, true, keepSession)
+	}, true, keepSession, request.fastOpen)
 	if err != nil {
 		return nil, err
 	}
-	return &datagramStream{
+	tunnelStream := &datagramStream{
 		http3DatagramStream: stream,
+		requestStream:       stream,
 		datagramsEnabled:    conn.Settings().EnableDatagrams,
 		bypassIPCongestion:  c.congestionControl == option.H3CongestionNone && request.protocol != connectUDPProtocol,
 		clientErrors:        true,
-		onClose:             func() { c.release(conn, keepSession) },
-	}, nil
+		onClose:             sync.OnceFunc(func() { c.release(conn, keepSession) }),
+	}
+	if request.fastOpen {
+		remaining := fastOpenRemaining(ctx, request.handshakeDeadline, request.handshakeTimeout)
+		if remaining <= 0 {
+			_ = tunnelStream.abortAndClose()
+			return nil, context.DeadlineExceeded
+		}
+		tunnelStream.responseDone = make(chan struct{})
+		tunnelStream.handshakeTimer = time.AfterFunc(remaining, func() {
+			if tunnelStream.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
+				_ = tunnelStream.abortAndClose()
+			}
+		})
+		go tunnelStream.readResponse()
+	}
+	return tunnelStream, nil
 }
 
 func (c *http3ClientImpl) CloseIdleConnections() {
