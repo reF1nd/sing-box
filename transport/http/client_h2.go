@@ -2,11 +2,15 @@ package http
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -22,6 +26,9 @@ type http2Session struct {
 }
 
 func (c *Client) acquireHTTP2(ctx context.Context) (*http2Session, net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	for {
 		c.http2Access.Lock()
 		c.http2Sessions = slices.DeleteFunc(c.http2Sessions, func(it *http2Session) bool { return it.clientConn.isClosed() })
@@ -134,10 +141,7 @@ func (c *Client) roundTripHTTP2(ctx context.Context, session *http2Session, requ
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if isExtendedConnectNotSupported(err) {
-			return nil, E.Cause1(errExtendedConnectUnsupported, err)
-		}
-		return nil, E.Cause(err, "HTTP/2 CONNECT")
+		return nil, http2RoundTripError(err)
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
@@ -161,6 +165,194 @@ func (c *Client) roundTripHTTP2(ctx context.Context, session *http2Session, requ
 // ("net/http: extended connect not supported by peer").
 func isExtendedConnectNotSupported(err error) bool {
 	return strings.Contains(err.Error(), "extended connect not supported")
+}
+
+func http2RoundTripError(err error) error {
+	if isExtendedConnectNotSupported(err) {
+		return E.Cause1(errExtendedConnectUnsupported, err)
+	}
+	return E.Cause(err, "HTTP/2 CONNECT")
+}
+
+// roundTripHTTP2FastOpen returns once the transport starts reading the request body.
+// The transport does that only after the extended CONNECT check passed and HEADERS
+// were written, so a peer without extended CONNECT still fails here and keeps the
+// HTTP/1 fallback working. The response is checked asynchronously under handshakeDeadline
+// (when the caller context had a deadline) or handshakeTimeout starting at bodyStarted.
+func (c *Client) roundTripHTTP2FastOpen(ctx context.Context, session *http2Session, request *http.Request, destination M.Socksaddr, handshakeDeadline time.Time, handshakeTimeout time.Duration) (*clientStreamConn, error) {
+	keepSession := adapter.KeepSessionFromContext(ctx)
+	release := sync.OnceFunc(func() { c.releaseHTTP2(session, keepSession) })
+	pipeReader, pipeWriter := pipe.Pipe()
+	streamCtx, cancel := context.WithCancel(context.Background())
+	abortStream := func() {
+		cancel()
+		pipeWriter.Close()
+		release()
+	}
+	bodyStarted := make(chan struct{})
+	request.Body = &http2NotifyBody{ReadCloser: pipeReader, notify: sync.OnceFunc(func() { close(bodyStarted) })}
+	request = request.WithContext(streamCtx)
+	response := &http2EarlyResponse{ready: make(chan struct{})}
+	go func() {
+		defer close(response.ready)
+		httpResponse, err := session.clientConn.roundTrip(request)
+		response.stopHandshakeTimer()
+		if err != nil {
+			switch response.handshakeState.Load() {
+			case handshakeTimedOut:
+				response.err = context.DeadlineExceeded
+			case handshakeClosed:
+				response.err = net.ErrClosed
+			default:
+				response.handshakeState.CompareAndSwap(handshakePending, handshakeFailed)
+				response.err = http2RoundTripError(err)
+			}
+			abortStream()
+			return
+		}
+		if httpResponse.StatusCode != http.StatusOK {
+			httpResponse.Body.Close()
+			switch response.handshakeState.Load() {
+			case handshakeTimedOut:
+				response.err = context.DeadlineExceeded
+			case handshakeClosed:
+				response.err = net.ErrClosed
+			default:
+				response.handshakeState.CompareAndSwap(handshakePending, handshakeFailed)
+				response.err = statusError(httpResponse)
+			}
+			abortStream()
+			return
+		}
+		if !response.handshakeState.CompareAndSwap(handshakePending, handshakeSucceeded) {
+			httpResponse.Body.Close()
+			if response.handshakeState.Load() == handshakeTimedOut {
+				response.err = context.DeadlineExceeded
+			} else {
+				response.err = net.ErrClosed
+			}
+			abortStream()
+			return
+		}
+		response.body = httpResponse.Body
+	}()
+	select {
+	case <-bodyStarted:
+		fallback := handshakeTimeout
+		if fallback <= 0 {
+			fallback = c.effectiveHandshakeTimeout()
+		}
+		remaining := fastOpenRemaining(ctx, handshakeDeadline, fallback)
+		if response.startHandshakeTimer(remaining, abortStream) {
+			return nil, context.DeadlineExceeded
+		}
+	case <-response.ready:
+		if response.err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, response.err
+		}
+	case <-ctx.Done():
+		response.Close()
+		abortStream()
+		return nil, ctx.Err()
+	}
+	return &clientStreamConn{
+		reader:     response,
+		writer:     pipeWriter,
+		cancel:     cancel,
+		onClose:    release,
+		localAddr:  M.Socksaddr{},
+		remoteAddr: destination,
+	}, nil
+}
+
+type http2NotifyBody struct {
+	io.ReadCloser
+	notify func()
+}
+
+func (b *http2NotifyBody) Read(p []byte) (int, error) {
+	b.notify()
+	return b.ReadCloser.Read(p)
+}
+
+// http2EarlyResponse is the response body of a fast open stream.
+// Reads wait for the response and fail if it was not successful.
+type http2EarlyResponse struct {
+	ready          chan struct{}
+	body           io.ReadCloser
+	err            error
+	handshakeState atomic.Int32
+	timerAccess    sync.Mutex
+	timerStopped   bool
+	handshakeTimer *time.Timer
+	closeOnce      sync.Once
+	closeErr       error
+}
+
+func (r *http2EarlyResponse) startHandshakeTimer(timeout time.Duration, onTimeout func()) bool {
+	r.timerAccess.Lock()
+	defer r.timerAccess.Unlock()
+	if r.timerStopped || r.handshakeState.Load() != handshakePending {
+		return false
+	}
+	if timeout <= 0 {
+		if r.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
+			r.timerStopped = true
+			onTimeout()
+			return true
+		}
+		return false
+	}
+	r.handshakeTimer = time.AfterFunc(timeout, func() {
+		if r.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
+			onTimeout()
+		}
+	})
+	return false
+}
+
+func (r *http2EarlyResponse) stopHandshakeTimer() {
+	r.timerAccess.Lock()
+	r.timerStopped = true
+	timer := r.handshakeTimer
+	r.timerAccess.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+}
+
+func (r *http2EarlyResponse) Read(p []byte) (int, error) {
+	<-r.ready
+	if r.err != nil {
+		return 0, r.err
+	}
+	return r.body.Read(p)
+}
+
+func (r *http2EarlyResponse) Close() error {
+	r.closeOnce.Do(func() {
+		r.handshakeState.CompareAndSwap(handshakePending, handshakeClosed)
+		r.stopHandshakeTimer()
+		select {
+		case <-r.ready:
+			if r.body != nil {
+				r.closeErr = r.body.Close()
+			}
+			return
+		default:
+		}
+		// The stream is being canceled, so the round trip finishes shortly.
+		go func() {
+			<-r.ready
+			if r.body != nil {
+				r.body.Close()
+			}
+		}()
+	})
+	return r.closeErr
 }
 
 func (c *Client) connectAndClose(ctx context.Context, conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
