@@ -16,15 +16,16 @@ import (
 )
 
 type StreamConn struct {
-	writer      net.Conn
-	requestBody net.Conn
-	created     chan struct{}
-	reader      io.ReadCloser
-	err         error
-	cancel      context.CancelFunc
-	onClose     func()
-	access      sync.Mutex
-	closed      atomic.Bool
+	writer       net.Conn
+	requestBody  net.Conn
+	created      chan struct{}
+	reader       io.ReadCloser
+	err          error
+	cancel       context.CancelFunc
+	onClose      func()
+	onEarlyClose func()
+	access       sync.Mutex
+	closed       atomic.Bool
 }
 
 func (c *StreamConn) setup(reader io.ReadCloser, err error) {
@@ -85,7 +86,11 @@ func (c *StreamConn) Close() error {
 		return nil
 	}
 	reader := c.reader
+	onEarlyClose := c.onEarlyClose
 	c.access.Unlock()
+	if onEarlyClose != nil {
+		onEarlyClose()
+	}
 	c.writer.Close()
 	c.requestBody.Close()
 	if reader != nil {

@@ -2,6 +2,7 @@ package http2client
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -80,6 +81,9 @@ func NewTunnelClient(config *http.HTTP2Config, dial DialFunc) (*Client, error) {
 }
 
 func (c *Client) Acquire(ctx context.Context) (*Session, net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	for {
 		c.access.Lock()
 		var reserved *Session
@@ -187,17 +191,28 @@ func (c *Client) Close() error {
 	return nil
 }
 
+func (c *Client) ActiveStreams() int {
+	c.access.Lock()
+	defer c.access.Unlock()
+	var total int
+	for _, session := range c.sessions {
+		total += session.streams
+	}
+	return total
+}
+
 func (s *Session) newStream(ctx context.Context, request *http.Request) (*StreamConn, *http.Request) {
 	keepSession := adapter.KeepSessionFromContext(ctx)
 	requestBody, writer := pipe.Pipe()
 	streamCtx, cancel := context.WithCancel(context.Background())
 	request.Body = requestBody
+	release := sync.OnceFunc(func() { s.client.release(s, keepSession) })
 	stream := &StreamConn{
 		writer:      writer,
 		requestBody: requestBody,
 		created:     make(chan struct{}),
 		cancel:      cancel,
-		onClose:     func() { s.client.release(s, keepSession) },
+		onClose:     release,
 	}
 	return stream, request.WithContext(streamCtx)
 }
@@ -218,6 +233,160 @@ func (s *Session) RoundTrip(ctx context.Context, request *http.Request) (*Stream
 	}
 	stream.setup(response.Body, nil)
 	return stream, response, nil
+}
+
+const (
+	earlyHandshakePending int32 = iota
+	earlyHandshakeSucceeded
+	earlyHandshakeFailed
+	earlyHandshakeTimedOut
+	earlyHandshakeClosed
+)
+
+type notifyBody struct {
+	io.ReadCloser
+	notify func()
+}
+
+func (b *notifyBody) Read(p []byte) (int, error) {
+	b.notify()
+	return b.ReadCloser.Read(p)
+}
+
+// OpenEarly starts an HTTP/2 request stream and returns once the transport
+// begins reading the request body (after extended CONNECT checks and HEADERS
+// write) or once the round trip completes early.
+func (s *Session) OpenEarly(
+	ctx context.Context,
+	request *http.Request,
+	responseTimeout func() time.Duration,
+	checkResponse func(*http.Response) error,
+	mapError func(error) error,
+) (*StreamConn, error) {
+	stream, request := s.newStream(ctx, request)
+	bodyStarted := make(chan struct{})
+	request.Body = &notifyBody{
+		ReadCloser: request.Body,
+		notify:     sync.OnceFunc(func() { close(bodyStarted) }),
+	}
+	var (
+		handshakeState atomic.Int32
+		timerAccess    sync.Mutex
+		timerStopped   bool
+		handshakeTimer *time.Timer
+	)
+	stopHandshakeTimer := func() {
+		timerAccess.Lock()
+		timerStopped = true
+		timer := handshakeTimer
+		timerAccess.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+	abortBackground := func() {
+		stream.cancel()
+		stream.writer.Close()
+		stream.requestBody.Close()
+		stream.onClose()
+	}
+	startHandshakeTimer := func(timeout time.Duration) bool {
+		timerAccess.Lock()
+		defer timerAccess.Unlock()
+		if timerStopped || handshakeState.Load() != earlyHandshakePending {
+			return false
+		}
+		if timeout <= 0 {
+			if handshakeState.CompareAndSwap(earlyHandshakePending, earlyHandshakeTimedOut) {
+				timerStopped = true
+				abortBackground()
+				return true
+			}
+			return false
+		}
+		handshakeTimer = time.AfterFunc(timeout, func() {
+			if handshakeState.CompareAndSwap(earlyHandshakePending, earlyHandshakeTimedOut) {
+				abortBackground()
+			}
+		})
+		return false
+	}
+	stream.onEarlyClose = func() {
+		handshakeState.CompareAndSwap(earlyHandshakePending, earlyHandshakeClosed)
+		stopHandshakeTimer()
+	}
+	go func() {
+		response, err := s.clientConn.RoundTrip(request)
+		stopHandshakeTimer()
+		if err != nil {
+			var finalErr error
+			switch handshakeState.Load() {
+			case earlyHandshakeTimedOut:
+				finalErr = context.DeadlineExceeded
+			case earlyHandshakeClosed:
+				finalErr = net.ErrClosed
+			default:
+				handshakeState.CompareAndSwap(earlyHandshakePending, earlyHandshakeFailed)
+				if mapError != nil {
+					finalErr = mapError(err)
+				} else {
+					finalErr = err
+				}
+			}
+			stream.setup(nil, finalErr)
+			abortBackground()
+			return
+		}
+		if checkResponse != nil {
+			if checkErr := checkResponse(response); checkErr != nil {
+				response.Body.Close()
+				var finalErr error
+				switch handshakeState.Load() {
+				case earlyHandshakeTimedOut:
+					finalErr = context.DeadlineExceeded
+				case earlyHandshakeClosed:
+					finalErr = net.ErrClosed
+				default:
+					handshakeState.CompareAndSwap(earlyHandshakePending, earlyHandshakeFailed)
+					finalErr = checkErr
+				}
+				stream.setup(nil, finalErr)
+				abortBackground()
+				return
+			}
+		}
+		if !handshakeState.CompareAndSwap(earlyHandshakePending, earlyHandshakeSucceeded) {
+			response.Body.Close()
+			finalErr := net.ErrClosed
+			if handshakeState.Load() == earlyHandshakeTimedOut {
+				finalErr = context.DeadlineExceeded
+			}
+			stream.setup(nil, finalErr)
+			abortBackground()
+			return
+		}
+		stream.setup(response.Body, nil)
+	}()
+	select {
+	case <-bodyStarted:
+		if responseTimeout != nil && startHandshakeTimer(responseTimeout()) {
+			stream.Close()
+			return nil, context.DeadlineExceeded
+		}
+	case <-stream.created:
+		if stream.err != nil {
+			err := stream.err
+			stream.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+	case <-ctx.Done():
+		stream.Close()
+		return nil, ctx.Err()
+	}
+	return stream, nil
 }
 
 func (s *Session) Open(ctx context.Context, request *http.Request, responseTimeout time.Duration) *StreamConn {
