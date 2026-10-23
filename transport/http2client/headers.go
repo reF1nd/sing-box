@@ -15,13 +15,14 @@ import (
 )
 
 type Request struct {
-	Method           string
-	Authority        string
-	Scheme           string
-	Path             string
-	Protocol         string
-	Header           Header
-	ResponseDeadline time.Time
+	Method               string
+	Authority            string
+	Scheme               string
+	Path                 string
+	Protocol             string
+	Header               Header
+	ResponseDeadline     time.Time
+	NotifyHeadersWritten bool
 }
 
 type StatusError int
@@ -86,6 +87,7 @@ func (w *frameWriter) writeHeaders(id uint32, request Request) error {
 }
 
 func (s *StreamConn) receiveHeaders(frame *http2.MetaHeadersFrame) {
+	s.markHeadersFlushed()
 	if frame.Truncated || s.readEnd {
 		s.reset(E.New("invalid HTTP/2 response headers"), http2.ErrCodeProtocol)
 		return

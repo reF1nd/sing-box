@@ -15,6 +15,7 @@ type frameWriter struct {
 	*http2.Framer
 	headers bytes.Buffer
 	encoder *hpack.Encoder
+	onFlush []*StreamConn
 }
 
 type writeControl func(*frameWriter) error
@@ -81,6 +82,15 @@ func (cc *clientConn) writeLoop() {
 		if err := output.Flush(); err != nil {
 			cc.close(err)
 			return
+		}
+		if len(w.onFlush) > 0 {
+			cc.access.Lock()
+			for _, stream := range w.onFlush {
+				stream.markHeadersFlushed()
+			}
+			cc.access.Unlock()
+			clear(w.onFlush)
+			w.onFlush = w.onFlush[:0]
 		}
 	}
 }
