@@ -49,10 +49,7 @@ func roundTripHTTP2(ctx context.Context, session *http2client.Session, request *
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if isExtendedConnectNotSupported(err) {
-			return nil, E.Cause1(errExtendedConnectUnsupported, err)
-		}
-		return nil, E.Cause(err, "HTTP/2 CONNECT")
+		return nil, http2RoundTripError(err)
 	}
 	if response.StatusCode != http.StatusOK {
 		streamConn.Close()
@@ -61,11 +58,44 @@ func roundTripHTTP2(ctx context.Context, session *http2client.Session, request *
 	return streamConn, nil
 }
 
+// roundTripHTTP2FastOpen returns once the transport starts reading the request body.
+// The transport does that only after the extended CONNECT check passed and HEADERS
+// were written, so a peer without extended CONNECT still fails here and keeps the
+// HTTP/1 fallback working. The response is checked asynchronously under handshakeDeadline
+// (when the caller context had a deadline) or handshakeTimeout starting at bodyStarted.
+func (c *Client) roundTripHTTP2FastOpen(ctx context.Context, session *http2client.Session, request *http.Request, handshakeDeadline time.Time, handshakeTimeout time.Duration) (*http2client.StreamConn, error) {
+	return session.OpenEarly(
+		ctx,
+		request,
+		func() time.Duration {
+			fallback := handshakeTimeout
+			if fallback <= 0 {
+				fallback = c.effectiveHandshakeTimeout()
+			}
+			return fastOpenRemaining(ctx, handshakeDeadline, fallback)
+		},
+		func(response *http.Response) error {
+			if response.StatusCode != http.StatusOK {
+				return statusError(response)
+			}
+			return nil
+		},
+		http2RoundTripError,
+	)
+}
+
 // golang.org/x/net/http2 and net/http/internal/http2 have no exported sentinel for a peer
 // that lacks SETTINGS_ENABLE_CONNECT_PROTOCOL; RoundTrip returns errExtendedConnectNotSupported
 // ("net/http: extended connect not supported by peer").
 func isExtendedConnectNotSupported(err error) bool {
 	return strings.Contains(err.Error(), "extended connect not supported")
+}
+
+func http2RoundTripError(err error) error {
+	if isExtendedConnectNotSupported(err) {
+		return E.Cause1(errExtendedConnectUnsupported, err)
+	}
+	return E.Cause(err, "HTTP/2 CONNECT")
 }
 
 func (c *Client) connectAndClose(ctx context.Context, conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
