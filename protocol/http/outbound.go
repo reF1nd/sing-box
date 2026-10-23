@@ -54,6 +54,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Headers:                    headers,
 		Version:                    http.ResolveVersion(options.Version, options.Path, headers.Get("Host")),
 		DisableVersionFallback:     options.DisableVersionFallback,
+		UDPFastOpen:                options.UDPFastOpen,
 		ConnectionRotationInterval: time.Duration(options.ConnectionRotationInterval),
 		HTTP2Options:               options.HTTP2Options,
 		HTTP3Options:               options.HTTP3Options,
