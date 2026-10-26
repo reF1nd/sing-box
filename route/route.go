@@ -261,7 +261,8 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	metadata.Network = N.NetworkUDP
 
 	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
-		return conn, r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
+		r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
+		return conn, nil
 	}
 	origConn := conn
 	selectedRule, _, _, packetBuffers, conn, err := r.matchRule(ctx, &metadata, nil, conn)
@@ -300,7 +301,8 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 			}
 			return conn, action.Error(ctx)
 		case *R.RuleActionHijackDNS:
-			return conn, r.hijackDNSPacket(ctx, conn, packetBuffers, metadata, onClose)
+			r.hijackDNSPacket(ctx, conn, packetBuffers, metadata, onClose)
+			return conn, nil
 		}
 	}
 	if selectedRule == nil || selectReturn {

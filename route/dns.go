@@ -2,7 +2,9 @@ package route
 
 import (
 	"context"
+	"io"
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/dns"
@@ -29,20 +31,27 @@ func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata ad
 	return err
 }
 
-func (r *Router) hijackDNSPacket(ctx context.Context, conn N.PacketConn, packetBuffers []*N.PacketBuffer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
+func (r *Router) hijackDNSPacket(ctx context.Context, conn N.PacketConn, packetBuffers []*N.PacketBuffer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	r.searchProcessInfo(ctx, &metadata)
 	err := N.ReportPacketConnHandshakeSuccess(conn, nil)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		err = E.Cause(err, "report handshake success")
-	} else {
-		err = dnsOutbound.NewDNSPacketConnection(ctx, r.dns, conn, packetBuffers, metadata)
+		N.CloseOnHandshakeFailure(newOnceCloseHandshakeReporter(conn), onClose, err)
+		if E.IsClosedOrCanceled(err) || R.IsRejected(err) {
+			r.logger.DebugContext(ctx, "connection closed: ", err)
+		} else {
+			r.logger.ErrorContext(ctx, err)
+		}
+		return
 	}
-	N.CloseOnHandshakeFailure(conn, onClose, err)
+	err = dnsOutbound.NewDNSPacketConnection(ctx, r.dns, conn, packetBuffers, metadata)
+	if onClose != nil {
+		onClose(err)
+	}
 	if err != nil && !E.IsClosedOrCanceled(err) {
-		return E.Cause(err, "process DNS packet")
+		r.logger.ErrorContext(ctx, E.Cause(err, "process DNS packet"))
 	}
-	return nil
 }
 
 func (r *Router) HijackDNSPacket(ctx context.Context, payload []byte, writer N.PacketWriter, metadata adapter.InboundContext) {
@@ -71,4 +80,24 @@ func (r *Router) writeDNSPacketResponse(message *mDNS.Msg, response *mDNS.Msg, w
 		return err
 	}
 	return writer.WritePacket(responseBuffer, destination)
+}
+
+type onceCloseHandshakeReporter struct {
+	conn      io.Closer
+	closeOnce func() error
+}
+
+func newOnceCloseHandshakeReporter(conn io.Closer) *onceCloseHandshakeReporter {
+	return &onceCloseHandshakeReporter{
+		conn:      conn,
+		closeOnce: sync.OnceValue(conn.Close),
+	}
+}
+
+func (r *onceCloseHandshakeReporter) Close() error {
+	return r.closeOnce()
+}
+
+func (r *onceCloseHandshakeReporter) Upstream() any {
+	return r.conn
 }
