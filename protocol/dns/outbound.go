@@ -67,7 +67,6 @@ func (d *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, m
 		return
 	}
 	err = NewDNSPacketConnection(ctx, d.router, conn, nil, metadata)
-	conn.Close()
 	if onClose != nil {
 		onClose(err)
 	}
