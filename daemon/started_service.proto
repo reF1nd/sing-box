@@ -27,6 +27,7 @@ service StartedService {
   rpc CloseAllConnections(google.protobuf.Empty) returns(google.protobuf.Empty) {}
   rpc GetDeprecatedWarnings(google.protobuf.Empty) returns(DeprecatedWarnings) {}
   rpc GetStartedAt(google.protobuf.Empty) returns(StartedAt) {}
+  rpc GetEBPFDiagnostics(EBPFDiagnosticsRequest) returns(EBPFDiagnosticsResponse) {}
 
   rpc SubscribeOutbounds(google.protobuf.Empty) returns (stream OutboundList) {}
   rpc StartNetworkQualityTest(NetworkQualityTestRequest) returns (stream NetworkQualityTestProgress) {}
@@ -805,4 +806,298 @@ message Notification {
 message NotificationCancel {
   string identifier = 1;
   int32 typeID = 2;
+}
+
+message EBPFDiagnosticsRequest {
+  // Explicitly enumerate owned programs/maps. Ordinary status polling stays cheap.
+  bool deep = 1;
+}
+
+message EBPFDiagnosticsResponse {
+  repeated EBPFInboundDiagnostics inbounds = 1;
+  EBPFKernelRuntimeDiagnostics kernelRuntime = 2;
+  int32 schemaVersion = 3;
+}
+
+message EBPFKernelRuntimeDiagnostics {
+  int64 observedAt = 1;
+  repeated EBPFProgramDiagnostics programs = 2;
+  string programsError = 3;
+  EBPFMapOccupancyDiagnostics mapOccupancy = 4;
+}
+
+message EBPFProgramDiagnostics {
+  uint32 id = 1;
+  string name = 2;
+  string type = 3;
+  int32 mapCount = 4;
+  repeated uint32 mapIDs = 5;
+}
+
+message EBPFMapOccupancyDiagnostics {
+  string status = 1;
+  repeated EBPFMapDiagnostics maps = 2;
+  string error = 3;
+}
+
+message EBPFMapDiagnostics {
+  uint32 id = 1;
+  string name = 2;
+  string type = 3;
+  uint32 maxEntries = 4;
+  uint32 keySize = 5;
+  uint32 valueSize = 6;
+  uint32 flags = 7;
+  uint32 entries = 8;
+  bool supported = 9;
+  string error = 10;
+  string pressure = 11;
+  string category = 12;
+	string occupancyMode = 13;
+	string evictionMode = 14;
+	bool admissionCritical = 15;
+  string allocationMode = 16;
+  string occupancyReason = 17;
+  repeated EBPFMapEntryCount entryBreakdown = 18;
+}
+
+message EBPFMapEntryCount {
+  string kind = 1;
+  uint32 entries = 2;
+}
+
+message EBPFSelfBypassFallbackAttempt {
+  string candidate = 1;
+  string stage = 2;
+  string reason = 3;
+  string detail = 4;
+}
+
+message EBPFInboundDiagnostics {
+  reserved 1, 5 to 8, 11 to 24, 26 to 59, 62 to 72, 74 to 108;
+  string instanceID = 109;
+  int64 observedAt = 2;
+  string tag = 3;
+  string state = 4;
+  EBPFPathDiagnostics local = 111;
+  EBPFPathDiagnostics shared = 112;
+  EBPFSelfBypassDiagnostics selfBypass = 113;
+  EBPFTCStatus tc = 114;
+  EBPFUDPStatus udp = 115;
+  EBPFRecoveryStatus recovery = 116;
+  EBPFPolicyStatus policy = 117;
+  bool fakeIPICMPReply = 9;
+  repeated string waitingRoles = 60;
+  repeated string waitingInterfaces = 61;
+  repeated EBPFAttachmentDiagnostics attachments = 10;
+  EBPFCounters counters = 25;
+  repeated EBPFCounterSample counterSamples = 110;
+  EBPFKernelRuntimeDiagnostics kernelRuntime = 73;
+}
+
+message EBPFPathDiagnostics {
+  bool enabled = 1;
+  string dataPlane = 2;
+  string cgroupAttachMode = 3;
+  EBPFBypassRuleSetDiagnostics bypassRuleSet = 4;
+}
+
+message EBPFSelfBypassDiagnostics {
+  string decision = 1;
+  string producer = 2;
+  string visibility = 3;
+  string cleanup = 4;
+  string reclaim = 5;
+  string attachment = 6;
+  string fallbackReason = 7;
+  uint64 reclaimAttempts = 8;
+  uint64 reclaimedSockets = 9;
+  uint64 reclaimFailures = 10;
+  optional int64 reclaimLastAt = 11;
+  uint64 storageFailures = 12;
+  uint64 cookieFallbacks = 13;
+  repeated EBPFSelfBypassFallbackAttempt fallbackAttempts = 14;
+}
+
+message EBPFTCStatus {
+  string backendMode = 1;
+  string listenerLookupMode = 2;
+  string attachmentMode = 3;
+  string deliveryInterface = 4;
+  int32 deliveryInterfaceIndex = 5;
+  string networkNamespace = 6;
+  uint32 routingMark = 7;
+  int32 routingTable = 8;
+  int32 routingPriority = 9;
+  int32 routingSlot = 10;
+  int32 attachmentCount = 11;
+  int32 retiredAttachmentCount = 12;
+  int32 retiredDeliveryCount = 13;
+  bool requiresRebuild = 14;
+  string healthStatus = 15;
+  optional int64 lastHealthCheckAt = 16;
+  optional int64 lastReconcileAt = 17;
+  uint64 networkGeneration = 18;
+  EBPFTCAssignmentStatus assignment = 19;
+  EBPFTCReturnStatus returns = 20;
+}
+
+message EBPFTCAssignmentStatus {
+  bool usageKnown = 1;
+  uint64 entries = 2;
+  uint64 capacity = 3;
+  uint64 sampledPeak = 4;
+  bool pressure = 5;
+  uint64 runs = 6;
+  uint64 partial = 7;
+  uint64 scanned = 8;
+  uint64 removed = 9;
+  uint64 missing = 10;
+  uint64 superseded = 11;
+  uint64 inFlight = 12;
+  bool complete = 13;
+  string failure = 14;
+  string failureMap = 15;
+  optional int64 lastAt = 16;
+  optional int64 partialAt = 17;
+}
+
+message EBPFTCReturnStatus {
+  bool usageKnown = 1;
+  uint64 entries = 2;
+  uint64 capacity = 3;
+  uint64 sampledPeak = 4;
+  uint64 scanned = 5;
+  uint64 removed = 6;
+}
+
+message EBPFUDPStatus {
+  int64 sessionCount = 1;
+  string cleanupMode = 2;
+  string userspaceCleanupMode = 3;
+  string storageMode = 4;
+  string timeMode = 5;
+  string state = 6;
+  string recoveryMode = 7;
+  string mapPressure = 8;
+  uint32 networkGeneration = 9;
+  bool releaseObserver = 10;
+  string releaseFallbackReason = 11;
+  string releaseProgram = 12;
+  EBPFUDPNATDiagnostics nat = 13;
+  EBPFUDPReplySocketDiagnostics replySockets = 14;
+}
+
+message EBPFRecoveryStatus {
+  string lastError = 1;
+  string currentIssue = 2;
+  optional int64 lastErrorAt = 3;
+  optional int64 lastRecoveryAt = 4;
+  bool pending = 5;
+  bool unrecoverable = 6;
+  optional int64 nextRetryAt = 7;
+  uint64 cgroupRingbufDrops = 8;
+  uint64 cgroupQueueOverflows = 9;
+  optional int64 cgroupQueueOverflowAt = 10;
+}
+
+message EBPFPolicyStatus {
+  EBPFPolicyEpochDiagnostics epoch = 1;
+}
+
+message EBPFCounterSample {
+  string source = 1;
+  bool available = 2;
+  int64 observedAt = 3;
+  string error = 4;
+  string instanceID = 5;
+}
+
+message EBPFAttachmentDiagnostics {
+  string interfaceName = 1;
+  int32 interfaceIndex = 2;
+  string role = 3;
+  string framing = 4;
+  string mechanism = 5;
+  bool icmpEchoReply = 6;
+  int32 slot = 7;
+}
+
+message EBPFBypassRuleSetBackendState {
+  uint64 version = 1;
+  bool known = 2;
+}
+
+message EBPFBypassRuleSetDiagnostics {
+  bool consistent = 1;
+  bool pending = 2;
+  uint64 policyVersion = 3;
+  uint64 expectedPolicyVersion = 4;
+  uint64 retryCount = 5;
+  map<string, EBPFBypassRuleSetBackendState> backendState = 6;
+}
+
+message EBPFUDPReplySocketDiagnostics {
+  int64 count = 1;
+  int64 peak = 2;
+  int64 evicted = 3;
+  int64 capacityRejected = 4;
+}
+
+message EBPFCounters {
+  uint64 assignmentLookupFailures = 1;
+  uint64 tcSocketLookupFailures = 2;
+  uint64 tcSKAssignFailures = 3;
+  uint64 tcAssignmentUpdateFailures = 4;
+  uint64 tcLocalFragmentPasses = 5;
+  uint64 tcSharedFragmentPasses = 6;
+  uint64 tokenReservationFailures = 7;
+  uint64 rewriteFailures = 8;
+  reserved 9, 10;
+  uint64 sharedIngressFragmentPasses = 11;
+  uint64 sharedEgressFragmentPasses = 12;
+  uint64 sharedReconcileFailures = 13;
+  uint64 recoveryAttempts = 14;
+  uint64 recoverySuccesses = 15;
+  uint64 recoveryFailures = 16;
+  uint64 fakeIPICMPReplies = 17;
+  uint64 fakeIPICMPPassThrough = 18;
+  uint64 fakeIPICMPRewriteFailureDrops = 19;
+  uint64 tcReturnUpdateFailures = 20;
+  uint64 tcReturnConflicts = 21;
+  uint64 tcReturnLookupFailures = 22;
+  uint64 tcReturnFlowMissing = 23;
+  uint64 tcReturnGenerationMismatch = 24;
+  uint64 tcReturnFragmentMissing = 25;
+  uint64 tcReturnFragmentExpired = 26;
+  uint64 processOwnerUpdateFailures = 27;
+  uint64 processMetadataUpdateFailures = 28;
+}
+
+message EBPFUDPNATDiagnostics {
+  int64 activeSessions = 1;
+  uint64 createdSessions = 2;
+  uint64 capacityEvictions = 3;
+  uint64 queueDrops = 4;
+  uint64 socketReleaseEvents = 5;
+  uint64 socketReleaseMatched = 6;
+  uint64 pendingReleaseCapacityRejected = 7;
+  reserved 8;
+  reserved "releaseNotificationDrops";
+  uint64 redirectAdmissionFailures = 9;
+  uint64 udpTokenAdmissionFailures = 10;
+  uint64 udpTokenReverseFailures = 11;
+  uint64 udpPeerAdmissionFailures = 12;
+  uint64 tcpPeerAdmissionFailures = 13;
+  uint64 udpRecoveryAdmissionFailures = 14;
+  uint64 sendBusyDrops = 15;
+  uint64 sendTooLargeDrops = 16;
+}
+
+message EBPFPolicyEpochDiagnostics {
+  uint64 localConfirmed = 1;
+  uint64 localExpected = 2;
+  uint64 sharedConfirmed = 3;
+  uint64 sharedExpected = 4;
+  bool converged = 5;
 }
