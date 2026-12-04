@@ -21,7 +21,13 @@
   // "h3_congestion_control": "bbr",
   "disable_version_fallback": false,
   "tls": {},
+  "address": [],
   "advertise_routes": [],
+  "warp": {
+    "enabled": false,
+    "private_key": "",
+    "peer_public_key": ""
+  },
   // "tcp_congestion_control": "bbr",
   "system": false,
   "gso": false,
@@ -108,11 +114,84 @@ TLS 配置，参阅 [TLS](/zh/configuration/shared/tls/#出站)。
 
 HTTP/3 需要 TLS。
 
+### address
+
+可选的静态隧道 IP 前缀列表（例如 `10.0.0.2/24` 或 `172.16.0.2/32`）。
+
+配置后，本地隧道设备会在 endpoint 启动阶段即使用这些地址创建并启动（`system` 为 `true` 时允许本机入站在隧道建连前直接监听该地址）；隧道建立后将直接使用这些地址转发流量并跳过 `ADDRESS_REQUEST`，同时忽略服务端下发的 `ADDRESS_ASSIGN` 与 `ADDRESS_REQUEST` capsule。
+
 ### advertise_routes
 
 向服务器声明的 IP 前缀列表。
 
 服务器会把发往这些前缀的流量路由到此 endpoint，并在此作为入站流量处理。
+
+在 Cloudflare WARP 模式下，显式配置 `version: 2` 时不允许设置 `advertise_routes`；省略 `version`（或 `0`）或设为 `3` 时允许配置，HTTP/3 会话正常发送，降级到（或在无 QUIC 构建下启动于）WARP HTTP/2 时跳过发送并输出警告日志。
+
+### warp
+
+Cloudflare WARP MASQUE 兼容模式（基于 HTTP/3 或 HTTP/2 的 `cf-connect-ip`）。
+
+当 `warp.enabled` 为 `true` 时：
+
+- 必须配置 `address` 和 `warp.private_key`；除非设置了 `tls.insecure: true` 或配置了 `tls.certificate_public_key_sha256` / `tls.certificate_sha256`，否则也必须配置 `warp.peer_public_key`。
+- 仅支持 `version` 为 `0`（省略，默认按 `3` 解析）、`3` 或 `2`；WARP 绝不会回退到 HTTP/1 或标准 RFC 9484 HTTP/2。
+- 当 `version` 省略/`0` 或设为 `3` 且 `disable_version_fallback` 为 `false`（默认）时，HTTP/3 不可用会自动回退到**同端点**的 WARP HTTP/2（要求 `server`/`server_port` 同时支持 QUIC/UDP 与 WARP HTTP/2/TCP，例如 Cloudflare 的 `.2:443` 双协议端点）。已建连的 HTTP/2 会话保持稳定，待下次重连且退避到期或网络切换后重新探测 HTTP/3。设为 `disable_version_fallback: true` 可锁定纯 HTTP/3；显式 `version: 2` 始终锁定纯 WARP HTTP/2。
+- 在不包含 QUIC 的构建（`!with_quic`）中，省略 `version`（或设为 `0`）会无视 `disable_version_fallback` 自动落到 WARP HTTP/2；显式 `version: 3` 仍会报不支持 QUIC 错误。
+- 自动启用 TLS，默认 SNI 为 `consumer-masque.cloudflareclient.com`（Zero Trust 可通过 `tls.server_name` 覆写为 `zt-masque.cloudflareclient.com`）；默认 HTTP authority 为 `cloudflareaccess.com`（HTTP/2 为 `cloudflareaccess.com:443`），HTTP/3 默认路径为 `/`。
+- 不支持 `username`、`password`、系统 TLS 引擎（`apple` / `windows`）、`tls.reality`、`version` 省略/`0`/`3` 下的 `tls.utls` 以及显式 `version: 2` 下的 `advertise_routes`。
+
+#### warp.enabled
+
+启用 Cloudflare WARP MASQUE 兼容模式。
+
+#### warp.private_key
+
+已在 Cloudflare 注册 enroll 的 ECDSA P-256 客户端私钥（兼容裸 base64 SEC1/PKCS#8 DER 与 PEM）。
+
+客户端会按需生成自签名 mTLS 证书并在临期前自动轮换。与静态 `tls.client_certificate` / `tls.client_key` 互斥。
+
+#### warp.peer_public_key
+
+用于固定校验 Cloudflare WARP 边缘证书的服务端公钥（兼容 PEM `PUBLIC KEY` 与裸 base64 PKIX SPKI DER）。与自定义 `tls.certificate` 或其他证书固定选项互斥。
+
+#### 生成 WARP MASQUE 配置
+
+可通过 CLI 注册设备并直接输出可粘贴进 `endpoints` 的 `masque-client` JSON 片段：
+
+```bash
+sing-box generate warp-masque --accept-tos
+```
+
+支持切换 HTTP/2（`--version 2`）、IPv6 外层端点（`--ipv6`）、绑定 WARP+ 许可证（`--license <key>`）或 Cloudflare Zero Trust（`--jwt <token>`，与 `--license` 互斥）：
+
+```bash
+sing-box generate warp-masque --version 2 --accept-tos
+sing-box generate warp-masque --license <warp-plus-license> --accept-tos
+sing-box generate warp-masque --jwt <team-jwt> --name MyDevice --accept-tos
+```
+
+默认完全无状态、不落盘凭据。传入 `--account-file <path>`（Unix 上自动以 `0600` 权限保存，Windows 上使用仅限当前用户的受保护 DACL）可保存 `device_id`、管理 `token` 与客户端私钥，便于后续复用同一设备而不消耗新设备配额：
+
+```bash
+# 首次注册并保存凭据
+sing-box generate warp-masque --account-file warp.json --accept-tos
+
+# 复用已有设备切换 HTTP/2、IPv6、绑定/更换 WARP+ 许可证或修改设备名
+sing-box generate warp-masque --account-file warp.json --version 2
+sing-box generate warp-masque --account-file warp.json --ipv6
+sing-box generate warp-masque --account-file warp.json --license <warp-plus-license> --name MyDevice
+
+# 轮换设备密钥（或将已有 WireGuard 账号文件显式切换为 MASQUE）
+sing-box generate warp-masque --account-file warp.json --re-enroll
+
+# 从 Cloudflare 注销该设备并删除本地账号文件
+sing-box generate warp-masque --account-file warp.json --delete
+```
+
+`stdout` 输出的端点配置包含客户端私钥，`--account-file` 额外保存了 Cloudflare 管理 `token`，均须妥善保管。若首次注册在创建设备后、MASQUE enroll 阶段失败，账号文件会保留已注册的初始 WireGuard 检查点，可直接运行 `sing-box generate warp-masque --account-file <path> --re-enroll` 完成切换。
+
+默认 `--version 3` 生成的 JSON 会显式写入 `"version": 3` 及注册 API 返回的 HTTP/3 端点（通常为 `.1`）。如需启用同端点 HTTP/3 → HTTP/2 自动回退，请将 `server` 和 `server_port` 改为同时支持 QUIC/UDP 与 WARP HTTP/2/TCP 的端点（例如 Consumer 的 `162.159.198.2` / `443` 或 Zero Trust 的 `162.159.197.2` / `443`，具体地址见 `stderr` 提示）；若还希望在无 QUIC 构建下自动降级到 WARP HTTP/2，可省略 `version` 或设为 `0`。
 
 ### tcp_congestion_control
 

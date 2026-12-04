@@ -4,7 +4,10 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -24,10 +27,53 @@ import (
 
 const systemDeviceReadBufferSize = 65535 + tun.PacketOffset
 
+var (
+	autoInterfaceNameAccess   sync.Mutex
+	reservedAutoInterfaceName = make(map[string]struct{})
+)
+
+func reserveAutoInterfaceNameLocked(prefix string) string {
+	candidate := tun.CalculateInterfaceName(prefix)
+	if candidate == "" {
+		return ""
+	}
+	basePrefix := prefix
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		basePrefix = "utun"
+	} else if basePrefix == "" {
+		basePrefix = "tun"
+	}
+	index := 0
+	if suffix, ok := strings.CutPrefix(candidate, basePrefix); ok {
+		if parsed, err := strconv.Atoi(suffix); err == nil && parsed > index {
+			index = parsed
+		}
+	}
+	for {
+		name := basePrefix + strconv.Itoa(index)
+		if _, exists := reservedAutoInterfaceName[name]; !exists {
+			reservedAutoInterfaceName[name] = struct{}{}
+			return name
+		}
+		index++
+	}
+}
+
+func releaseAutoInterfaceName(name string) {
+	if name == "" {
+		return
+	}
+	autoInterfaceNameAccess.Lock()
+	delete(reservedAutoInterfaceName, name)
+	autoInterfaceNameAccess.Unlock()
+}
+
 type systemDevice struct {
 	baseDevice
 	stateAccess   sync.RWMutex
 	options       Options
+	autoName      bool
+	reservedName  string
 	dialer        N.Dialer
 	device        tun.Tun
 	ports         *kernelports.Pool
@@ -39,20 +85,23 @@ type systemDevice struct {
 }
 
 func newSystemDevice(options Options) (*systemDevice, error) {
-	if options.Name == "" {
-		options.Name = tun.CalculateInterfaceName(options.NamePrefix)
-	}
-	interfaceDialer, err := dialer.NewDefault(options.Context, option.DialerOptions{
-		AbstractDialerOptions: option.AbstractDialerOptions{
-			BindInterface: options.Name,
-		},
-	})
-	if err != nil {
-		return nil, err
+	autoName := options.Name == ""
+	var interfaceDialer N.Dialer
+	if !autoName {
+		var err error
+		interfaceDialer, err = dialer.NewDefault(options.Context, option.DialerOptions{
+			AbstractDialerOptions: option.AbstractDialerOptions{
+				BindInterface: options.Name,
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	inet4Address, inet6Address := firstAddresses(options.Configuration.Address)
 	return &systemDevice{
 		options:      options,
+		autoName:     autoName,
 		dialer:       interfaceDialer,
 		inet4Address: inet4Address,
 		inet6Address: inet6Address,
@@ -81,14 +130,44 @@ func (d *systemDevice) startLocked() error {
 	if d.device != nil {
 		return nil
 	}
+	assigningAutoName := d.autoName && d.options.Name == ""
+	if assigningAutoName {
+		autoInterfaceNameAccess.Lock()
+		defer autoInterfaceNameAccess.Unlock()
+		name := reserveAutoInterfaceNameLocked(d.options.NamePrefix)
+		interfaceDialer, err := dialer.NewDefault(d.options.Context, option.DialerOptions{
+			AbstractDialerOptions: option.AbstractDialerOptions{
+				BindInterface: name,
+			},
+		})
+		if err != nil {
+			delete(reservedAutoInterfaceName, name)
+			return err
+		}
+		d.options.Name = name
+		d.reservedName = name
+		d.dialer = interfaceDialer
+	}
 	tunOptions := d.buildTunOptions()
 	tunInterface, err := tun.New(tunOptions)
 	if err != nil {
+		if assigningAutoName {
+			delete(reservedAutoInterfaceName, d.reservedName)
+			d.reservedName = ""
+			d.options.Name = ""
+			d.dialer = nil
+		}
 		return err
 	}
 	err = tunInterface.Start()
 	if err != nil {
 		tunInterface.Close()
+		if assigningAutoName {
+			delete(reservedAutoInterfaceName, d.reservedName)
+			d.reservedName = ""
+			d.options.Name = ""
+			d.dialer = nil
+		}
 		return err
 	}
 	d.device = tunInterface
@@ -375,14 +454,26 @@ func (d *systemDevice) DialContext(ctx context.Context, network string, destinat
 	if !destination.Addr.IsValid() {
 		return nil, E.New("invalid non-IP destination")
 	}
-	return d.dialer.DialContext(ctx, network, destination)
+	d.stateAccess.RLock()
+	interfaceDialer := d.dialer
+	d.stateAccess.RUnlock()
+	if interfaceDialer == nil {
+		return nil, E.New("system device is not ready")
+	}
+	return interfaceDialer.DialContext(ctx, network, destination)
 }
 
 func (d *systemDevice) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if !destination.Addr.IsValid() {
 		return nil, E.New("invalid non-IP destination")
 	}
-	return d.dialer.ListenPacket(ctx, destination)
+	d.stateAccess.RLock()
+	interfaceDialer := d.dialer
+	d.stateAccess.RUnlock()
+	if interfaceDialer == nil {
+		return nil, E.New("system device is not ready")
+	}
+	return interfaceDialer.ListenPacket(ctx, destination)
 }
 
 func (d *systemDevice) PortAddresses() (netip.Addr, netip.Addr) {
@@ -418,6 +509,10 @@ func (d *systemDevice) Close() error {
 	if d.ports != nil {
 		err = E.Errors(err, d.ports.Close())
 		d.ports = nil
+	}
+	if d.reservedName != "" {
+		releaseAutoInterfaceName(d.reservedName)
+		d.reservedName = ""
 	}
 	return err
 }

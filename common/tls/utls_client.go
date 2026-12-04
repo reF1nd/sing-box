@@ -226,10 +226,10 @@ func (c *utlsALPNWrapper) HandshakeContext(ctx context.Context) error {
 }
 
 func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions) (Config, error) {
-	return newUTLSClient(ctx, logger, serverAddress, options, false, nil, false)
+	return newUTLSClient(ctx, logger, serverAddress, options, false, nil, false, nil)
 }
 
-func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool) (Config, error) {
+func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool, clientCertificateProvider func() (*tls.Certificate, error)) (Config, error) {
 	certificatePin, err := parseCertificatePinSHA256(options)
 	if err != nil {
 		return nil, err
@@ -337,7 +337,35 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 		}
 		clientKey = content
 	}
-	if len(clientCertificate) > 0 && len(clientKey) > 0 {
+	if clientCertificateProvider != nil {
+		if len(clientCertificate) > 0 || len(clientKey) > 0 {
+			return nil, E.New("dynamic client certificate conflicts with static client certificate or client key")
+		}
+		tlsConfig.GetClientCertificate = func(*utls.CertificateRequestInfo) (*utls.Certificate, error) {
+			cert, err := clientCertificateProvider()
+			if err != nil {
+				return nil, err
+			}
+			if cert == nil {
+				return &utls.Certificate{}, nil
+			}
+			var supportedSigAlgs []utls.SignatureScheme
+			if len(cert.SupportedSignatureAlgorithms) > 0 {
+				supportedSigAlgs = make([]utls.SignatureScheme, len(cert.SupportedSignatureAlgorithms))
+				for i, alg := range cert.SupportedSignatureAlgorithms {
+					supportedSigAlgs[i] = utls.SignatureScheme(alg)
+				}
+			}
+			return &utls.Certificate{
+				Certificate:                  cert.Certificate,
+				PrivateKey:                   cert.PrivateKey,
+				SupportedSignatureAlgorithms: supportedSigAlgs,
+				OCSPStaple:                   cert.OCSPStaple,
+				SignedCertificateTimestamps:  cert.SignedCertificateTimestamps,
+				Leaf:                         cert.Leaf,
+			}, nil
+		}
+	} else if len(clientCertificate) > 0 && len(clientKey) > 0 {
 		keyPair, err := utls.X509KeyPair(clientCertificate, clientKey)
 		if err != nil {
 			return nil, E.Cause(err, "parse client x509 key pair")

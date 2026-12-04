@@ -21,7 +21,13 @@
   // "h3_congestion_control": "bbr",
   "disable_version_fallback": false,
   "tls": {},
+  "address": [],
   "advertise_routes": [],
+  "warp": {
+    "enabled": false,
+    "private_key": "",
+    "peer_public_key": ""
+  },
   // "tcp_congestion_control": "bbr",
   "system": false,
   "gso": false,
@@ -108,11 +114,84 @@ TLS configuration, see [TLS](/configuration/shared/tls/#outbound).
 
 Required for HTTP/3.
 
+### address
+
+Optional list of static tunnel IP prefixes (for example `10.0.0.2/24` or `172.16.0.2/32`).
+
+When configured, the local tunnel device is initialized and started with these addresses during endpoint startup (allowing local inbounds to bind the address when `system` is `true` before the tunnel connects). Once the tunnel is established, the client uses these addresses directly for tunnel traffic, skips `ADDRESS_REQUEST`, and ignores server `ADDRESS_ASSIGN` and `ADDRESS_REQUEST` capsules.
+
 ### advertise_routes
 
 List of IP prefixes to advertise to the server.
 
 The server will route traffic for these prefixes into this endpoint, where it is handled as inbound traffic.
+
+In Cloudflare WARP mode, `advertise_routes` is rejected when `version` is explicitly `2`. When `version` is omitted/`0` or `3`, routes are advertised on HTTP/3 sessions and skipped with a warning if the session falls back to (or starts without QUIC on) WARP HTTP/2.
+
+### warp
+
+Cloudflare WARP MASQUE compatibility mode (`cf-connect-ip` over HTTP/3 or HTTP/2).
+
+When `warp.enabled` is `true`:
+
+- `address` and `warp.private_key` are required. `warp.peer_public_key` is required unless `tls.insecure` is `true` or `tls.certificate_public_key_sha256` / `tls.certificate_sha256` is configured.
+- Only `version` `0` (omitted, defaults to `3`), `3`, and `2` are supported; WARP never falls back to HTTP/1 or standard RFC 9484 HTTP/2.
+- When `version` is omitted/`0` or `3` and `disable_version_fallback` is `false` (default), HTTP/3 unavailability falls back to same-endpoint WARP HTTP/2 (`server`/`server_port` must accept both QUIC/UDP and WARP HTTP/2/TCP, such as Cloudflare's `.2:443` dual-protocol endpoints). Active HTTP/2 sessions stay established and probe HTTP/3 again on the next reconnect after backoff expires or upon network change. Set `disable_version_fallback` to `true` to lock to HTTP/3 only; explicit `version: 2` is locked to WARP HTTP/2 only.
+- In builds without QUIC support (`!with_quic`), omitting `version` (or setting `0`) automatically uses WARP HTTP/2 regardless of `disable_version_fallback`, while explicit `version: 3` fails with QUIC-not-included.
+- TLS is enabled automatically with default SNI `consumer-masque.cloudflareclient.com` (override via `tls.server_name`, for example `zt-masque.cloudflareclient.com` for Zero Trust). Default HTTP authority is `cloudflareaccess.com` (`cloudflareaccess.com:443` for HTTP/2) and default HTTP/3 path is `/`.
+- `username`, `password`, system TLS engines (`apple` / `windows`), `tls.reality`, `tls.utls` when `version` is omitted/`0` or `3`, and `advertise_routes` with explicit `version: 2` are not supported.
+
+#### warp.enabled
+
+Enable Cloudflare WARP MASQUE compatibility mode.
+
+#### warp.private_key
+
+Enrolled ECDSA P-256 client private key (base64 SEC1/PKCS#8 DER or PEM).
+
+An ephemeral self-signed client certificate is generated on demand and automatically rotated before expiration. Conflicts with static `tls.client_certificate` / `tls.client_key`.
+
+#### warp.peer_public_key
+
+Cloudflare WARP endpoint public key for certificate public-key pinning (PEM `PUBLIC KEY` or base64 PKIX SPKI DER). Conflicts with custom `tls.certificate` or other certificate pin options.
+
+#### Generating a WARP MASQUE configuration
+
+You can register a device and print a ready-to-use `masque-client` endpoint JSON snippet via CLI:
+
+```bash
+sing-box generate warp-masque --accept-tos
+```
+
+For HTTP/2 (`--version 2`), IPv6 outer endpoint (`--ipv6`), WARP+ license (`--license <key>`), or Cloudflare Zero Trust (`--jwt <token>`, mutually exclusive with `--license`):
+
+```bash
+sing-box generate warp-masque --version 2 --accept-tos
+sing-box generate warp-masque --license <warp-plus-license> --accept-tos
+sing-box generate warp-masque --jwt <team-jwt> --name MyDevice --accept-tos
+```
+
+By default registration is stateless. Pass `--account-file <path>` (saved with `0600` permissions on Unix and an owner-only protected DACL on Windows) to persist `device_id`, management `token`, and client private key so you can reuse the device later without creating a new registration:
+
+```bash
+# Register and save credentials
+sing-box generate warp-masque --account-file warp.json --accept-tos
+
+# Reuse saved account to switch to HTTP/2, IPv6, bind/change WARP+ license, or rename
+sing-box generate warp-masque --account-file warp.json --version 2
+sing-box generate warp-masque --account-file warp.json --ipv6
+sing-box generate warp-masque --account-file warp.json --license <warp-plus-license> --name MyDevice
+
+# Rotate device key (or switch an existing WireGuard account file to MASQUE)
+sing-box generate warp-masque --account-file warp.json --re-enroll
+
+# Unregister the device on Cloudflare and delete the local account file
+sing-box generate warp-masque --account-file warp.json --delete
+```
+
+`stdout` prints the endpoint configuration containing the client private key; the optional `--account-file` additionally stores the Cloudflare management bearer token—keep both confidential. If a fresh registration fails during MASQUE enrollment after the initial device is created, the saved account file retains the valid initial WireGuard checkpoint and can be completed with `sing-box generate warp-masque --account-file <path> --re-enroll`.
+
+Generated `--version 3` configurations explicitly emit `"version": 3` and the registration API's HTTP/3 endpoint (commonly `.1`). To enable same-endpoint HTTP/3 → HTTP/2 fallback, set `server` and `server_port` to an endpoint supporting both QUIC/UDP and WARP HTTP/2/TCP (for example `162.159.198.2` / `443` for Consumer or `162.159.197.2` / `443` for Zero Trust, printed on `stderr`); to also allow builds without QUIC support to run on WARP HTTP/2, omit `version` or set it to `0`.
 
 ### tcp_congestion_control
 

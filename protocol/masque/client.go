@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	stdTLS "crypto/tls"
 	"math"
 	"net"
 	"net/netip"
@@ -31,6 +32,7 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/service"
 )
 
@@ -54,6 +56,7 @@ type ClientEndpoint struct {
 	deviceOptions        *device.Options
 	device               device.Device
 	mtu                  uint32
+	hasStaticAddress     bool
 	onDemand             bool
 	stateAccess          sync.Mutex
 	deviceStarted        bool
@@ -67,10 +70,7 @@ type clientState struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEClientEndpointOptions) (adapter.Endpoint, error) {
-	if err := options.TCPCongestionControl.Validate(); err != nil {
-		return nil, err
-	}
-	if err := options.H3CongestionControl.Validate([]int{options.ResolvedVersion()}, true); err != nil {
+	if err := options.Validate(); err != nil {
 		return nil, err
 	}
 	if options.H3CongestionControl != "" && http.NewHTTP3Client == nil {
@@ -83,6 +83,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if options.MTU == 0 {
 		options.MTU = masque.DefaultMTU
 	}
+	warpEnabled := options.Warp != nil && options.Warp.Enabled
 	version := options.ResolvedVersion()
 	http2Options := options.HTTP2Options
 	if version == 3 {
@@ -111,7 +112,44 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	headers := options.Headers.Build()
 	authority := headers.Get("Host")
 	headers.Del("Host")
-	if authority == "" {
+	tlsOptions := common.PtrValueOrDefault(options.TLS)
+	var (
+		clientCertProvider     func() (*stdTLS.Certificate, error)
+		httpTunnelMode         http.TunnelMode
+		masqueMode             masque.Mode
+		disableVersionFallback = options.DisableVersionFallback
+	)
+	if warpEnabled {
+		privateKey, keyErr := ParseWARPPrivateKey(options.Warp.PrivateKey)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		certCache := newWARPClientCertCache(privateKey, ntp.TimeFuncFromContext(ctx))
+		clientCertProvider = certCache.GetCertificate
+		tlsOptions.Enabled = true
+		if tlsOptions.ServerName == "" {
+			tlsOptions.ServerName = DefaultWARPServerName
+		}
+		if strings.TrimSpace(options.Warp.PeerPublicKey) != "" {
+			pubKeyHash, pubErr := ParseWARPPublicKeySHA256(options.Warp.PeerPublicKey)
+			if pubErr != nil {
+				return nil, pubErr
+			}
+			tlsOptions.CertificatePublicKeySHA256 = append(slices.Clone(tlsOptions.CertificatePublicKeySHA256), pubKeyHash)
+		}
+		if authority == "" {
+			authority = DefaultWARPAuthority
+		}
+		if version == 2 {
+			disableVersionFallback = true
+		}
+		httpTunnelMode = http.TunnelModeCloudflareWARP
+		if options.Version == 2 {
+			masqueMode = masque.ModeWARPHTTP2
+		} else {
+			masqueMode = masque.ModeWARPHTTP3
+		}
+	} else if authority == "" {
 		server := options.ServerOptions.Build()
 		authority = server.String()
 		if server.Port == 443 {
@@ -121,13 +159,15 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			}
 		}
 	}
-	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), options.DomainResolver, http.ClientOptions{
+	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, tlsOptions, options.DomainResolver, http.ClientOptions{
+		ClientCertificate:      clientCertProvider,
 		Authority:              authority,
 		Username:               options.Username,
 		Password:               options.Password,
 		Headers:                headers,
 		Version:                version,
-		DisableVersionFallback: options.DisableVersionFallback,
+		DisableVersionFallback: disableVersionFallback,
+		TunnelMode:             httpTunnelMode,
 		HTTP2Options:           http2Options,
 		HTTP3Options:           options.HTTP3Options,
 		H3CongestionControl:    options.H3CongestionControl,
@@ -147,15 +187,18 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
 		innerDNSQueryOptions: innerDNSQueryOptions,
 		mtu:                  options.MTU,
+		hasStaticAddress:     len(options.Address) > 0,
 		onDemand:             options.OnDemand,
 	}
 	clientEndpoint.state.Store(&clientState{})
-	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), nil)
+	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), slices.Clone(options.Address))
 	clientEndpoint.client, err = masque.NewClient(masque.ClientOptions{
 		Context:         ctx,
 		Logger:          logger,
 		HTTPClient:      httpClient,
+		Mode:            masqueMode,
 		Path:            options.Path,
+		StaticAddresses: options.Address,
 		AdvertiseRoutes: options.AdvertiseRoutes,
 		Handler:         clientEndpoint,
 	})
@@ -179,9 +222,30 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		c.device = tunnelDevice
 		c.deviceOptions = nil
 		scope.Add(c.client.Close)
+	case adapter.StartStateStart:
+		if c.hasStaticAddress {
+			c.stateAccess.Lock()
+			err := c.startDeviceLocked()
+			c.stateAccess.Unlock()
+			if err != nil {
+				return err
+			}
+		}
 	case adapter.StartStatePostStart:
 		c.client.Start()
 	}
+	return nil
+}
+
+func (c *ClientEndpoint) startDeviceLocked() error {
+	if c.deviceStarted {
+		return nil
+	}
+	err := c.device.Start()
+	if err != nil {
+		return E.Cause(err, "start device")
+	}
+	c.deviceStarted = true
 	return nil
 }
 
@@ -195,12 +259,9 @@ func (c *ClientEndpoint) UpdateConfiguration(configuration masque.Configuration)
 	if err != nil {
 		return E.Cause(err, "update device configuration")
 	}
-	if !c.deviceStarted {
-		err = c.device.Start()
-		if err != nil {
-			return E.Cause(err, "start device")
-		}
-		c.deviceStarted = true
+	err = c.startDeviceLocked()
+	if err != nil {
+		return err
 	}
 	if !slices.Equal(c.state.Load().localAddresses, configuration.Address) {
 		c.logger.Info("assigned ", strings.Join(common.Map(configuration.Address, netip.Prefix.String), " "))
@@ -275,6 +336,9 @@ func (c *ClientEndpoint) FlowDomainResolveOptions() adapter.DNSQueryOptions {
 }
 
 func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
+	if c.hasStaticAddress && !c.state.Load().configured {
+		return netip.Addr{}, netip.Addr{}
+	}
 	return c.device.PortAddresses()
 }
 
