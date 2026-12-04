@@ -10,16 +10,19 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/transport/http2client"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/pipe"
 )
 
 func (c *Client) initHTTP2(dialer tlsDialer, options ClientOptions) error {
-	header, err := http2client.NewHeader(buildRequestHeader(c.headers, c.authorization, false))
-	if err != nil {
-		return err
+	if c.tunnelMode != TunnelModeCloudflareWARP {
+		header, err := http2client.NewHeader(buildRequestHeader(c.headers, c.authorization, false))
+		if err != nil {
+			return err
+		}
+		c.http2ConnectHeader = header
 	}
-	c.http2ConnectHeader = header
 	http2Options := options.HTTP2Options
 	c.http2 = http2client.NewClient(http2client.Config{
 		StreamReceiveWindow:        http2Options.StreamReceiveWindow.Value(),
@@ -37,17 +40,25 @@ func (c *Client) initHTTP2(dialer tlsDialer, options ClientOptions) error {
 func (c *Client) dialHTTP2(ctx context.Context, dialer tlsDialer) (net.Conn, bool, error) {
 	conn, err := dialer.DialTLSContext(ctx, c.server)
 	if err != nil {
+		if c.tunnelMode == TunnelModeCloudflareWARP {
+			err = wrapWARPAuthError(err)
+		}
 		return nil, false, err
 	}
-	if conn.ConnectionState().NegotiatedProtocol != "h2" {
-		if c.disableVersionFallback {
-			conn.Close()
-			return nil, false, ErrHTTP2Unsupported
-		}
-		c.http2Unsupported.Store(true)
-		return conn, false, nil
+	negotiatedProtocol := conn.ConnectionState().NegotiatedProtocol
+	if negotiatedProtocol == "h2" || (c.tunnelMode == TunnelModeCloudflareWARP && negotiatedProtocol == "") {
+		return conn, true, nil
 	}
-	return conn, true, nil
+	if c.tunnelMode == TunnelModeCloudflareWARP {
+		conn.Close()
+		return nil, false, E.New("unexpected TLS ALPN for WARP HTTP/2: ", negotiatedProtocol)
+	}
+	if c.disableVersionFallback {
+		conn.Close()
+		return nil, false, ErrHTTP2Unsupported
+	}
+	c.http2Unsupported.Store(true)
+	return conn, false, nil
 }
 
 func (c *Client) connectHTTP2(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
