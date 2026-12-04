@@ -60,12 +60,21 @@ func (c *Client) acquireHTTP2(ctx context.Context) (*http2Session, net.Conn, err
 
 func (c *Client) dialHTTP2(ctx context.Context, offer *dialOffer) (*http2Session, net.Conn, error) {
 	conn, err := c.tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(ctx), c.server)
+	if err != nil && c.tunnelMode == TunnelModeCloudflareWARP {
+		err = wrapWARPAuthError(err)
+	}
 	var clientConn *http2ClientConn
-	if err == nil && conn.ConnectionState().NegotiatedProtocol == http2.NextProtoTLS {
-		clientConn, err = newHTTP2ClientConn(c.http2Transport, conn)
-		if err != nil {
+	if err == nil {
+		negotiatedProtocol := conn.ConnectionState().NegotiatedProtocol
+		if negotiatedProtocol == http2.NextProtoTLS || (c.tunnelMode == TunnelModeCloudflareWARP && negotiatedProtocol == "") {
+			clientConn, err = newHTTP2ClientConn(c.http2Transport, conn)
+			if err != nil {
+				conn.Close()
+				err = E.Cause(err, "create HTTP/2 connection")
+			}
+		} else if c.tunnelMode == TunnelModeCloudflareWARP {
 			conn.Close()
-			err = E.Cause(err, "create HTTP/2 connection")
+			err = E.New("unexpected TLS ALPN for WARP HTTP/2: ", negotiatedProtocol)
 		}
 	}
 	c.http2Access.Lock()

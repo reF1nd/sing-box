@@ -29,6 +29,13 @@ func init() {
 	NewHTTP3Client = newHTTP3Client
 }
 
+const (
+	warpConnectionIDLength      = 20
+	settingH3DatagramDraft00    = 0x276
+	quicAlertAccessDeniedCode   = 0x100 + 49
+	warpHTTP3MaxConnectAttempts = 2
+)
+
 type http3ClientImpl struct {
 	dialer            N.Dialer
 	tlsConfig         aTLS.Config
@@ -38,7 +45,9 @@ type http3ClientImpl struct {
 	authorization     string
 	quicConfig        *quic.Config
 	congestionControl option.H3CongestionControl
+	warpMode          bool
 	transport         *http3.Transport
+	readResponse      func(*http3.RequestStream) (*http.Response, error)
 	closeIdle         *atomic.Bool
 	access            sync.Mutex
 	conn              *http3Conn
@@ -71,6 +80,14 @@ func newHTTP3Client(options ClientOptions, authorization string, closeIdle *atom
 		}
 		headers.Del("Host")
 	}
+	warpMode := options.TunnelMode == TunnelModeCloudflareWARP
+	h3Transport := &http3.Transport{EnableDatagrams: true, DisableCompression: true}
+	if warpMode {
+		h3Transport.DisableExtendedConnectCheck = true
+		h3Transport.AdditionalSettings = map[uint64]uint64{
+			settingH3DatagramDraft00: 1,
+		}
+	}
 	return &http3ClientImpl{
 		dialer:            dialer,
 		tlsConfig:         options.TLSConfig,
@@ -80,7 +97,8 @@ func newHTTP3Client(options ClientOptions, authorization string, closeIdle *atom
 		authorization:     authorization,
 		quicConfig:        quicConfig,
 		congestionControl: options.H3CongestionControl,
-		transport:         &http3.Transport{EnableDatagrams: true, DisableCompression: true},
+		warpMode:          warpMode,
+		transport:         h3Transport,
 		closeIdle:         closeIdle,
 	}, nil
 }
@@ -117,7 +135,11 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 	var quicConn *quic.Conn
 	rawConn, err := c.dialer.DialContext(adapter.ContextForMultiplexSession(ctx), N.NetworkUDP, c.server)
 	if err == nil {
-		quicConn, err = qtls.DialEarly(ctx, rawConn, c.tlsConfig, c.quicConfig, nil)
+		dialOptions := qtls.DialOptions{Early: true}
+		if c.warpMode {
+			dialOptions.ConnectionIDLength = warpConnectionIDLength
+		}
+		quicConn, err = qtls.DialWithOptions(ctx, rawConn, c.tlsConfig, c.quicConfig, nil, dialOptions)
 		if err != nil {
 			rawConn.Close()
 		} else {
@@ -136,6 +158,9 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if c.warpMode {
+			err = wrapWARPQUICAuthError(err)
 		}
 		err = wrapHTTP3Error(err)
 		offer.err = err
@@ -168,14 +193,25 @@ func (c *http3ClientImpl) openRequestStream(ctx context.Context, extendedConnect
 		if err != nil {
 			return nil, nil, err
 		}
+		discard := false
 		if extendedConnect {
 			select {
 			case <-conn.ReceivedSettings():
-				if !conn.Settings().EnableExtendedConnect {
+				settings := conn.Settings()
+				if c.warpMode {
+					if !settings.EnableDatagrams {
+						err = E.New("server does not support HTTP/3 datagrams")
+						discard = true
+					}
+				} else if !settings.EnableExtendedConnect {
 					err = errHTTP3ExtendedConnectUnsupported
 				}
 			case <-conn.Context().Done():
-				err = wrapHTTP3Error(context.Cause(conn.Context()))
+				cause := context.Cause(conn.Context())
+				if c.warpMode {
+					cause = wrapWARPQUICAuthError(cause)
+				}
+				err = wrapHTTP3Error(cause)
 			case <-ctx.Done():
 				err = E.Cause(ctx.Err(), "wait for HTTP/3 SETTINGS")
 			}
@@ -198,50 +234,107 @@ func (c *http3ClientImpl) openRequestStream(ctx context.Context, extendedConnect
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			} else {
+				if c.warpMode {
+					err = wrapWARPQUICAuthError(err)
+				}
 				err = wrapHTTP3Error(err)
 			}
+		}
+		if discard {
+			c.discardConn(conn)
 		}
 		c.release(conn, keepSession)
 		return nil, nil, err
 	}
 }
 
+func (c *http3ClientImpl) discardConn(conn *http3Conn) {
+	c.access.Lock()
+	if c.conn == conn {
+		c.conn = nil
+	}
+	c.access.Unlock()
+	_ = conn.CloseWithError(0, "")
+}
+
+func isQUICProtocolViolation(err error) bool {
+	transportErr, ok := errors.AsType[*quic.TransportError](err)
+	return ok && transportErr.ErrorCode == quic.ProtocolViolation
+}
+
+func wrapWARPQUICAuthError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if transportErr, ok := errors.AsType[*quic.TransportError](err); ok && transportErr.ErrorCode == quicAlertAccessDeniedCode {
+		return E.Cause(err, warpAccessDeniedMessage)
+	}
+	return wrapWARPAuthError(err)
+}
+
+func isIPTunnelProtocol(protocol string) bool {
+	return protocol == "connect-ip" || protocol == "cf-connect-ip"
+}
+
 // openStream sends the request after opening a request stream (and waiting for the
 // peer's SETTINGS when extendedConnect is set). Unless fastOpen is set, it also
 // waits for a successful response; with fastOpen the caller reads it.
 func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request, extendedConnect bool, keepSession bool, fastOpen bool) (*http3.RequestStream, *http3Conn, error) {
-	conn, stream, err := c.openRequestStream(ctx, extendedConnect, keepSession)
-	if err != nil {
-		return nil, nil, err
+	maxAttempts := 1
+	if c.warpMode && extendedConnect && !fastOpen {
+		maxAttempts = warpHTTP3MaxConnectAttempts
 	}
-	stop := context.AfterFunc(ctx, func() {
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-	})
-	var response *http.Response
-	err = stream.SendRequestHeader(request)
-	if err == nil && !fastOpen {
-		response, err = stream.ReadResponse()
-	}
-	if !stop() {
-		err = ctx.Err()
-	}
-	if err != nil {
-		stream.CancelRead(0)
-		stream.Close()
-		c.release(conn, keepSession)
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+	for attempt := range maxAttempts {
+		conn, stream, err := c.openRequestStream(ctx, extendedConnect, keepSession)
+		if err != nil {
+			return nil, nil, err
 		}
-		return nil, nil, wrapHTTP3Error(E.Cause(err, "HTTP/3 CONNECT"))
+		stop := context.AfterFunc(ctx, func() {
+			stream.CancelRead(0)
+			stream.CancelWrite(0)
+		})
+		var (
+			response    *http.Response
+			readStarted bool
+		)
+		err = stream.SendRequestHeader(request)
+		if err == nil && !fastOpen {
+			readStarted = true
+			if c.readResponse != nil {
+				response, err = c.readResponse(stream)
+			} else {
+				response, err = stream.ReadResponse()
+			}
+		}
+		if !stop() {
+			err = ctx.Err()
+		}
+		if err != nil {
+			stream.CancelRead(0)
+			stream.Close()
+			if attempt+1 < maxAttempts && readStarted && ctx.Err() == nil && isQUICProtocolViolation(err) {
+				c.discardConn(conn)
+				c.release(conn, keepSession)
+				continue
+			}
+			c.release(conn, keepSession)
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			if c.warpMode {
+				err = wrapWARPQUICAuthError(err)
+			}
+			return nil, nil, wrapHTTP3Error(E.Cause(err, "HTTP/3 CONNECT"))
+		}
+		if !fastOpen && response.StatusCode != http.StatusOK {
+			stream.CancelRead(0)
+			stream.Close()
+			c.release(conn, keepSession)
+			return nil, nil, statusError(response)
+		}
+		return stream, conn, nil
 	}
-	if !fastOpen && response.StatusCode != http.StatusOK {
-		stream.CancelRead(0)
-		stream.Close()
-		c.release(conn, keepSession)
-		return nil, nil, statusError(response)
-	}
-	return stream, conn, nil
+	return nil, nil, E.New("HTTP/3 CONNECT failed")
 }
 
 func wrapHTTP3Error(err error) error {
@@ -302,7 +395,7 @@ func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request tunnelRequest)
 	datagramStream := &http3RequestDatagramStream{
 		stream:             stream,
 		datagramsEnabled:   conn.Settings().EnableDatagrams,
-		bypassIPCongestion: c.congestionControl == option.H3CongestionNone && request.protocol == "connect-ip",
+		bypassIPCongestion: c.congestionControl == option.H3CongestionNone && isIPTunnelProtocol(request.protocol),
 		onClose:            sync.OnceFunc(func() { c.release(conn, keepSession) }),
 	}
 	if request.fastOpen {

@@ -21,7 +21,13 @@
   // "h3_congestion_control": "bbr",
   "disable_version_fallback": false,
   "tls": {},
+  "address": [],
   "advertise_routes": [],
+  "warp": {
+    "enabled": false,
+    "private_key": "",
+    "peer_public_key": ""
+  },
   // "tcp_congestion_control": "bbr",
   "system": false,
   "gso": false,
@@ -108,11 +114,78 @@ TLS 配置，参阅 [TLS](/zh/configuration/shared/tls/#出站)。
 
 HTTP/3 需要 TLS。
 
+### address
+
+可选的静态隧道 IP 前缀列表（例如 `10.0.0.2/24` 或 `172.16.0.2/32`）。
+
+配置后，隧道建立成功将直接使用这些地址并跳过 `ADDRESS_REQUEST`，同时忽略服务端下发的 `ADDRESS_ASSIGN` 与 `ADDRESS_REQUEST` capsule。
+
 ### advertise_routes
 
 向服务器声明的 IP 前缀列表。
 
 服务器会把发往这些前缀的流量路由到此 endpoint，并在此作为入站流量处理。
+
+### warp
+
+Cloudflare WARP MASQUE 兼容模式（基于 HTTP/3 或 HTTP/2 的 `cf-connect-ip`）。
+
+当 `warp.enabled` 为 `true` 时：
+
+- 必须配置 `address` 和 `warp.private_key`；除非设置了 `tls.insecure: true` 或配置了 `tls.certificate_public_key_sha256` / `tls.certificate_sha256`，否则也必须配置 `warp.peer_public_key`。
+- 仅支持 `version` 为 `3`（默认）或 `2`，并自动禁用跨版本回退。
+- 自动启用 TLS，默认 SNI 为 `consumer-masque.cloudflareclient.com`（Zero Trust 可通过 `tls.server_name` 覆写为 `zt-masque.cloudflareclient.com`）；默认 HTTP authority 为 `cloudflareaccess.com`（HTTP/2 为 `cloudflareaccess.com:443`），HTTP/3 默认路径为 `/`。
+- 不支持 `username`、`password`、系统 TLS 引擎（`apple` / `windows`）、`tls.reality`、HTTP/3 下的 `tls.utls` 以及 HTTP/2 下的 `advertise_routes`。
+
+#### warp.enabled
+
+启用 Cloudflare WARP MASQUE 兼容模式。
+
+#### warp.private_key
+
+已在 Cloudflare 注册 enroll 的 ECDSA P-256 客户端私钥（兼容裸 base64 SEC1/PKCS#8 DER 与 PEM）。
+
+客户端会按需生成自签名 mTLS 证书并在临期前自动轮换。与静态 `tls.client_certificate` / `tls.client_key` 互斥。
+
+#### warp.peer_public_key
+
+用于固定校验 Cloudflare WARP 边缘证书的服务端公钥（兼容 PEM `PUBLIC KEY` 与裸 base64 PKIX SPKI DER）。与自定义 `tls.certificate` 或其他证书固定选项互斥。
+
+#### 生成 WARP MASQUE 配置
+
+可通过 CLI 注册设备并直接输出可粘贴进 `endpoints` 的 `masque-client` JSON 片段：
+
+```bash
+sing-box generate warp-masque --accept-tos
+```
+
+支持切换 HTTP/2（`--version 2`）、IPv6 外层端点（`--ipv6`）、绑定 WARP+ 许可证（`--license <key>`）或 Cloudflare Zero Trust（`--jwt <token>`，与 `--license` 互斥）：
+
+```bash
+sing-box generate warp-masque --version 2 --accept-tos
+sing-box generate warp-masque --license <warp-plus-license> --accept-tos
+sing-box generate warp-masque --jwt <team-jwt> --name MyDevice --accept-tos
+```
+
+默认完全无状态、不落盘凭据。传入 `--account-file <path>`（Unix 上自动以 `0600` 权限保存，Windows 上使用仅限当前用户的受保护 DACL）可保存 `device_id`、管理 `token` 与客户端私钥，便于后续复用同一设备而不消耗新设备配额：
+
+```bash
+# 首次注册并保存凭据
+sing-box generate warp-masque --account-file warp.json --accept-tos
+
+# 复用已有设备切换 HTTP/2、IPv6、绑定/更换 WARP+ 许可证或修改设备名
+sing-box generate warp-masque --account-file warp.json --version 2
+sing-box generate warp-masque --account-file warp.json --ipv6
+sing-box generate warp-masque --account-file warp.json --license <warp-plus-license> --name MyDevice
+
+# 轮换设备密钥（或将已有 WireGuard 账号文件显式切换为 MASQUE）
+sing-box generate warp-masque --account-file warp.json --re-enroll
+
+# 从 Cloudflare 注销该设备并删除本地账号文件
+sing-box generate warp-masque --account-file warp.json --delete
+```
+
+`stdout` 输出的端点配置包含客户端私钥，`--account-file` 额外保存了 Cloudflare 管理 `token`，均须妥善保管。若首次注册在创建设备后、MASQUE enroll 阶段失败，账号文件会保留已注册的初始 WireGuard 检查点，可直接运行 `sing-box generate warp-masque --account-file <path> --re-enroll` 完成切换。
 
 ### tcp_congestion_control
 
