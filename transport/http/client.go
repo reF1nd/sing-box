@@ -3,6 +3,7 @@ package http
 import (
 	std_bufio "bufio"
 	"context"
+	stdTLS "crypto/tls"
 	"encoding/base64"
 	"errors"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,11 +36,19 @@ type tlsDialer interface {
 	DialTLSContext(ctx context.Context, destination M.Socksaddr) (aTLS.Conn, error)
 }
 
+type TunnelMode uint8
+
+const (
+	TunnelModeDefault TunnelMode = iota
+	TunnelModeCloudflareWARP
+)
+
 type ClientOptions struct {
 	Dialer                 N.Dialer
 	HTTP1Dialer            N.Dialer
 	RawDialer              N.Dialer
 	TLSConfig              aTLS.Config
+	ClientCertificate      func() (*stdTLS.Certificate, error)
 	Server                 M.Socksaddr
 	Authority              string
 	Username               string
@@ -48,6 +58,7 @@ type ClientOptions struct {
 	Version                int
 	DisableVersionFallback bool
 	UDPFastOpen            bool
+	TunnelMode             TunnelMode
 	HTTP2Options           option.HTTP2Options
 	HTTP3Options           option.QUICOptions
 	H3CongestionControl    option.H3CongestionControl
@@ -80,10 +91,13 @@ type Client struct {
 	version                         int
 	disableVersionFallback          bool
 	udpFastOpen                     bool
+	tunnelMode                      TunnelMode
 	http2                           *http2client.Client
 	http2Unsupported                atomic.Bool
 	http2ExtendedConnectUnsupported atomic.Bool
 	http3                           http3Client
+	http3StateAccess                sync.Mutex
+	http3ResetGen                   uint64
 	http3Broken                     atomic.Int64
 	http3Backoff                    atomic.Int64
 	http3ExtendedConnectUnsupported atomic.Bool
@@ -112,23 +126,31 @@ func fastOpenRemaining(ctx context.Context, deadline time.Time, fallback time.Du
 }
 
 func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outboundDialer N.Dialer, serverOptions option.ServerOptions, tlsOptions option.OutboundTLSOptions, domainResolver *option.DomainResolveOptions, options ClientOptions) (*Client, error) {
-	if options.Version == 3 && !tlsOptions.Enabled {
+	if (options.Version == 3 || options.TunnelMode == TunnelModeCloudflareWARP) && !tlsOptions.Enabled {
 		return nil, C.ErrTLSRequired
 	}
 	alpnIsDefault := tlsOptions.Enabled && len(tlsOptions.ALPN) == 0
+	explicitWARPDualALPN := false
 	if alpnIsDefault {
-		if options.Version == 1 {
+		if options.TunnelMode == TunnelModeCloudflareWARP {
+			tlsOptions.ALPN = []string{"h2"}
+		} else if options.Version == 1 {
 			tlsOptions.ALPN = []string{"http/1.1"}
 		} else {
 			tlsOptions.ALPN = []string{"h2", "http/1.1"}
 		}
+	} else if options.TunnelMode == TunnelModeCloudflareWARP && options.Version == 3 && !options.DisableVersionFallback &&
+		slices.Contains(tlsOptions.ALPN, "h3") && slices.Contains(tlsOptions.ALPN, "h2") {
+		explicitWARPDualALPN = true
+		tlsOptions.ALPN = []string{"h2"}
 	}
 	baseTLSConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
-		Context:        ctx,
-		Logger:         logger,
-		ServerAddress:  serverOptions.Server,
-		Options:        tlsOptions,
-		DomainResolver: domainResolver,
+		Context:           ctx,
+		Logger:            logger,
+		ServerAddress:     serverOptions.Server,
+		Options:           tlsOptions,
+		DomainResolver:    domainResolver,
+		ClientCertificate: options.ClientCertificate,
 	})
 	if err != nil {
 		return nil, err
@@ -136,7 +158,7 @@ func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outbound
 	options.Dialer = outboundDialer
 	if baseTLSConfig != nil {
 		options.Dialer = tls.NewDialer(outboundDialer, baseTLSConfig)
-		if options.Version >= 2 && (alpnIsDefault || slices.Contains(tlsOptions.ALPN, "http/1.1")) {
+		if options.TunnelMode != TunnelModeCloudflareWARP && options.Version >= 2 && (alpnIsDefault || slices.Contains(tlsOptions.ALPN, "http/1.1")) {
 			http1TLSConfig := baseTLSConfig.Clone()
 			http1TLSConfig.SetNextProtos([]string{"http/1.1"})
 			options.HTTP1Dialer = tls.NewDialer(outboundDialer, http1TLSConfig)
@@ -144,7 +166,7 @@ func NewClientWithTLS(ctx context.Context, logger logger.ContextLogger, outbound
 		if options.Version == 3 {
 			http3TLSConfig := baseTLSConfig.Clone()
 			http3TLSConfig.SetHandshakeTimeout(tlsOptions.HandshakeTimeout.Build())
-			if alpnIsDefault {
+			if alpnIsDefault || explicitWARPDualALPN {
 				http3TLSConfig.SetNextProtos([]string{"h3"})
 			}
 			options.TLSConfig = http3TLSConfig
@@ -166,6 +188,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		version:                options.Version,
 		disableVersionFallback: options.DisableVersionFallback,
 		udpFastOpen:            options.UDPFastOpen,
+		tunnelMode:             options.TunnelMode,
 	}
 	if client.headers != nil {
 		client.host = client.headers.Get("Host")
@@ -233,7 +256,37 @@ func (c *Client) http3Available() bool {
 	return brokenUntil == 0 || time.Now().UnixNano() >= brokenUntil
 }
 
+func (c *Client) http3ResetGeneration() uint64 {
+	c.http3StateAccess.Lock()
+	defer c.http3StateAccess.Unlock()
+	return c.http3ResetGen
+}
+
 func (c *Client) markHTTP3Broken() {
+	c.http3StateAccess.Lock()
+	defer c.http3StateAccess.Unlock()
+	c.markHTTP3BrokenLocked()
+}
+
+func (c *Client) markHTTP3BrokenForGen(gen uint64) {
+	c.http3StateAccess.Lock()
+	defer c.http3StateAccess.Unlock()
+	if c.http3ResetGen != gen {
+		return
+	}
+	c.markHTTP3BrokenLocked()
+}
+
+func (c *Client) markHTTP3ExtendedConnectUnsupportedForGen(gen uint64) {
+	c.http3StateAccess.Lock()
+	defer c.http3StateAccess.Unlock()
+	if c.http3ResetGen != gen {
+		return
+	}
+	c.http3ExtendedConnectUnsupported.Store(true)
+}
+
+func (c *Client) markHTTP3BrokenLocked() {
 	backoff := time.Duration(c.http3Backoff.Load())
 	if backoff == 0 {
 		backoff = http3BrokenBackoffInitial
@@ -245,8 +298,19 @@ func (c *Client) markHTTP3Broken() {
 }
 
 func (c *Client) clearHTTP3Broken() {
+	c.http3StateAccess.Lock()
+	defer c.http3StateAccess.Unlock()
 	c.http3Broken.Store(0)
 	c.http3Backoff.Store(0)
+}
+
+func (c *Client) resetHTTP3State() {
+	c.http3StateAccess.Lock()
+	defer c.http3StateAccess.Unlock()
+	c.http3ResetGen++
+	c.http3Broken.Store(0)
+	c.http3Backoff.Store(0)
+	c.http3ExtendedConnectUnsupported.Store(false)
 }
 
 func (c *Client) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -258,6 +322,7 @@ func (c *Client) DialContext(ctx context.Context, network string, destination M.
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 	if c.http3Available() {
+		resetGen := c.http3ResetGeneration()
 		attemptCtx, cancel := c.http3AttemptContext(ctx)
 		conn, err := c.http3.DialContext(attemptCtx, destination)
 		err = http3AttemptError(ctx, attemptCtx, err)
@@ -269,7 +334,7 @@ func (c *Client) DialContext(ctx context.Context, network string, destination M.
 		if c.disableVersionFallback || !errors.Is(err, ErrHTTP3Unavailable) {
 			return nil, err
 		}
-		c.markHTTP3Broken()
+		c.markHTTP3BrokenForGen(resetGen)
 	}
 	if c.http2 != nil && !c.http2Unsupported.Load() {
 		session, conn, err := c.http2.Acquire(ctx)
@@ -300,8 +365,7 @@ func (c *Client) ResetConnections() {
 	c.http2ExtendedConnectUnsupported.Store(false)
 	if c.http3 != nil {
 		c.http3.ResetConnection()
-		c.clearHTTP3Broken()
-		c.http3ExtendedConnectUnsupported.Store(false)
+		c.resetHTTP3State()
 	}
 }
 

@@ -18,15 +18,23 @@ import (
 func (c *Client) dialHTTP2(ctx context.Context, dialer tlsDialer) (net.Conn, bool, error) {
 	conn, err := dialer.DialTLSContext(ctx, c.server)
 	if err != nil {
+		if c.tunnelMode == TunnelModeCloudflareWARP {
+			err = wrapWARPAuthError(err)
+		}
 		return nil, false, err
 	}
-	if conn.ConnectionState().NegotiatedProtocol != "h2" {
-		if !c.disableVersionFallback {
-			c.http2Unsupported.Store(true)
-		}
-		return conn, false, nil
+	negotiatedProtocol := conn.ConnectionState().NegotiatedProtocol
+	if negotiatedProtocol == "h2" || (c.tunnelMode == TunnelModeCloudflareWARP && negotiatedProtocol == "") {
+		return conn, true, nil
 	}
-	return conn, true, nil
+	if c.tunnelMode == TunnelModeCloudflareWARP {
+		conn.Close()
+		return nil, false, E.New("unexpected TLS ALPN for WARP HTTP/2: ", negotiatedProtocol)
+	}
+	if !c.disableVersionFallback {
+		c.http2Unsupported.Store(true)
+	}
+	return conn, false, nil
 }
 
 func (c *Client) connectHTTP2(ctx context.Context, session *http2client.Session, destination M.Socksaddr) (net.Conn, error) {

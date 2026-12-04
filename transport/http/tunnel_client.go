@@ -3,6 +3,7 @@ package http
 import (
 	std_bufio "bufio"
 	"context"
+	stdTLS "crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -90,7 +91,8 @@ func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (
 		}
 		request = &requestCopy
 	}
-	if c.http3Available() && !c.http3ExtendedConnectUnsupported.Load() {
+	if c.http3Available() && (c.tunnelMode == TunnelModeCloudflareWARP || !c.http3ExtendedConnectUnsupported.Load()) {
+		resetGen := c.http3ResetGeneration()
 		attemptCtx, cancel := c.http3AttemptContext(ctx)
 		stream, err := c.http3.OpenTunnel(attemptCtx, request)
 		err = http3AttemptError(ctx, attemptCtx, err)
@@ -103,12 +105,32 @@ func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (
 			return nil, nil, err
 		}
 		if errors.Is(err, errHTTP3ExtendedConnectUnsupported) {
-			c.http3ExtendedConnectUnsupported.Store(true)
+			c.markHTTP3ExtendedConnectUnsupportedForGen(resetGen)
 		} else if errors.Is(err, ErrHTTP3Unavailable) {
-			c.markHTTP3Broken()
+			c.markHTTP3BrokenForGen(resetGen)
 		} else {
 			return nil, nil, err
 		}
+	}
+	if c.tunnelMode == TunnelModeCloudflareWARP {
+		if c.http2 == nil {
+			return nil, nil, E.New("WARP HTTP/2 requires TLS")
+		}
+		session, conn, err := c.http2.Acquire(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if session == nil {
+			if conn != nil {
+				conn.Close()
+			}
+			return nil, nil, ErrHTTP2Unsupported
+		}
+		streamConn, connectErr := c.openTunnelHTTP2(ctx, session, request)
+		if connectErr != nil {
+			return nil, nil, connectErr
+		}
+		return streamConn, nil, nil
 	}
 	http2Available := c.http2 != nil && !c.http2Unsupported.Load()
 	if http2Available && !request.http2PlainConnect {
@@ -313,12 +335,23 @@ func (c *http1EarlyConn) NeedAdditionalReadDeadline() bool {
 }
 
 func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2client.Session, request *ClientTunnelRequest) (net.Conn, error) {
+	warpMode := c.tunnelMode == TunnelModeCloudflareWARP
+	var header http.Header
+	if warpMode {
+		header = buildRequestHeader(c.headers, "", false)
+		header.Del(":protocol")
+		header.Del("Capsule-Protocol")
+		header.Set("cf-connect-proto", request.protocol)
+		header.Set("pq-enabled", "false")
+	} else {
+		header = buildRequestHeader(c.headers, c.authorization, request.originAuthorization)
+	}
 	httpRequest := &http.Request{
 		Method: http.MethodConnect,
 		Host:   c.authority(),
-		Header: buildRequestHeader(c.headers, c.authorization, request.originAuthorization),
+		Header: header,
 	}
-	if request.http2PlainConnect {
+	if warpMode || request.http2PlainConnect {
 		httpRequest.Host = parseAuthority(httpRequest.Host, 443).String()
 		httpRequest.URL = &url.URL{Host: httpRequest.Host}
 	} else {
@@ -339,9 +372,32 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2client.Sessi
 		streamConn, err = roundTripHTTP2(ctx, session, httpRequest)
 	}
 	if err != nil {
+		if warpMode {
+			return nil, wrapWARPAuthError(err)
+		}
 		return nil, err
 	}
+	if warpMode {
+		return newClientTunnelConn(streamConn, c.server), nil
+	}
 	return streamConn, nil
+}
+
+const warpAccessDeniedMessage = "WARP authentication rejected (tls: access denied): check that warp.private_key is enrolled for this Consumer/Zero Trust registration and tls.server_name matches"
+
+var errWARPAuthRejected = E.New(warpAccessDeniedMessage)
+
+func wrapWARPAuthError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if alertErr, ok := errors.AsType[stdTLS.AlertError](err); ok && alertErr == 49 {
+		return E.Cause1(errWARPAuthRejected, err)
+	}
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "remote error" && opErr.Err != nil && strings.Contains(opErr.Err.Error(), "tls: access denied") {
+		return E.Cause1(errWARPAuthRejected, err)
+	}
+	return err
 }
 
 func (c *Client) authority() string {
