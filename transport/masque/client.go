@@ -18,7 +18,25 @@ import (
 const (
 	reconnectBackoffInitial = time.Second
 	reconnectBackoffMax     = time.Minute
+
+	warpUpgradeToken = "cf-connect-ip"
+	warpDefaultPath  = "/"
 )
+
+type Mode uint8
+
+const (
+	ModeDefault Mode = iota
+	// ModeWARPHTTP3 represents an H3-preferred Cloudflare WARP policy (which may
+	// fall back to WARP HTTP/2 per session based on the negotiated stream).
+	ModeWARPHTTP3
+	// ModeWARPHTTP2 represents an explicit HTTP/2-only Cloudflare WARP policy.
+	ModeWARPHTTP2
+)
+
+func (m Mode) isWARP() bool {
+	return m == ModeWARPHTTP3 || m == ModeWARPHTTP2
+}
 
 type Configuration struct {
 	Address          []netip.Prefix
@@ -37,6 +55,7 @@ type ClientOptions struct {
 	Context              context.Context
 	Logger               logger.ContextLogger
 	HTTPClient           *transportHTTP.Client
+	Mode                 Mode
 	Protocol             string
 	Path                 string
 	HTTP2ConnectMode     string
@@ -47,22 +66,27 @@ type ClientOptions struct {
 }
 
 type Client struct {
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	logger               logger.ContextLogger
-	httpClient           *transportHTTP.Client
-	request              *transportHTTP.ClientTunnelRequest
-	omitCapsuleContextID bool
-	staticAddresses      []netip.Prefix
-	advertiseRoutes      []AddressRange
-	handler              ClientHandler
-	access               sync.Mutex
-	current              *clientSession
-	suspended            bool
-	restarting           bool
-	lastError            error
-	stateUpdated         chan struct{}
-	loopDone             chan struct{}
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	logger                logger.ContextLogger
+	httpClient            *transportHTTP.Client
+	mode                  Mode
+	request               *transportHTTP.ClientTunnelRequest
+	omitCapsuleContextID  bool
+	staticAddresses       []netip.Prefix
+	advertiseRoutes       []AddressRange
+	handler               ClientHandler
+	access                sync.Mutex
+	dialCancel            context.CancelFunc
+	current               *clientSession
+	suspended             bool
+	restarting            bool
+	resetting             int
+	attemptInterrupted    bool
+	lastError             error
+	stateUpdated          chan struct{}
+	loopDone              chan struct{}
+	beforeRegisterSession func()
 }
 
 type clientSession struct {
@@ -74,12 +98,39 @@ type clientSession struct {
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
-	template, err := ParseTemplate(options.Path)
+	path := options.Path
+	if path == "" && options.Mode.isWARP() {
+		path = warpDefaultPath
+	}
+	template, err := ParseTemplate(path)
 	if err != nil {
 		return nil, err
 	}
-	if options.Protocol == "" {
+	if options.Mode.isWARP() {
+		if options.Protocol != "" {
+			return nil, E.New("WARP mode does not support custom protocol")
+		}
+		if options.HTTP2ConnectMode != "" {
+			return nil, E.New("WARP mode does not support http2_connect_mode")
+		}
+		if options.OmitCapsuleContextID {
+			return nil, E.New("WARP mode does not support capsule_include_context_id")
+		}
+		if len(options.Address) == 0 {
+			return nil, E.New("WARP mode requires static addresses")
+		}
+		if options.Mode == ModeWARPHTTP2 && len(options.AdvertiseRoutes) > 0 {
+			return nil, E.New("WARP HTTP/2 does not support advertise_routes")
+		}
+		options.Protocol = warpUpgradeToken
+		options.HTTP2ConnectMode = "plain"
+	} else if options.Protocol == "" {
 		options.Protocol = upgradeToken
+	}
+	for _, prefix := range options.Address {
+		if !prefix.IsValid() || prefix.Addr().IsUnspecified() || prefix.Addr().Zone() != "" {
+			return nil, E.New("invalid static address: ", prefix)
+		}
 	}
 	request, err := transportHTTP.NewClientTunnelRequest(options.Protocol, template.Expand(), options.HTTP2ConnectMode)
 	if err != nil {
@@ -95,9 +146,10 @@ func NewClient(options ClientOptions) (*Client, error) {
 		cancel:               cancel,
 		logger:               options.Logger,
 		httpClient:           options.HTTPClient,
+		mode:                 options.Mode,
 		request:              request,
 		omitCapsuleContextID: options.OmitCapsuleContextID,
-		staticAddresses:      options.Address,
+		staticAddresses:      slices.Clone(options.Address),
 		advertiseRoutes:      advertiseRoutes,
 		handler:              options.Handler,
 		stateUpdated:         make(chan struct{}),
@@ -128,13 +180,17 @@ func (c *Client) loop() {
 	for {
 		c.access.Lock()
 		suspended := c.suspended
+		resetting := c.resetting > 0
 		stateUpdated := c.stateUpdated
-		c.restarting = false
-		if !suspended {
+		if !resetting {
+			c.restarting = false
+			c.attemptInterrupted = false
+		}
+		if !suspended && !resetting {
 			c.lastError = nil
 		}
 		c.access.Unlock()
-		if suspended {
+		if suspended || resetting {
 			select {
 			case <-stateUpdated:
 				continue
@@ -147,7 +203,8 @@ func (c *Client) loop() {
 			return
 		}
 		c.access.Lock()
-		interrupted := c.suspended || c.restarting
+		interrupted := c.suspended || c.restarting || c.attemptInterrupted
+		c.attemptInterrupted = false
 		if !interrupted {
 			c.lastError = err
 		}
@@ -178,23 +235,47 @@ func (c *Client) loop() {
 }
 
 func (c *Client) connect() (bool, error) {
-	dialCtx, cancelDial := context.WithTimeout(c.ctx, C.TCPTimeout)
+	c.access.Lock()
+	if c.suspended || c.restarting || c.ctx.Err() != nil {
+		c.access.Unlock()
+		return false, nil
+	}
+	attemptCtx, cancelAttempt := context.WithCancel(c.ctx)
+	c.dialCancel = cancelAttempt
+	c.access.Unlock()
+
+	dialCtx, cancelDial := context.WithTimeout(attemptCtx, C.TCPTimeout)
 	stream, err := c.httpClient.OpenTunnel(dialCtx, c.request)
 	cancelDial()
+	cancelAttempt()
+	if err == nil && c.beforeRegisterSession != nil {
+		c.beforeRegisterSession()
+	}
+
+	c.access.Lock()
+	c.dialCancel = nil
 	if err != nil {
+		c.access.Unlock()
 		return false, err
 	}
-	current := &clientSession{client: c}
-	c.access.Lock()
-	if c.suspended || c.restarting {
+	if c.suspended || c.restarting || c.attemptInterrupted || c.ctx.Err() != nil {
 		c.access.Unlock()
 		stream.Close()
 		return false, nil
 	}
-	current.session = newSession(c.ctx, stream, current, c.handler.FrontHeadroom)
-	current.omitCapsuleContextID = c.omitCapsuleContextID
+	_, usingHTTP3 := stream.(transportHTTP.DatagramStream)
+	warpHTTP2Session := c.mode.isWARP() && !usingHTTP3
+	current := &clientSession{
+		client: c,
+	}
+	current.session = newSession(c.ctx, stream, current, c.handler.FrontHeadroom, sessionOptions{
+		omitCapsuleContextID:   c.omitCapsuleContextID || warpHTTP2Session,
+		ignoreAddressCapsules:  c.mode.isWARP(),
+		disableControlCapsules: warpHTTP2Session,
+	})
 	c.current = current
 	c.access.Unlock()
+
 	if len(c.staticAddresses) == 0 {
 		err = current.writeCapsule(newAddressCapsule(capsuleTypeAddressRequest, []AssignedAddress{
 			{RequestID: 1, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 32)},
@@ -202,18 +283,24 @@ func (c *Client) connect() (bool, error) {
 		}))
 	}
 	if err == nil && len(c.advertiseRoutes) > 0 {
-		err = current.writeCapsule(newRouteCapsule(c.advertiseRoutes))
+		if warpHTTP2Session {
+			c.logger.Warn("WARP HTTP/2 does not support advertise_routes; skipping route advertisement for this session")
+		} else {
+			err = current.writeCapsule(newRouteCapsule(c.advertiseRoutes))
+		}
 	}
 	if err == nil && len(c.staticAddresses) > 0 {
-		err = current.setAddresses(c.staticAddresses)
+		err = current.setAddresses(slices.Clone(c.staticAddresses))
 	}
 	if err != nil {
 		current.cancel(err)
 	}
 	err = current.run()
 	c.access.Lock()
-	c.current = nil
-	if !c.suspended && !c.restarting && c.ctx.Err() == nil {
+	if c.current == current {
+		c.current = nil
+	}
+	if usingHTTP3 && !c.suspended && !c.restarting && !c.attemptInterrupted && c.ctx.Err() == nil {
 		c.httpClient.ReportTunnelError(err)
 	}
 	c.access.Unlock()
@@ -231,8 +318,10 @@ func (c *Client) activeSession() *clientSession {
 }
 
 func (c *Client) Ready() bool {
-	current := c.activeSession()
-	if current == nil {
+	c.access.Lock()
+	defer c.access.Unlock()
+	current := c.current
+	if current == nil || c.suspended || c.restarting || current.ctx.Err() != nil {
 		return false
 	}
 	current.access.Lock()
@@ -244,17 +333,19 @@ func (c *Client) WaitReady(ctx context.Context) error {
 	for {
 		c.access.Lock()
 		current := c.current
+		ready := false
+		if current != nil && !c.suspended && !c.restarting && current.ctx.Err() == nil {
+			current.access.Lock()
+			ready = current.ready
+			current.access.Unlock()
+		}
 		lastError := c.lastError
 		stateUpdated := c.stateUpdated
 		c.access.Unlock()
-		if current != nil {
-			current.access.Lock()
-			ready := current.ready
-			current.access.Unlock()
-			if ready {
-				return nil
-			}
-		} else if lastError != nil {
+		if ready {
+			return nil
+		}
+		if current == nil && lastError != nil {
 			return lastError
 		}
 		select {
@@ -274,7 +365,12 @@ func (c *Client) Suspend() {
 		return
 	}
 	c.suspended = true
+	if c.dialCancel != nil {
+		c.attemptInterrupted = true
+		c.dialCancel()
+	}
 	if c.current != nil {
+		c.attemptInterrupted = true
 		c.current.cancel(E.New("suspended"))
 	}
 	c.notifyStateLocked()
@@ -297,13 +393,22 @@ func (c *Client) Resume() {
 func (c *Client) RestartSession() {
 	c.access.Lock()
 	c.restarting = true
+	c.resetting++
+	if c.dialCancel != nil {
+		c.attemptInterrupted = true
+		c.dialCancel()
+	}
 	if c.current != nil {
+		c.attemptInterrupted = true
 		c.current.cancel(E.New("network changed"))
 	}
 	c.lastError = nil
-	c.notifyStateLocked()
 	c.access.Unlock()
 	c.httpClient.ResetConnections()
+	c.access.Lock()
+	c.resetting--
+	c.notifyStateLocked()
+	c.access.Unlock()
 }
 
 func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool) error {
@@ -403,24 +508,30 @@ func (s *clientSession) handleRouteAdvertisement(routes []AddressRange) error {
 
 func (s *clientSession) updateConfiguration(configuration Configuration) error {
 	if len(configuration.Address) == 0 {
+		s.client.access.Lock()
 		s.access.Lock()
 		s.ready = false
 		s.access.Unlock()
-		s.client.access.Lock()
 		s.client.notifyStateLocked()
 		s.client.access.Unlock()
 		return nil
+	}
+	if s.ctx.Err() != nil {
+		return context.Cause(s.ctx)
 	}
 	err := s.client.handler.UpdateConfiguration(configuration)
 	if err != nil {
 		return E.Cause(err, "update configuration")
 	}
-	s.access.Lock()
-	s.ready = true
-	s.access.Unlock()
 	s.client.access.Lock()
-	s.client.lastError = nil
-	s.client.notifyStateLocked()
+	active := s.client.current == s && !s.client.suspended && !s.client.restarting && s.ctx.Err() == nil && s.client.ctx.Err() == nil
+	if active {
+		s.access.Lock()
+		s.ready = true
+		s.access.Unlock()
+		s.client.lastError = nil
+		s.client.notifyStateLocked()
+	}
 	s.client.access.Unlock()
 	return nil
 }
@@ -446,7 +557,7 @@ func (s *clientSession) handlePacket(buffer *buf.Buffer) {
 	s.access.Lock()
 	configuration := s.configuration
 	s.access.Unlock()
-	if !prefixesContain(configuration.Address, destination) && !rangesContain(s.client.advertiseRoutes, destination) {
+	if !prefixesContain(configuration.Address, destination) && (s.disableControlCapsules || !rangesContain(s.client.advertiseRoutes, destination)) {
 		inet4Address, inet6Address := firstAddresses(configuration.Address)
 		reply, built := buildICMPError(buffer.Bytes(), tun.ICMPErrorNoRoute, inet4Address, inet6Address, 0, transportHTTP.CapsuleHeadroom)
 		buffer.Release()
