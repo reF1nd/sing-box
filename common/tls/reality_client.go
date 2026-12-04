@@ -63,7 +63,7 @@ func newRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 		return nil, E.New("certificate_sha256 or certificate_public_key_sha256 is conflict with reality")
 	}
 
-	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName, nil, false)
+	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}

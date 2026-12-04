@@ -30,30 +30,45 @@ type sessionHandler interface {
 	handlePacketTooBig(buffer *buf.Buffer, mtu int)
 }
 
-type session struct {
-	ctx                  context.Context
-	cancel               context.CancelCauseFunc
-	stream               io.ReadWriteCloser
-	datagrams            transportHTTP.DatagramStream
-	omitCapsuleContextID bool
-	reader               *std_bufio.Reader
-	handler              sessionHandler
-	packetHeadroom       func() int
-	stopClose            func() bool
-	writeAccess          sync.Mutex
+type sessionOptions struct {
+	omitCapsuleContextID   bool
+	ignoreAddressCapsules  bool
+	disableControlCapsules bool
 }
 
-func newSession(ctx context.Context, stream io.ReadWriteCloser, handler sessionHandler, packetHeadroom func() int) *session {
+type session struct {
+	ctx                    context.Context
+	cancel                 context.CancelCauseFunc
+	stream                 io.ReadWriteCloser
+	datagrams              transportHTTP.DatagramStream
+	omitCapsuleContextID   bool
+	reader                 *std_bufio.Reader
+	handler                sessionHandler
+	packetHeadroom         func() int
+	ignoreAddressCapsules  bool
+	disableControlCapsules bool
+	stopClose              func() bool
+	writeAccess            sync.Mutex
+}
+
+func newSession(ctx context.Context, stream io.ReadWriteCloser, handler sessionHandler, packetHeadroom func() int, options ...sessionOptions) *session {
+	var opt sessionOptions
+	if len(options) > 0 {
+		opt = options[0]
+	}
 	sessionCtx, cancel := context.WithCancelCause(ctx)
 	datagrams, _ := stream.(transportHTTP.DatagramStream)
 	current := &session{
-		ctx:            sessionCtx,
-		cancel:         cancel,
-		stream:         stream,
-		datagrams:      datagrams,
-		reader:         std_bufio.NewReader(stream),
-		handler:        handler,
-		packetHeadroom: packetHeadroom,
+		ctx:                    sessionCtx,
+		cancel:                 cancel,
+		stream:                 stream,
+		datagrams:              datagrams,
+		omitCapsuleContextID:   opt.omitCapsuleContextID,
+		reader:                 std_bufio.NewReader(stream),
+		handler:                handler,
+		packetHeadroom:         packetHeadroom,
+		ignoreAddressCapsules:  opt.ignoreAddressCapsules,
+		disableControlCapsules: opt.disableControlCapsules,
 	}
 	current.stopClose = context.AfterFunc(sessionCtx, func() {
 		stream.Close()
@@ -109,8 +124,18 @@ func (s *session) loopCapsule() error {
 		switch capsuleType {
 		case transportHTTP.CapsuleTypeDatagram:
 			err = s.readDatagramCapsule(int(length))
-		case capsuleTypeAddressAssign, capsuleTypeAddressRequest, capsuleTypeRouteAdvertisement:
-			err = s.readControlCapsule(capsuleType, int(length))
+		case capsuleTypeAddressAssign, capsuleTypeAddressRequest:
+			if s.disableControlCapsules || s.ignoreAddressCapsules {
+				_, err = s.reader.Discard(int(length))
+			} else {
+				err = s.readControlCapsule(capsuleType, int(length))
+			}
+		case capsuleTypeRouteAdvertisement:
+			if s.disableControlCapsules {
+				_, err = s.reader.Discard(int(length))
+			} else {
+				err = s.readControlCapsule(capsuleType, int(length))
+			}
 		default:
 			_, err = s.reader.Discard(int(length))
 		}
@@ -196,6 +221,9 @@ func (s *session) writeCapsule(capsule *buf.Buffer) error {
 }
 
 func (s *session) writePackets(buffers []*buf.Buffer) error {
+	if len(buffers) == 0 {
+		return nil
+	}
 	capsules := buffers
 	if s.datagrams != nil {
 		capsules = buffers[:0]

@@ -2,8 +2,13 @@ package parser
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
 	"encoding/base64"
+	"math"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -15,8 +20,10 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
+	"golang.org/x/net/http/httpguts"
 	"gopkg.in/yaml.v3"
 )
 
@@ -38,6 +45,34 @@ type Proxy interface {
 }
 
 func (c *ClashProxy) UnmarshalYAML(value *yaml.Node) error {
+	if isClashMASQUEProxyNode(value) {
+		resolved, err := resolveClashYAMLMapping(value, nil)
+		if err != nil {
+			c.SingType = ""
+			c.Options = nil
+			return nil
+		}
+		normalized, err := normalizeClashMASQUENode(resolved)
+		if err != nil || !hasValidClashMASQUEName(normalized) {
+			c.SingType = ""
+			c.Options = nil
+			return nil
+		}
+		if err := normalized.Decode((*_ClashProxy)(c)); err != nil {
+			c.SingType = ""
+			c.Options = nil
+			return nil
+		}
+		c.SingType = C.TypeMASQUEClient
+		options := &ClashMASQUEOption{}
+		if err := normalized.Decode(options); err != nil {
+			c.SingType = ""
+			c.Options = nil
+			return nil
+		}
+		c.Options = options
+		return nil
+	}
 	err := value.Decode((*_ClashProxy)(c))
 	if err != nil {
 		return err
@@ -126,7 +161,7 @@ func ParseClashSubscription(_ context.Context, content string) ([]option.Outboun
 		return nil, nil, E.Cause(err, "parse clash config")
 	}
 	outbounds := common.FilterIsInstance(config.Proxies, func(proxy ClashProxy) (option.Outbound, bool) {
-		if proxy.SingType == "" || proxy.SingType == C.TypeWireGuard || proxy.SingType == C.TypeTailscale {
+		if proxy.SingType == "" || proxy.SingType == C.TypeWireGuard || proxy.SingType == C.TypeTailscale || proxy.SingType == C.TypeMASQUEClient {
 			return option.Outbound{}, false
 		}
 		return proxy.Build(), true
@@ -138,6 +173,12 @@ func ParseClashSubscription(_ context.Context, content string) ([]option.Outboun
 				return option.Endpoint{}, false
 			}
 		case C.TypeTailscale:
+		case C.TypeMASQUEClient:
+			endpoint := proxy.BuildEndpoint()
+			if endpoint.Options == nil {
+				return option.Endpoint{}, false
+			}
+			return endpoint, true
 		default:
 			return option.Endpoint{}, false
 		}
@@ -683,6 +724,714 @@ func clashWireGuardPeer(peer ClashWireGuardPeerOption, persistentKeepalive int) 
 		PersistentKeepaliveInterval: uint16(persistentKeepalive),
 		Reserved:                    []uint8(peer.Reserved),
 	}
+}
+
+var clashMASQUECanonicalKeys = map[string]struct{}{
+	"name":                  {},
+	"server":                {},
+	"port":                  {},
+	"private-key":           {},
+	"public-key":            {},
+	"ip":                    {},
+	"ipv6":                  {},
+	"uri":                   {},
+	"sni":                   {},
+	"mtu":                   {},
+	"udp":                   {},
+	"handshake-timeout":     {},
+	"skip-cert-verify":      {},
+	"name-cert-verify":      {},
+	"network":               {},
+	"congestion-controller": {},
+	"cwnd":                  {},
+	"bbr-profile":           {},
+	"ip-stack":              {},
+	"remote-dns-resolve":    {},
+	"dns":                   {},
+	"tfo":                   {},
+	"mptcp":                 {},
+	"interface-name":        {},
+	"routing-mark":          {},
+	"dialer-proxy":          {},
+}
+
+var clashMASQUEIPStackCanonicalKeys = map[string]struct{}{
+	"mode":                  {},
+	"congestion-controller": {},
+}
+
+func derefYAMLAlias(node *yaml.Node) *yaml.Node {
+	for visited := 0; node != nil && node.Kind == yaml.AliasNode && node.Alias != nil && visited < 32; visited++ {
+		node = node.Alias
+	}
+	return node
+}
+
+const maxClashYAMLWalkSteps = 4096
+
+func isClashYAMLMergeKey(node *yaml.Node) bool {
+	return node != nil && node.Kind == yaml.ScalarNode && node.Value == "<<" && (node.Tag == "" || node.Tag == "!" || node.ShortTag() == "!!merge")
+}
+
+func isClashMASQUEProxyNode(value *yaml.Node) bool {
+	budget := maxClashYAMLWalkSteps
+	res := lookupClashYAMLType(value, nil, nil, &budget)
+	return res.found && res.val == "masque"
+}
+
+type clashYAMLTypeResult struct {
+	val   string
+	found bool
+}
+
+func lookupClashYAMLType(node *yaml.Node, visiting map[*yaml.Node]bool, memo map[*yaml.Node]clashYAMLTypeResult, budget *int) clashYAMLTypeResult {
+	node = derefYAMLAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return clashYAMLTypeResult{}
+	}
+	if memo == nil {
+		memo = make(map[*yaml.Node]clashYAMLTypeResult)
+	}
+	if cached, ok := memo[node]; ok {
+		return cached
+	}
+	if *budget <= 0 {
+		return clashYAMLTypeResult{}
+	}
+	*budget--
+	if visiting == nil {
+		visiting = make(map[*yaml.Node]bool)
+	}
+	if visiting[node] {
+		return clashYAMLTypeResult{}
+	}
+	visiting[node] = true
+	defer delete(visiting, node)
+
+	var merges []*yaml.Node
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := derefYAMLAlias(node.Content[i])
+		v := derefYAMLAlias(node.Content[i+1])
+		if k == nil || k.Kind != yaml.ScalarNode {
+			continue
+		}
+		if k.Value == "type" && k.Tag == "!!str" {
+			var res clashYAMLTypeResult
+			if v != nil && v.Kind == yaml.ScalarNode && v.Tag == "!!str" {
+				res = clashYAMLTypeResult{val: v.Value, found: true}
+			} else {
+				res = clashYAMLTypeResult{found: true}
+			}
+			memo[node] = res
+			return res
+		}
+		if isClashYAMLMergeKey(k) {
+			merges = append(merges, v)
+		}
+	}
+	for _, mergeVal := range merges {
+		if mergeVal == nil {
+			continue
+		}
+		switch mergeVal.Kind {
+		case yaml.MappingNode:
+			if res := lookupClashYAMLType(mergeVal, visiting, memo, budget); res.found {
+				memo[node] = res
+				return res
+			}
+		case yaml.SequenceNode:
+			for _, elem := range mergeVal.Content {
+				if res := lookupClashYAMLType(elem, visiting, memo, budget); res.found {
+					memo[node] = res
+					return res
+				}
+			}
+		}
+	}
+	memo[node] = clashYAMLTypeResult{}
+	return clashYAMLTypeResult{}
+}
+
+type clashYAMLResolveResult struct {
+	node *yaml.Node
+	err  error
+}
+
+func resolveClashYAMLMapping(node *yaml.Node, visiting map[*yaml.Node]bool) (*yaml.Node, error) {
+	budget := maxClashYAMLWalkSteps
+	return resolveClashYAMLMappingMemo(node, visiting, make(map[*yaml.Node]clashYAMLResolveResult), &budget)
+}
+
+func resolveClashYAMLMappingMemo(node *yaml.Node, visiting map[*yaml.Node]bool, memo map[*yaml.Node]clashYAMLResolveResult, budget *int) (*yaml.Node, error) {
+	node = derefYAMLAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil, E.New("expected mapping node")
+	}
+	if cached, ok := memo[node]; ok {
+		return cached.node, cached.err
+	}
+	if *budget <= 0 {
+		return nil, E.New("yaml merge expansion limit exceeded")
+	}
+	*budget--
+	if visiting == nil {
+		visiting = make(map[*yaml.Node]bool)
+	}
+	if visiting[node] {
+		return nil, E.New("cyclic yaml merge")
+	}
+	visiting[node] = true
+	defer delete(visiting, node)
+
+	seenLocal := make(map[string]bool)
+	seenMerge := false
+	seenResolved := make(map[string]bool)
+	resolved := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+	}
+	var merges []*yaml.Node
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := derefYAMLAlias(node.Content[i])
+		v := node.Content[i+1]
+		if k == nil || k.Kind != yaml.ScalarNode {
+			err := E.New("non-scalar mapping key")
+			memo[node] = clashYAMLResolveResult{err: err}
+			return nil, err
+		}
+		if isClashYAMLMergeKey(k) {
+			if seenMerge {
+				err := E.New("duplicate merge key")
+				memo[node] = clashYAMLResolveResult{err: err}
+				return nil, err
+			}
+			seenMerge = true
+			merges = append(merges, derefYAMLAlias(v))
+			continue
+		}
+		if seenLocal[k.Value] {
+			err := E.New("duplicate key: ", k.Value)
+			memo[node] = clashYAMLResolveResult{err: err}
+			return nil, err
+		}
+		seenLocal[k.Value] = true
+		seenResolved[k.Value] = true
+		resolved.Content = append(resolved.Content, k, derefYAMLAlias(v))
+	}
+
+	mergeFrom := func(target *yaml.Node) error {
+		sub, err := resolveClashYAMLMappingMemo(target, visiting, memo, budget)
+		if err != nil {
+			return err
+		}
+		for i := 0; i+1 < len(sub.Content); i += 2 {
+			k, v := sub.Content[i], sub.Content[i+1]
+			if seenResolved[k.Value] {
+				continue
+			}
+			seenResolved[k.Value] = true
+			resolved.Content = append(resolved.Content, k, v)
+		}
+		return nil
+	}
+
+	for _, mergeVal := range merges {
+		if mergeVal == nil {
+			err := E.New("invalid yaml merge target")
+			memo[node] = clashYAMLResolveResult{err: err}
+			return nil, err
+		}
+		switch mergeVal.Kind {
+		case yaml.MappingNode:
+			if err := mergeFrom(mergeVal); err != nil {
+				memo[node] = clashYAMLResolveResult{err: err}
+				return nil, err
+			}
+		case yaml.SequenceNode:
+			for _, elem := range mergeVal.Content {
+				if err := mergeFrom(elem); err != nil {
+					memo[node] = clashYAMLResolveResult{err: err}
+					return nil, err
+				}
+			}
+		default:
+			err := E.New("invalid yaml merge target")
+			memo[node] = clashYAMLResolveResult{err: err}
+			return nil, err
+		}
+	}
+	memo[node] = clashYAMLResolveResult{node: resolved}
+	return resolved, nil
+}
+
+func normalizeClashMappingKeys(node *yaml.Node, canonicalKeys map[string]struct{}, normalizeNested func(canonicalKey string, val *yaml.Node) (*yaml.Node, error)) (*yaml.Node, error) {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return node, nil
+	}
+	exactPresent := make(map[string]bool)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := node.Content[i]
+		if k.Kind != yaml.ScalarNode {
+			continue
+		}
+		if _, ok := canonicalKeys[k.Value]; ok {
+			exactPresent[k.Value] = true
+		}
+	}
+	emitted := make(map[string]bool)
+	cloned := *node
+	cloned.Content = make([]*yaml.Node, 0, len(node.Content))
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k, v := node.Content[i], node.Content[i+1]
+		if k.Kind != yaml.ScalarNode {
+			cloned.Content = append(cloned.Content, k, v)
+			continue
+		}
+		keyStr := k.Value
+		if keyStr == "type" {
+			cloned.Content = append(cloned.Content, k, v)
+			continue
+		}
+		norm := strings.ReplaceAll(strings.ToLower(keyStr), "_", "-")
+		if _, isCanonical := canonicalKeys[norm]; isCanonical {
+			if keyStr != norm && exactPresent[norm] {
+				continue
+			}
+			if emitted[norm] {
+				continue
+			}
+			emitted[norm] = true
+			newKey := *k
+			newKey.Value = norm
+			newVal := v
+			if normalizeNested != nil {
+				var err error
+				newVal, err = normalizeNested(norm, v)
+				if err != nil {
+					return nil, err
+				}
+			}
+			cloned.Content = append(cloned.Content, &newKey, newVal)
+			continue
+		}
+		cloned.Content = append(cloned.Content, k, v)
+	}
+	return &cloned, nil
+}
+
+func normalizeClashMASQUENode(value *yaml.Node) (*yaml.Node, error) {
+	return normalizeClashMappingKeys(value, clashMASQUECanonicalKeys, func(canonicalKey string, val *yaml.Node) (*yaml.Node, error) {
+		val = derefYAMLAlias(val)
+		if canonicalKey == "ip-stack" && val != nil && val.Kind == yaml.MappingNode {
+			resolved, err := resolveClashYAMLMapping(val, nil)
+			if err != nil {
+				return nil, err
+			}
+			return normalizeClashMappingKeys(resolved, clashMASQUEIPStackCanonicalKeys, nil)
+		}
+		return val, nil
+	})
+}
+
+func hasValidClashMASQUEName(node *yaml.Node) bool {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k, v := node.Content[i], derefYAMLAlias(node.Content[i+1])
+		if k.Kind == yaml.ScalarNode && k.Value == "name" {
+			return v != nil && v.Kind == yaml.ScalarNode && v.Tag == "!!str" && v.Value != ""
+		}
+	}
+	return false
+}
+
+type clashMASQUEInt int
+
+func (i *clashMASQUEInt) UnmarshalYAML(value *yaml.Node) error {
+	var v clashMASQUEInt64
+	if err := v.UnmarshalYAML(value); err != nil {
+		return err
+	}
+	if int64(int(v)) != int64(v) {
+		return E.New("integer out of range")
+	}
+	*i = clashMASQUEInt(v)
+	return nil
+}
+
+type clashMASQUEInt64 int64
+
+func (i *clashMASQUEInt64) UnmarshalYAML(value *yaml.Node) error {
+	value = derefYAMLAlias(value)
+	if value == nil || value.Kind != yaml.ScalarNode {
+		return E.New("expected scalar integer")
+	}
+	switch value.Tag {
+	case "!!null":
+		*i = 0
+		return nil
+	case "!!int":
+		var parsed int64
+		if err := value.Decode(&parsed); err != nil {
+			return err
+		}
+		*i = clashMASQUEInt64(parsed)
+		return nil
+	case "!!str":
+		parsed, err := strconv.ParseInt(strings.TrimSpace(value.Value), 0, 64)
+		if err != nil {
+			return err
+		}
+		*i = clashMASQUEInt64(parsed)
+		return nil
+	default:
+		return E.New("invalid integer value: ", value.Value)
+	}
+}
+
+type clashMASQUEBool bool
+
+func (b *clashMASQUEBool) UnmarshalYAML(value *yaml.Node) error {
+	value = derefYAMLAlias(value)
+	if value == nil || value.Kind != yaml.ScalarNode {
+		return E.New("expected scalar boolean")
+	}
+	switch value.Tag {
+	case "!!null":
+		*b = false
+		return nil
+	case "!!bool":
+		parsed, err := strconv.ParseBool(strings.ToLower(strings.TrimSpace(value.Value)))
+		if err != nil {
+			return err
+		}
+		*b = clashMASQUEBool(parsed)
+		return nil
+	case "!!int":
+		var parsed int64
+		if err := value.Decode(&parsed); err != nil {
+			return err
+		}
+		*b = clashMASQUEBool(parsed != 0)
+		return nil
+	case "!!str":
+		parsed, err := strconv.ParseBool(strings.TrimSpace(value.Value))
+		if err != nil {
+			return err
+		}
+		*b = clashMASQUEBool(parsed)
+		return nil
+	default:
+		return E.New("invalid boolean value: ", value.Value)
+	}
+}
+
+type ClashMASQUEIPStackOption struct {
+	Mode                 string `yaml:"mode,omitempty"`
+	CongestionController string `yaml:"congestion-controller,omitempty"`
+}
+
+func (o *ClashMASQUEIPStackOption) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		if value.Tag == "!!null" {
+			return nil
+		}
+		if value.Tag != "!!str" {
+			return E.New("invalid ip-stack value")
+		}
+		o.Mode = value.Value
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return E.New("invalid ip-stack value")
+	}
+	type rawClashMASQUEIPStackOption ClashMASQUEIPStackOption
+	return value.Decode((*rawClashMASQUEIPStackOption)(o))
+}
+
+type ClashMASQUEOption struct {
+	TFO                  clashMASQUEBool           `yaml:"tfo,omitempty"`
+	MPTCP                clashMASQUEBool           `yaml:"mptcp,omitempty"`
+	Interface            string                    `yaml:"interface-name,omitempty"`
+	RoutingMark          clashMASQUEInt            `yaml:"routing-mark,omitempty"`
+	DialerProxy          string                    `yaml:"dialer-proxy,omitempty"`
+	Server               string                    `yaml:"server"`
+	Port                 clashMASQUEInt            `yaml:"port"`
+	PrivateKey           string                    `yaml:"private-key"`
+	PublicKey            string                    `yaml:"public-key,omitempty"`
+	IP                   string                    `yaml:"ip,omitempty"`
+	IPv6                 string                    `yaml:"ipv6,omitempty"`
+	URI                  string                    `yaml:"uri,omitempty"`
+	SNI                  string                    `yaml:"sni,omitempty"`
+	MTU                  clashMASQUEInt64          `yaml:"mtu,omitempty"`
+	UDP                  clashMASQUEBool           `yaml:"udp,omitempty"`
+	HandshakeTimeout     clashMASQUEInt            `yaml:"handshake-timeout,omitempty"`
+	SkipCertVerify       clashMASQUEBool           `yaml:"skip-cert-verify,omitempty"`
+	NameCertVerify       string                    `yaml:"name-cert-verify,omitempty"`
+	Network              string                    `yaml:"network,omitempty"`
+	CongestionController string                    `yaml:"congestion-controller,omitempty"`
+	CWND                 clashMASQUEInt            `yaml:"cwnd,omitempty"`
+	BBRProfile           string                    `yaml:"bbr-profile,omitempty"`
+	IPStack              *ClashMASQUEIPStackOption `yaml:"ip-stack,omitempty"`
+	RemoteDNSResolve     clashMASQUEBool           `yaml:"remote-dns-resolve,omitempty"`
+	DNS                  []string                  `yaml:"dns,omitempty"`
+}
+
+func (m *ClashMASQUEOption) Build() any {
+	server := strings.TrimSpace(m.Server)
+	if !isValidClashMASQUEServer(server) || m.Port < 1 || m.Port > math.MaxUint16 {
+		return nil
+	}
+	if m.MTU < 0 || m.MTU > math.MaxUint32 {
+		return nil
+	}
+	if m.HandshakeTimeout < 0 {
+		return nil
+	}
+
+	var version int
+	switch strings.ToLower(strings.TrimSpace(m.Network)) {
+	case "":
+		version = 0
+	case "h3", "quic":
+		version = 3
+	case "h2":
+		version = 2
+	default:
+		return nil
+	}
+
+	privateKey := strings.TrimSpace(m.PrivateKey)
+	if !isValidClashMASQUEPrivateKey(privateKey) {
+		return nil
+	}
+
+	publicKey := strings.TrimSpace(m.PublicKey)
+	if publicKey != "" && !isValidClashMASQUEPublicKey(publicKey) {
+		return nil
+	}
+
+	skipCertVerify := bool(m.SkipCertVerify)
+	warpOptions := &option.MASQUEWarpOptions{
+		Enabled:    true,
+		PrivateKey: privateKey,
+	}
+	if !skipCertVerify {
+		if publicKey == "" {
+			return nil
+		}
+		warpOptions.PeerPublicKey = publicKey
+	}
+
+	address, ok := parseClashMASQUEAddresses(m.IP, m.IPv6)
+	if !ok {
+		return nil
+	}
+
+	headers, path, ok := parseClashMASQUEURI(m.URI, version == 2)
+	if !ok {
+		return nil
+	}
+
+	var h3Congestion option.H3CongestionControl
+	if version != 2 {
+		switch strings.ToLower(strings.TrimSpace(m.CongestionController)) {
+		case "cubic":
+			h3Congestion = option.H3CongestionCubic
+		case "new_reno":
+			h3Congestion = option.H3CongestionNewReno
+		case "bbr", "bbr_meta_v1", "bbr_meta_v2":
+			h3Congestion = option.H3CongestionBBR
+		}
+	}
+
+	var tcpCongestion option.TCPCongestionControl
+	if m.IPStack != nil {
+		mode := strings.ToLower(strings.TrimSpace(m.IPStack.Mode))
+		if mode == "" || mode == "auto" || mode == "mips" {
+			switch strings.ToLower(strings.TrimSpace(m.IPStack.CongestionController)) {
+			case "reno":
+				tcpCongestion = option.TCPCongestionReno
+			case "cubic":
+				tcpCongestion = option.TCPCongestionCubic
+			case "bbr":
+				tcpCongestion = option.TCPCongestionBBR
+			}
+		}
+	}
+
+	dialerOpts := (&DialerOptions{
+		TFO:         bool(m.TFO),
+		MPTCP:       bool(m.MPTCP),
+		Interface:   m.Interface,
+		RoutingMark: int(m.RoutingMark),
+		DialerProxy: m.DialerProxy,
+	}).Build()
+
+	options := &option.MASQUEClientEndpointOptions{
+		H3CongestionControl: h3Congestion,
+		DialerOptions:       dialerOpts,
+		ServerOptions: option.ServerOptions{
+			Server:     server,
+			ServerPort: uint16(m.Port),
+		},
+		MASQUEEndpointOptions: option.MASQUEEndpointOptions{
+			TCPCongestionControl: tcpCongestion,
+			MTU:                  uint32(m.MTU),
+		},
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{
+				Enabled:    true,
+				ServerName: strings.TrimSpace(m.SNI),
+				Insecure:   skipCertVerify,
+			},
+		},
+		Path:    path,
+		Headers: headers,
+		Version: version,
+		Address: address,
+		Warp:    warpOptions,
+	}
+	if err := options.Validate(); err != nil {
+		return nil
+	}
+	return options
+}
+
+func isValidClashMASQUEServer(server string) bool {
+	if server == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(server); err == nil {
+		return !addr.IsUnspecified() && addr.Zone() == ""
+	}
+	if strings.ContainsAny(server, ":[]") {
+		return false
+	}
+	return M.IsDomainName(server)
+}
+
+func isValidClashMASQUEPrivateKey(encoded string) bool {
+	if encoded == "" {
+		return false
+	}
+	der, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	key, err := x509.ParseECPrivateKey(der)
+	if err != nil {
+		parsed, pkcs8Err := x509.ParsePKCS8PrivateKey(der)
+		if pkcs8Err != nil {
+			return false
+		}
+		var ok bool
+		key, ok = parsed.(*ecdsa.PrivateKey)
+		if !ok {
+			return false
+		}
+	}
+	return key.Curve == elliptic.P256()
+}
+
+func isValidClashMASQUEPublicKey(encoded string) bool {
+	der, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	pub, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return false
+	}
+	_, ok := pub.(*ecdsa.PublicKey)
+	return ok
+}
+
+func parseClashMASQUEAddresses(rawIPv4, rawIPv6 string) (badoption.Listable[netip.Prefix], bool) {
+	var address badoption.Listable[netip.Prefix]
+	if raw := strings.TrimSpace(rawIPv4); raw != "" {
+		if !strings.Contains(raw, "/") {
+			raw += "/32"
+		}
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil || !prefix.IsValid() || !prefix.Addr().Is4() || prefix.Addr().IsUnspecified() || prefix.Addr().Zone() != "" {
+			return nil, false
+		}
+		address = append(address, prefix)
+	}
+	if raw := strings.TrimSpace(rawIPv6); raw != "" {
+		if !strings.Contains(raw, "/") {
+			raw += "/128"
+		}
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil || !prefix.IsValid() || !prefix.Addr().Is6() || prefix.Addr().Is4In6() || prefix.Addr().IsUnspecified() || prefix.Addr().Zone() != "" {
+			return nil, false
+		}
+		address = append(address, prefix)
+	}
+	if len(address) == 0 {
+		return nil, false
+	}
+	return address, true
+}
+
+func parseClashMASQUEURI(rawURI string, isH2 bool) (badoption.HTTPHeader, string, bool) {
+	trimmed := strings.TrimSpace(rawURI)
+	if trimmed == "" {
+		return nil, "", true
+	}
+	if strings.ContainsAny(trimmed, "{}") {
+		return nil, "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Opaque != "" || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
+		return nil, "", false
+	}
+	if parsed.Hostname() == "" || strings.HasSuffix(parsed.Host, ":") || !httpguts.ValidHostHeader(parsed.Host) {
+		return nil, "", false
+	}
+	if portStr := parsed.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > math.MaxUint16 {
+			return nil, "", false
+		}
+	}
+	if !isH2 && parsed.ForceQuery {
+		return nil, "", false
+	}
+	if parsed.RawQuery != "" {
+		if _, err := url.QueryUnescape(parsed.RawQuery); err != nil {
+			return nil, "", false
+		}
+	}
+
+	var headers badoption.HTTPHeader
+	if !strings.EqualFold(parsed.Host, "cloudflareaccess.com") {
+		headers = badoption.HTTPHeader{
+			"Host": badoption.Listable[string]{parsed.Host},
+		}
+	}
+	if isH2 {
+		return headers, "", true
+	}
+
+	var path string
+	escapedPath := parsed.EscapedPath()
+	if parsed.RawQuery != "" {
+		if escapedPath == "" {
+			escapedPath = "/"
+		}
+		path = escapedPath + "?" + parsed.RawQuery
+	} else if escapedPath != "" && escapedPath != "/" {
+		path = escapedPath
+	}
+	for _, ch := range []byte(path) {
+		if ch < 0x21 || ch > 0x7E {
+			return nil, "", false
+		}
+	}
+	return headers, path, true
 }
 
 type HTTPOptions struct {
