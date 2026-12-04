@@ -21,7 +21,13 @@
   // "h3_congestion_control": "bbr",
   "disable_version_fallback": false,
   "tls": {},
+  "address": [],
   "advertise_routes": [],
+  "warp": {
+    "enabled": false,
+    "private_key": "",
+    "peer_public_key": ""
+  },
   // "tcp_congestion_control": "bbr",
   "system": false,
   "gso": false,
@@ -108,11 +114,57 @@ TLS configuration, see [TLS](/configuration/shared/tls/#outbound).
 
 Required for HTTP/3.
 
+### address
+
+Optional list of static tunnel IP prefixes (for example `10.0.0.2/24` or `172.16.0.2/32`).
+
+When configured, the client uses these addresses directly once the tunnel is established, skips `ADDRESS_REQUEST`, and ignores server `ADDRESS_ASSIGN` and `ADDRESS_REQUEST` capsules.
+
 ### advertise_routes
 
 List of IP prefixes to advertise to the server.
 
 The server will route traffic for these prefixes into this endpoint, where it is handled as inbound traffic.
+
+### warp
+
+Cloudflare WARP MASQUE compatibility mode (`cf-connect-ip` over HTTP/3 or HTTP/2).
+
+When `warp.enabled` is `true`:
+
+- `address` and `warp.private_key` are required. `warp.peer_public_key` is required unless `tls.insecure` is `true` or `tls.certificate_public_key_sha256` / `tls.certificate_sha256` is configured.
+- Only `version` `3` (default) and `2` are supported, and automatic version fallback is disabled.
+- TLS is enabled automatically with default SNI `consumer-masque.cloudflareclient.com` (override via `tls.server_name`, for example `zt-masque.cloudflareclient.com` for Zero Trust). Default HTTP authority is `cloudflareaccess.com` (`cloudflareaccess.com:443` for HTTP/2) and default HTTP/3 path is `/`.
+- `username`, `password`, system TLS engines (`apple` / `windows`), `tls.reality`, `tls.utls` with HTTP/3, and `advertise_routes` with HTTP/2 are not supported.
+
+#### warp.enabled
+
+Enable Cloudflare WARP MASQUE compatibility mode.
+
+#### warp.private_key
+
+Enrolled ECDSA P-256 client private key (base64 SEC1/PKCS#8 DER or PEM).
+
+An ephemeral self-signed client certificate is generated on demand and automatically rotated before expiration. Conflicts with static `tls.client_certificate` / `tls.client_key`.
+
+#### warp.peer_public_key
+
+Cloudflare WARP endpoint public key for certificate public-key pinning (PEM `PUBLIC KEY` or base64 PKIX SPKI DER). Conflicts with custom `tls.certificate` or other certificate pin options.
+
+#### Generating a WARP MASQUE configuration
+
+You can register a device and print a ready-to-use `masque-client` endpoint JSON snippet via CLI:
+
+```bash
+sing-box generate warp-masque --accept-tos
+```
+
+For HTTP/2 (`--version 2`), IPv6 outer endpoint (`--ipv6`), or Cloudflare Zero Trust (`--jwt <token>`):
+
+```bash
+sing-box generate warp-masque --version 2 --accept-tos
+sing-box generate warp-masque --jwt <team-jwt> --name MyDevice --accept-tos
+```
 
 ### tcp_congestion_control
 

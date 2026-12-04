@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	stdTLS "crypto/tls"
 	"math"
 	"net"
 	"net/netip"
@@ -31,6 +32,7 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/service"
 )
 
@@ -67,10 +69,7 @@ type clientState struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEClientEndpointOptions) (adapter.Endpoint, error) {
-	if err := options.TCPCongestionControl.Validate(); err != nil {
-		return nil, err
-	}
-	if err := options.H3CongestionControl.Validate([]int{options.ResolvedVersion()}, true); err != nil {
+	if err := options.Validate(); err != nil {
 		return nil, err
 	}
 	if options.H3CongestionControl != "" && http.NewHTTP3Client == nil {
@@ -83,11 +82,15 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if options.MTU == 0 {
 		options.MTU = masque.DefaultMTU
 	}
+	warpEnabled := options.Warp != nil && options.Warp.Enabled
 	version := options.ResolvedVersion()
 	http2Options := options.HTTP2Options
 	if version == 3 {
 		http2Options = options.HTTP3Options.HTTP2Options
 		if options.Version == 0 && http.NewHTTP3Client == nil {
+			if warpEnabled {
+				return nil, C.ErrQUICNotIncluded
+			}
 			version = 2
 		}
 	}
@@ -111,7 +114,42 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	headers := options.Headers.Build()
 	authority := headers.Get("Host")
 	headers.Del("Host")
-	if authority == "" {
+	tlsOptions := common.PtrValueOrDefault(options.TLS)
+	var (
+		clientCertProvider     func() (*stdTLS.Certificate, error)
+		httpTunnelMode         http.TunnelMode
+		masqueMode             masque.Mode
+		disableVersionFallback = options.DisableVersionFallback
+	)
+	if warpEnabled {
+		privateKey, keyErr := ParseWARPPrivateKey(options.Warp.PrivateKey)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		certCache := newWARPClientCertCache(privateKey, ntp.TimeFuncFromContext(ctx))
+		clientCertProvider = certCache.GetCertificate
+		tlsOptions.Enabled = true
+		if tlsOptions.ServerName == "" {
+			tlsOptions.ServerName = DefaultWARPServerName
+		}
+		if strings.TrimSpace(options.Warp.PeerPublicKey) != "" {
+			pubKeyHash, pubErr := ParseWARPPublicKeySHA256(options.Warp.PeerPublicKey)
+			if pubErr != nil {
+				return nil, pubErr
+			}
+			tlsOptions.CertificatePublicKeySHA256 = append(slices.Clone(tlsOptions.CertificatePublicKeySHA256), pubKeyHash)
+		}
+		if authority == "" {
+			authority = DefaultWARPAuthority
+		}
+		disableVersionFallback = true
+		httpTunnelMode = http.TunnelModeCloudflareWARP
+		if version == 2 {
+			masqueMode = masque.ModeWARPHTTP2
+		} else {
+			masqueMode = masque.ModeWARPHTTP3
+		}
+	} else if authority == "" {
 		server := options.ServerOptions.Build()
 		authority = server.String()
 		if server.Port == 443 {
@@ -121,13 +159,15 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			}
 		}
 	}
-	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), options.DomainResolver, http.ClientOptions{
+	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, tlsOptions, options.DomainResolver, http.ClientOptions{
+		ClientCertificate:      clientCertProvider,
 		Authority:              authority,
 		Username:               options.Username,
 		Password:               options.Password,
 		Headers:                headers,
 		Version:                version,
-		DisableVersionFallback: options.DisableVersionFallback,
+		DisableVersionFallback: disableVersionFallback,
+		TunnelMode:             httpTunnelMode,
 		HTTP2Options:           http2Options,
 		HTTP3Options:           options.HTTP3Options,
 		H3CongestionControl:    options.H3CongestionControl,
@@ -155,7 +195,9 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		Context:         ctx,
 		Logger:          logger,
 		HTTPClient:      httpClient,
+		Mode:            masqueMode,
 		Path:            options.Path,
+		StaticAddresses: options.Address,
 		AdvertiseRoutes: options.AdvertiseRoutes,
 		Handler:         clientEndpoint,
 	})

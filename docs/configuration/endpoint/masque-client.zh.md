@@ -21,7 +21,13 @@
   // "h3_congestion_control": "bbr",
   "disable_version_fallback": false,
   "tls": {},
+  "address": [],
   "advertise_routes": [],
+  "warp": {
+    "enabled": false,
+    "private_key": "",
+    "peer_public_key": ""
+  },
   // "tcp_congestion_control": "bbr",
   "system": false,
   "gso": false,
@@ -108,11 +114,57 @@ TLS 配置，参阅 [TLS](/zh/configuration/shared/tls/#出站)。
 
 HTTP/3 需要 TLS。
 
+### address
+
+可选的静态隧道 IP 前缀列表（例如 `10.0.0.2/24` 或 `172.16.0.2/32`）。
+
+配置后，隧道建立成功将直接使用这些地址并跳过 `ADDRESS_REQUEST`，同时忽略服务端下发的 `ADDRESS_ASSIGN` 与 `ADDRESS_REQUEST` capsule。
+
 ### advertise_routes
 
 向服务器声明的 IP 前缀列表。
 
 服务器会把发往这些前缀的流量路由到此 endpoint，并在此作为入站流量处理。
+
+### warp
+
+Cloudflare WARP MASQUE 兼容模式（基于 HTTP/3 或 HTTP/2 的 `cf-connect-ip`）。
+
+当 `warp.enabled` 为 `true` 时：
+
+- 必须配置 `address` 和 `warp.private_key`；除非设置了 `tls.insecure: true` 或配置了 `tls.certificate_public_key_sha256` / `tls.certificate_sha256`，否则也必须配置 `warp.peer_public_key`。
+- 仅支持 `version` 为 `3`（默认）或 `2`，并自动禁用跨版本回退。
+- 自动启用 TLS，默认 SNI 为 `consumer-masque.cloudflareclient.com`（Zero Trust 可通过 `tls.server_name` 覆写为 `zt-masque.cloudflareclient.com`）；默认 HTTP authority 为 `cloudflareaccess.com`（HTTP/2 为 `cloudflareaccess.com:443`），HTTP/3 默认路径为 `/`。
+- 不支持 `username`、`password`、系统 TLS 引擎（`apple` / `windows`）、`tls.reality`、HTTP/3 下的 `tls.utls` 以及 HTTP/2 下的 `advertise_routes`。
+
+#### warp.enabled
+
+启用 Cloudflare WARP MASQUE 兼容模式。
+
+#### warp.private_key
+
+已在 Cloudflare 注册 enroll 的 ECDSA P-256 客户端私钥（兼容裸 base64 SEC1/PKCS#8 DER 与 PEM）。
+
+客户端会按需生成自签名 mTLS 证书并在临期前自动轮换。与静态 `tls.client_certificate` / `tls.client_key` 互斥。
+
+#### warp.peer_public_key
+
+用于固定校验 Cloudflare WARP 边缘证书的服务端公钥（兼容 PEM `PUBLIC KEY` 与裸 base64 PKIX SPKI DER）。与自定义 `tls.certificate` 或其他证书固定选项互斥。
+
+#### 生成 WARP MASQUE 配置
+
+可通过 CLI 注册设备并直接输出可粘贴进 `endpoints` 的 `masque-client` JSON 片段：
+
+```bash
+sing-box generate warp-masque --accept-tos
+```
+
+支持切换 HTTP/2（`--version 2`）、IPv6 外层端点（`--ipv6`）或 Cloudflare Zero Trust（`--jwt <token>`）：
+
+```bash
+sing-box generate warp-masque --version 2 --accept-tos
+sing-box generate warp-masque --jwt <team-jwt> --name MyDevice --accept-tos
+```
 
 ### tcp_congestion_control
 

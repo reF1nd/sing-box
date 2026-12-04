@@ -4163,11 +4163,27 @@
             "disable_version_fallback": {
               "type": "boolean"
             },
+            "address": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IPPrefix"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/IPPrefix"
+                  }
+                }
+              ]
+            },
             "advertise_routes": {
               "type": "array",
               "items": {
                 "$ref": "#/$defs/IPPrefix"
               }
+            },
+            "warp": {
+              "$ref": "#/$defs/MASQUEWarpOptions"
             },
             "udp_timeout": {
               "$ref": "#/$defs/Duration"
@@ -4233,6 +4249,417 @@
                     ]
                   }
                 }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "warp": {
+                    "properties": {
+                      "enabled": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ]
+                  }
+                },
+                "required": [
+                  "warp"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "version": {
+                    "enum": [
+                      0,
+                      2,
+                      3
+                    ]
+                  },
+                  "address": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  },
+                  "username": {
+                    "const": ""
+                  },
+                  "password": {
+                    "const": ""
+                  },
+                  "warp": {
+                    "properties": {
+                      "private_key": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      }
+                    },
+                    "required": [
+                      "private_key"
+                    ]
+                  },
+                  "tls": {
+                    "properties": {
+                      "engine": {
+                        "const": "go"
+                      },
+                      "reality": {
+                        "properties": {
+                          "enabled": {
+                            "const": false
+                          }
+                        }
+                      },
+                      "client_certificate": {
+                        "enum": [
+                          []
+                        ]
+                      },
+                      "client_certificate_path": {
+                        "const": ""
+                      },
+                      "client_key": {
+                        "enum": [
+                          []
+                        ]
+                      },
+                      "client_key_path": {
+                        "const": ""
+                      }
+                    }
+                  }
+                },
+                "required": [
+                  "address"
+                ],
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "version": {
+                          "const": 2
+                        }
+                      },
+                      "required": [
+                        "version"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "advertise_routes": {
+                          "enum": [
+                            []
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "version": {
+                          "enum": [
+                            0,
+                            3
+                          ]
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "tls": {
+                          "properties": {
+                            "utls": {
+                              "properties": {
+                                "enabled": {
+                                  "const": false
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "warp": {
+                          "properties": {
+                            "peer_public_key": {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          },
+                          "required": [
+                            "peer_public_key"
+                          ]
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "tls": {
+                          "properties": {
+                            "certificate": {
+                              "enum": [
+                                []
+                              ]
+                            },
+                            "certificate_path": {
+                              "const": ""
+                            },
+                            "certificate_sha256": {
+                              "enum": [
+                                []
+                              ]
+                            },
+                            "certificate_public_key_sha256": {
+                              "enum": [
+                                []
+                              ]
+                            },
+                            "certificate_pin_sha256": {
+                              "const": ""
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "tls": {
+                          "anyOf": [
+                            {
+                              "properties": {
+                                "certificate_public_key_sha256": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "pattern": "\\S"
+                                    },
+                                    {
+                                      "type": "array",
+                                      "contains": {
+                                        "anyOf": [
+                                          {
+                                            "type": "string",
+                                            "pattern": "\\S"
+                                          },
+                                          {
+                                            "type": "integer"
+                                          },
+                                          {
+                                            "type": "array",
+                                            "contains": {
+                                              "type": "integer"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "certificate_public_key_sha256"
+                              ]
+                            },
+                            {
+                              "properties": {
+                                "certificate_sha256": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "pattern": "\\S"
+                                    },
+                                    {
+                                      "type": "array",
+                                      "contains": {
+                                        "anyOf": [
+                                          {
+                                            "type": "string",
+                                            "pattern": "\\S"
+                                          },
+                                          {
+                                            "type": "integer"
+                                          },
+                                          {
+                                            "type": "array",
+                                            "contains": {
+                                              "type": "integer"
+                                            }
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "certificate_sha256"
+                              ]
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "tls"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "tls": {
+                          "properties": {
+                            "certificate": {
+                              "enum": [
+                                []
+                              ]
+                            },
+                            "certificate_path": {
+                              "const": ""
+                            },
+                            "certificate_pin_sha256": {
+                              "const": ""
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "anyOf": [
+                  {
+                    "properties": {
+                      "warp": {
+                        "properties": {
+                          "peer_public_key": {
+                            "type": "string",
+                            "pattern": "\\S"
+                          }
+                        },
+                        "required": [
+                          "peer_public_key"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "tls": {
+                        "properties": {
+                          "insecure": {
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "insecure"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "tls"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "tls": {
+                        "properties": {
+                          "certificate_public_key_sha256": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "pattern": "\\S"
+                              },
+                              {
+                                "type": "array",
+                                "contains": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "pattern": "\\S"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "array",
+                                      "contains": {
+                                        "type": "integer"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "certificate_public_key_sha256"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "tls"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "tls": {
+                        "properties": {
+                          "certificate_sha256": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "pattern": "\\S"
+                              },
+                              {
+                                "type": "array",
+                                "contains": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "pattern": "\\S"
+                                    },
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "array",
+                                      "contains": {
+                                        "type": "integer"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "certificate_sha256"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "tls"
+                    ]
+                  }
+                ]
               }
             }
           ]
@@ -10362,6 +10789,21 @@
         },
         "timestamp": {
           "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MASQUEWarpOptions": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "private_key": {
+          "type": "string"
+        },
+        "peer_public_key": {
+          "type": "string"
         }
       },
       "additionalProperties": false

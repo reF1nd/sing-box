@@ -3,6 +3,7 @@ package http
 import (
 	std_bufio "bufio"
 	"context"
+	stdTLS "crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -93,6 +94,26 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 		} else {
 			return nil, nil, err
 		}
+	}
+	if c.tunnelMode == TunnelModeCloudflareWARP && c.version == 2 {
+		if c.tlsDialer == nil {
+			return nil, nil, E.New("WARP HTTP/2 requires TLS")
+		}
+		session, conn, err := c.acquireHTTP2(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if session == nil {
+			if conn != nil {
+				conn.Close()
+			}
+			return nil, nil, ErrHTTP2Unsupported
+		}
+		streamConn, connectErr := c.openTunnelWARPHTTP2(ctx, session, request)
+		if connectErr != nil {
+			return nil, nil, connectErr
+		}
+		return streamConn, nil, nil
 	}
 	if !extendedConnectAvailable && c.tlsDialer != nil && c.disableVersionFallback {
 		return nil, nil, errExtendedConnectUnavailable
@@ -317,6 +338,52 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2Session, req
 		return nil, err
 	}
 	return streamConn, nil
+}
+
+func (c *Client) openTunnelWARPHTTP2(ctx context.Context, session *http2Session, request tunnelRequest) (net.Conn, error) {
+	authority := authorityWithDefaultPort(c.authority(), "443")
+	headers := buildRequestHeader(c.headers, "", false)
+	headers.Del(":protocol")
+	headers.Del("Capsule-Protocol")
+	headers.Set("cf-connect-proto", request.protocol)
+	headers.Set("pq-enabled", "false")
+	httpRequest := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Host: authority},
+		Host:   authority,
+		Header: headers,
+	}
+	streamConn, err := c.roundTripHTTP2(ctx, session, httpRequest, request.destination)
+	if err != nil {
+		return nil, wrapWARPAuthError(err)
+	}
+	return streamConn, nil
+}
+
+func authorityWithDefaultPort(authority string, defaultPort string) string {
+	if authority == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(authority); err == nil {
+		return authority
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(authority, "]"), "[")
+	return net.JoinHostPort(host, defaultPort)
+}
+
+const warpAccessDeniedMessage = "WARP authentication rejected (tls: access denied): check that warp.private_key is enrolled for this Consumer/Zero Trust registration and tls.server_name matches"
+
+func wrapWARPAuthError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if alertErr, ok := errors.AsType[stdTLS.AlertError](err); ok && alertErr == 49 {
+		return E.Cause(err, warpAccessDeniedMessage)
+	}
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "remote error" && opErr.Err != nil && strings.Contains(opErr.Err.Error(), "tls: access denied") {
+		return E.Cause(err, warpAccessDeniedMessage)
+	}
+	return err
 }
 
 func (c *Client) authority() string {
