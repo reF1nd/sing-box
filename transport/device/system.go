@@ -29,6 +29,7 @@ type systemDevice struct {
 	baseDevice
 	stateAccess   sync.RWMutex
 	options       Options
+	reservedName  string
 	dialer        N.Dialer
 	device        tun.Tun
 	ports         *kernelports.Pool
@@ -72,13 +73,14 @@ func (d *systemDevice) startLocked() error {
 		return nil
 	}
 	tunOptions := d.buildTunOptions()
-	tunInterface, err := OpenTun(&tunOptions, d.options.NamePrefix, d.interfaceName)
+	tunInterface, newReservedName, err := openTunWithReservation(&tunOptions, d.options.NamePrefix, d.interfaceName, d.options.Name == "")
 	if err != nil {
 		return err
 	}
 	err = tunOptions.InterfaceFinder.Update()
 	if err != nil {
 		tunInterface.Close()
+		ReleaseAutoInterfaceName(newReservedName)
 		return E.Cause(err, "update network interfaces")
 	}
 	interfaceDialer, err := dialer.NewDefault(d.options.Context, option.DialerOptions{
@@ -89,12 +91,20 @@ func (d *systemDevice) startLocked() error {
 	})
 	if err != nil {
 		tunInterface.Close()
+		ReleaseAutoInterfaceName(newReservedName)
 		return err
 	}
 	err = tunInterface.Start()
 	if err != nil {
 		tunInterface.Close()
+		ReleaseAutoInterfaceName(newReservedName)
 		return err
+	}
+	if newReservedName != "" {
+		if d.reservedName != "" && d.reservedName != newReservedName {
+			ReleaseAutoInterfaceName(d.reservedName)
+		}
+		d.reservedName = newReservedName
 	}
 	d.device = tunInterface
 	d.dialer = interfaceDialer
@@ -453,6 +463,10 @@ func (d *systemDevice) Close() error {
 	if d.ports != nil {
 		err = E.Errors(err, d.ports.Close())
 		d.ports = nil
+	}
+	if d.reservedName != "" {
+		ReleaseAutoInterfaceName(d.reservedName)
+		d.reservedName = ""
 	}
 	return err
 }
