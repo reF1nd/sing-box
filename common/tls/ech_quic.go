@@ -37,6 +37,14 @@ func (s *ECHClientConfig) DialEarly(ctx context.Context, conn net.Conn, config *
 	return qtls.DialTransport(ctx, quic.WrapConnected(conn), conn.RemoteAddr(), tlsConfig, config, codec, true)
 }
 
+func (s *ECHClientConfig) DialWithOptions(ctx context.Context, conn net.Conn, config *quic.Config, codec quic.PacketCodec, options qtls.DialOptions) (*quic.Conn, error) {
+	tlsConfig, err := s.fetchSTDConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return qtls.DialTransportWithOptions(ctx, quic.WrapConnected(conn), conn.RemoteAddr(), tlsConfig, config, codec, options)
+}
+
 func (s *ECHClientConfig) CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, quicConfig *quic.Config, codec quic.PacketCodec) http.RoundTripper {
 	packetConn := quic.WrapConnected(conn)
 	return s.createHTTP3Transport(quicConnPtr, quicConfig, func(ctx context.Context, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
@@ -69,4 +77,7 @@ func (s *ECHClientConfig) createHTTP3Transport(quicConnPtr **quic.Conn, quicConf
 	}
 }
 
-var _ qtls.Config = (*ECHClientConfig)(nil)
+var (
+	_ qtls.Config            = (*ECHClientConfig)(nil)
+	_ qtls.DialOptionsConfig = (*ECHClientConfig)(nil)
+)
