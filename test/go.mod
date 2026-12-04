@@ -6,11 +6,11 @@ require github.com/sagernet/sing-box v0.0.0
 
 replace (
 	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.4.0.20261207074328-1ff11bd6689d
-	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261203041602-a552febaf4b9
+	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261204084827-0069fddb164f
 	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261206123019-d77c46804c5b
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
 	github.com/sagernet/sing-box => ../
-	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261206123135-8e64e6f9f235
+	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261206123143-405ebd5fad3b
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261203075542-b932e92962e3
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261206123335-53a891faf494
 	github.com/sagernet/tailscale => github.com/reF1nd/tailscale v1.106.3-sing-box-1.15-mod.1.0.20261204143253-d8e0fd9281c1

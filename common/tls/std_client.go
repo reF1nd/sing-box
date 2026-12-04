@@ -132,10 +132,10 @@ func (c *STDClientConfig) SetECHConfigList(EncryptedClientHelloConfigList []byte
 }
 
 func NewSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions) (Config, error) {
-	return newSTDClient(ctx, logger, serverAddress, options, false, nil, false)
+	return newSTDClient(ctx, logger, serverAddress, options, false, nil, false, nil)
 }
 
-func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool) (Config, error) {
+func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool, clientCertificateProvider func() (*tls.Certificate, error)) (Config, error) {
 	certificatePin, err := parseCertificatePinSHA256(options)
 	if err != nil {
 		return nil, err
@@ -242,7 +242,14 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		}
 		clientKey = content
 	}
-	if len(clientCertificate) > 0 && len(clientKey) > 0 {
+	if clientCertificateProvider != nil {
+		if len(clientCertificate) > 0 || len(clientKey) > 0 {
+			return nil, E.New("dynamic client certificate conflicts with static client certificate or client key")
+		}
+		tlsConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return clientCertificateProvider()
+		}
+	} else if len(clientCertificate) > 0 && len(clientKey) > 0 {
 		keyPair, err := tls.X509KeyPair(clientCertificate, clientKey)
 		if err != nil {
 			return nil, E.Cause(err, "parse client x509 key pair")
