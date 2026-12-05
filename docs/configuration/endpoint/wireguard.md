@@ -155,3 +155,38 @@ When not set, the default DNS is used.
 ### Dial Fields
 
 See [Dial Fields](/configuration/shared/dial/) for details.
+
+### Generating a Cloudflare WARP WireGuard configuration
+
+You can register a Cloudflare WARP device and print a ready-to-use `wireguard` endpoint JSON snippet via CLI (explicitly setting `mtu: 1280`, default peer port `2408`, `allowed_ips: ["0.0.0.0/0", "::/0"]`, and decoding `reserved` bytes from `client_id` when provided):
+
+```bash
+sing-box generate warp-wireguard --accept-tos
+```
+
+For IPv6 outer endpoint (`-6`/`--ipv6`), WARP+ license (`--license <key>`), or Cloudflare Zero Trust (`--jwt <token>`, mutually exclusive with `--license`):
+
+```bash
+sing-box generate warp-wireguard -6 --accept-tos
+sing-box generate warp-wireguard --license <warp-plus-license> --accept-tos
+sing-box generate warp-wireguard --jwt <team-jwt> --name MyDevice --accept-tos
+```
+
+By default, the command is completely stateless and writes no credential files to disk. Pass `--account-file <path>` (saved with `0600` permissions on Unix and an owner-only protected DACL on Windows) to reuse an existing device for config refresh, WARP+ license binding, key rotation (`--re-enroll`), or device deletion (`--delete`):
+
+```bash
+# Initial registration with persisted account credentials
+sing-box generate warp-wireguard --account-file warp.json --accept-tos
+
+# Reuse the saved device to switch outer endpoint family, bind WARP+, or rename
+sing-box generate warp-wireguard --account-file warp.json -6
+sing-box generate warp-wireguard --account-file warp.json --license <warp-plus-license> --name MyDevice
+
+# Rotate the WireGuard device key
+sing-box generate warp-wireguard --account-file warp.json --re-enroll
+
+# Delete the device from Cloudflare and remove the local account file
+sing-box generate warp-wireguard --account-file warp.json --delete
+```
+
+`stdout` contains the endpoint private key and `--account-file` additionally contains the Cloudflare management bearer token—keep both confidential. When Cloudflare assigns only IPv4 or only IPv6 local addresses, `allowed_ips` still includes both `0.0.0.0/0` and `::/0`; dialing the unassigned address family on the userspace stack will report a missing local address.
