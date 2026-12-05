@@ -157,3 +157,38 @@ WireGuard worker 数量。
 ### 拨号字段
 
 参阅 [拨号字段](/zh/configuration/shared/dial/)。
+
+### 生成 Cloudflare WARP WireGuard 配置
+
+可通过 CLI 注册 Cloudflare WARP 设备并直接输出可粘贴进 `endpoints` 的 `wireguard` JSON 片段（显式设置 `mtu: 1280`、默认对端端口 `2408`、`allowed_ips: ["0.0.0.0/0", "::/0"]`，并在接口返回 `client_id` 时解码写入 `reserved`）：
+
+```bash
+sing-box generate warp-wireguard --accept-tos
+```
+
+支持 IPv6 外层端点（`-6`/`--ipv6`）、绑定 WARP+ 许可证（`--license <key>`）或 Cloudflare Zero Trust（`--jwt <token>`，与 `--license` 互斥）：
+
+```bash
+sing-box generate warp-wireguard -6 --accept-tos
+sing-box generate warp-wireguard --license <warp-plus-license> --accept-tos
+sing-box generate warp-wireguard --jwt <team-jwt> --name MyDevice --accept-tos
+```
+
+默认完全无状态、不落盘凭据。传入 `--account-file <path>`（Unix 上自动以 `0600` 权限保存，Windows 上使用仅限当前用户的受保护 DACL）可复用已有设备刷新配置、换绑 WARP+、轮换密钥（`--re-enroll`）或注销云端设备（`--delete`）：
+
+```bash
+# 首次注册并保存凭据
+sing-box generate warp-wireguard --account-file warp.json --accept-tos
+
+# 复用已有设备切换外层地址族、绑定 WARP+ 许可证或修改设备名
+sing-box generate warp-wireguard --account-file warp.json -6
+sing-box generate warp-wireguard --account-file warp.json --license <warp-plus-license> --name MyDevice
+
+# 轮换 WireGuard 设备密钥
+sing-box generate warp-wireguard --account-file warp.json --re-enroll
+
+# 从 Cloudflare 注销该设备并删除本地账号文件
+sing-box generate warp-wireguard --account-file warp.json --delete
+```
+
+`stdout` 包含端点私钥，`--account-file` 额外保存了 Cloudflare 管理 `token`，均须妥善保管。当接口仅分配单栈内网地址时，`allowed_ips` 仍固定包含 `0.0.0.0/0` 与 `::/0`，用户态网络栈拨号未分配地址族时会返回缺少本地地址错误。
