@@ -26,9 +26,6 @@ const defaultExternalUIDownloadURL = "https://github.com/MetaCubeX/Yacd-meta/arc
 func (s *Server) checkAndDownloadExternalUI(ctx context.Context, update bool) error {
 	s.updateAccess.Lock()
 	defer s.updateAccess.Unlock()
-	if err := s.ctx.Err(); err != nil {
-		return err
-	}
 	if ctx == nil {
 		ctx = s.ctx
 	}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ type DNSTransport struct {
 	acceptDefaultResolvers bool
 	acceptSearchDomain     bool
 	outboundManager        adapter.OutboundManager
+	endpoint               *ClientEndpoint
 	dialer                 N.Dialer
 	updateAccess           sync.Mutex
 	access                 sync.RWMutex
@@ -81,6 +83,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if !isOpenVPN {
 		return E.New("endpoint is not an OpenVPN client: ", t.endpointTag)
 	}
+	t.endpoint = endpoint
 	t.dialer = endpoint
 	scope.Add(func() error {
 		t.updateAccess.Lock()
@@ -111,11 +114,12 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	return nil
 }
 
-func (t *DNSTransport) onReconfiguration(configuration ovpntransport.Configuration) {
+func (t *DNSTransport) onReconfiguration(configuration ovpntransport.Configuration) error {
 	err := t.updateResolvers(configuration)
 	if err != nil && !E.IsClosed(err) {
 		t.logger.Error(E.Cause(err, "update DNS resolvers"))
 	}
+	return err
 }
 
 func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration) error {
@@ -339,6 +343,24 @@ func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 }
 
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	if len(message.Question) != 1 {
+		callback(nil, os.ErrInvalid)
+		return
+	}
+	if t.endpoint != nil && (!t.endpoint.readyForDNS() || !t.endpoint.client.Ready()) {
+		go func() {
+			if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
+				callback(nil, err)
+				return
+			}
+			t.exchangeReadyAsync(ctx, message, callback)
+		}()
+		return
+	}
+	t.exchangeReadyAsync(ctx, message, callback)
+}
+
+func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	var searchDomains []string
 	if t.acceptSearchDomain {
 		searchDomains = t.SearchDomains()

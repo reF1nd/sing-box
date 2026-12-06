@@ -8,6 +8,7 @@ import (
 	"net/netip"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
@@ -130,7 +131,7 @@ func (i *TailcatInbound) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		return err
 	}
 	i.server = server
-	err = server.Start(scope.Context())
+	err = server.Start(endpoint.ContextWithStartupDial(scope.Context()))
 	if err != nil {
 		return err
 	}

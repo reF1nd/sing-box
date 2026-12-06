@@ -6,12 +6,14 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/oomkiller"
@@ -39,6 +42,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
+	"github.com/sagernet/sing/service/pause"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -81,6 +85,12 @@ type Endpoint struct {
 	deviceOptions        device.Options
 	device               device.Device
 	started              atomic.Bool
+	startup              *endpoint.StartupCoordinator
+	startupGraph         *endpoint.StartupGraph
+	testStartClient      func(*adapter.Scope) error
+	readyAccess          sync.Mutex
+	readyUpdated         chan struct{}
+	cycleError           error
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NetBirdEndpointOptions) (adapter.Endpoint, error) {
@@ -211,6 +221,9 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		onDemand:             options.OnDemand,
 		exitNode:             options.ExitNode,
 		client:               client,
+		startup:              endpoint.NewStartupCoordinator(tag),
+		startupGraph:         endpoint.StartupGraphFromContext(ctx),
+		readyUpdated:         make(chan struct{}),
 	}
 	netbirdEndpoint.deviceOptions = newDeviceOptions(ctx, logger, netbirdEndpoint, client, networkManager, options, mtu)
 	return netbirdEndpoint, nil
@@ -311,10 +324,48 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return nil
 		})
 		e.device = tunnelDevice
+		e.startup.Initialize(scope, e.logger, false, func() {
+			e.readyAccess.Lock()
+			e.started.Store(false)
+			e.notifyReadyUpdatedLocked()
+			e.readyAccess.Unlock()
+		})
+	case adapter.StartStateStart:
+		e.startup.MarkPrepared()
 	case adapter.StartStatePostStart:
-		return e.start(scope)
+		if err := e.ensureStarted(scope.Context()); err != nil {
+			return err
+		}
+		e.startup.EnableInbound()
 	}
 	return nil
+}
+
+func (e *Endpoint) isStarted() bool {
+	return e.started.Load() && (e.startup == nil || !e.startup.Closed())
+}
+
+func (e *Endpoint) isInboundReady() bool {
+	return e.startup == nil || e.startup.InboundReady()
+}
+
+func (e *Endpoint) ensureStarted(ctx context.Context) error {
+	if e.startup == nil {
+		if !e.started.Load() {
+			return netbird.ErrNotReady
+		}
+		return nil
+	}
+	if err := endpoint.CheckDirectSelf(ctx, e.startup.Node()); err != nil {
+		return err
+	}
+	return e.startup.EnsureStarted(ctx, e.startupGraph, func(scope *adapter.Scope) error {
+		startFn := e.start
+		if e.testStartClient != nil {
+			startFn = e.testStartClient
+		}
+		return startFn(scope)
+	})
 }
 
 func (e *Endpoint) start(scope *adapter.Scope) error {
@@ -333,7 +384,7 @@ func (e *Endpoint) start(scope *adapter.Scope) error {
 	if e.onDemand {
 		e.SetKeepIdleConnections(false)
 	}
-	err = e.client.Start(e.ctx, netbird.StartOptions{
+	err = e.client.Start(scope.Context(), netbird.StartOptions{
 		Environment:      environment,
 		PeerDialer:       e.device,
 		InboundHeadroom:  tun.MaxReturnHeadroom,
@@ -348,12 +399,99 @@ func (e *Endpoint) start(scope *adapter.Scope) error {
 		return err
 	}
 	scope.Add(e.client.Close)
-	e.started.Store(true)
+	var watchGroup sync.WaitGroup
 	scope.Add(func() error {
+		watchGroup.Wait()
+		return nil
+	})
+	watchGroup.Go(func() {
+		e.watchReady(scope.Context())
+	})
+	if scope.Context().Err() != nil {
+		return scope.Context().Err()
+	}
+	e.readyAccess.Lock()
+	if e.startup != nil && e.startup.Closed() {
+		e.readyAccess.Unlock()
+		return net.ErrClosed
+	}
+	e.started.Store(true)
+	e.notifyReadyUpdatedLocked()
+	e.readyAccess.Unlock()
+	scope.Add(func() error {
+		e.readyAccess.Lock()
 		e.started.Store(false)
+		e.notifyReadyUpdatedLocked()
+		e.readyAccess.Unlock()
 		return nil
 	})
 	return nil
+}
+
+func (e *Endpoint) watchReady(ctx context.Context) {
+	for {
+		snapshot := e.client.Snapshot()
+		if snapshot.Online {
+			e.setCycleError(nil)
+			if e.startup != nil {
+				e.startup.MarkReady()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-snapshot.Changed:
+		}
+	}
+}
+
+func (e *Endpoint) notifyReadyUpdatedLocked() {
+	if e.readyUpdated != nil {
+		close(e.readyUpdated)
+		e.readyUpdated = make(chan struct{})
+	}
+}
+
+func (e *Endpoint) notifyReadyUpdated() {
+	e.readyAccess.Lock()
+	e.notifyReadyUpdatedLocked()
+	e.readyAccess.Unlock()
+}
+
+func (e *Endpoint) setCycleError(err error) {
+	e.readyAccess.Lock()
+	e.cycleError = err
+	e.notifyReadyUpdatedLocked()
+	e.readyAccess.Unlock()
+}
+
+func (e *Endpoint) isDevicePaused() bool {
+	pauseManager := service.FromContext[pause.Manager](e.ctx)
+	return pauseManager != nil && pauseManager.IsDevicePaused()
+}
+
+func (e *Endpoint) pendingAuthError(ctx context.Context, snapshot *netbird.Snapshot) error {
+	if snapshot == nil || snapshot.Online || snapshot.Challenge == nil {
+		return nil
+	}
+	if e.startup != nil && (!e.startup.InboundReady() || endpoint.IsStartupDialFromContext(ctx)) {
+		if snapshot.Challenge.LocalURL != "" {
+			return E.Extend(endpoint.ErrInteractiveAuthRequired, "netbird endpoint[", e.Tag(), "]: ", snapshot.Challenge.LocalURL)
+		}
+		if snapshot.Challenge.DeviceCode != nil && snapshot.Challenge.DeviceCode.URL != "" {
+			return E.Extend(endpoint.ErrInteractiveAuthRequired, "netbird endpoint[", e.Tag(), "]: ", snapshot.Challenge.DeviceCode.URL)
+		}
+		return E.Extend(endpoint.ErrInteractiveAuthRequired, "netbird endpoint[", e.Tag(), "] requires login")
+	}
+	return endpoint.ErrLoginRequired
+}
+
+func (e *Endpoint) isReadyForDNS() bool {
+	if !e.isStarted() {
+		return false
+	}
+	snapshot := e.client.Snapshot()
+	return !snapshot.Suspended && snapshot.Online && snapshot.DNS != nil
 }
 
 func (e *Endpoint) configure(config netbird.InterfaceConfig) error {
@@ -365,11 +503,18 @@ func (e *Endpoint) configure(config netbird.InterfaceConfig) error {
 }
 
 func (e *Endpoint) exchangePeerDNS(ctx context.Context, query *mDNS.Msg) (*mDNS.Msg, error) {
+	if !e.isInboundReady() {
+		return dns.FixedResponseStatus(query, mDNS.RcodeRefused), nil
+	}
 	return e.dnsRouter.Exchange(ctx, query, adapter.DNSQueryOptions{})
 }
 
 func (e *Endpoint) lookup(ctx context.Context, domain string) ([]netip.Addr, error) {
-	return e.dnsRouter.Lookup(ctx, domain, e.innerDNSQueryOptions)
+	lookupCtx := ctx
+	if e.startup != nil && endpoint.StartupOwnerFromContext(ctx) == nil && (e.client == nil || !e.client.Snapshot().Online) {
+		lookupCtx = endpoint.ContextWithStartupOwner(ctx, e.startup.Node())
+	}
+	return e.dnsRouter.Lookup(lookupCtx, domain, e.innerDNSQueryOptions)
 }
 
 func (e *Endpoint) MultiplexEnabled() bool {
@@ -377,7 +522,7 @@ func (e *Endpoint) MultiplexEnabled() bool {
 }
 
 func (e *Endpoint) InterfaceUpdated(ctx context.Context) {
-	if !e.started.Load() {
+	if !e.isStarted() {
 		return
 	}
 	e.client.Reconnect()
@@ -389,36 +534,93 @@ func (e *Endpoint) OnDemand() bool {
 
 func (e *Endpoint) SetKeepIdleConnections(keep bool) {
 	e.client.SetSuspended(!keep)
+	e.notifyReadyUpdated()
 }
 
 func (e *Endpoint) prepareDial(ctx context.Context) error {
-	if !e.started.Load() {
+	return e.waitReadyMode(ctx, false)
+}
+
+func (e *Endpoint) waitReadyForDNS(ctx context.Context) error {
+	return e.waitReadyMode(ctx, true)
+}
+
+func (e *Endpoint) waitReadyMode(ctx context.Context, requireDNS bool) error {
+	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+	defer cancel()
+	if err := e.ensureStarted(waitCtx); err != nil {
+		return err
+	}
+	snapshot := e.client.Snapshot()
+	if snapshot.Suspended {
+		if e.onDemand && !e.isDevicePaused() && e.startup != nil {
+			e.client.SetSuspended(false)
+			snapshot = e.client.Snapshot()
+		} else {
+			return endpoint.ErrSuspended
+		}
+	}
+	if snapshot.Online && (!requireDNS || snapshot.DNS != nil) {
+		if e.startup != nil {
+			e.startup.MarkReady()
+		}
+		return nil
+	}
+	if snapshot.Error != nil {
+		return snapshot.Error
+	}
+	if authErr := e.pendingAuthError(ctx, snapshot); authErr != nil {
+		return authErr
+	}
+	if !e.onDemand && (e.startup == nil || e.startup.EverReady()) {
 		return netbird.ErrNotReady
 	}
-	var timeout <-chan time.Time
+	releaseWait, err := e.startupGraph.BeginWait(ctx, e.startup.Node())
+	if err != nil {
+		return err
+	}
+	defer releaseWait()
+
+	startupDial := e.startup == nil || !e.startup.InboundReady() || endpoint.IsStartupDialFromContext(ctx)
 	for {
-		snapshot := e.client.Snapshot()
-		switch {
-		case snapshot.Suspended:
-			return endpoint.ErrSuspended
-		case snapshot.Online:
+		snapshot = e.client.Snapshot()
+		e.readyAccess.Lock()
+		readyUpdated := e.readyUpdated
+		cycleError := e.cycleError
+		e.readyAccess.Unlock()
+		if !e.isStarted() {
+			return net.ErrClosed
+		}
+		if cycleError != nil && (startupDial || !errors.Is(cycleError, endpoint.ErrInteractiveAuthRequired)) {
+			return cycleError
+		}
+		if snapshot.Suspended {
+			if e.isDevicePaused() || !e.onDemand {
+				return endpoint.ErrSuspended
+			}
+			e.client.SetSuspended(false)
+			continue
+		}
+		if snapshot.Online && (!requireDNS || snapshot.DNS != nil) {
+			if e.startup != nil {
+				e.startup.MarkReady()
+			}
 			return nil
-		case snapshot.Error != nil:
+		}
+		if snapshot.Error != nil {
 			return snapshot.Error
-		case snapshot.Challenge != nil:
-			return endpoint.ErrLoginRequired
-		case !e.onDemand:
+		}
+		if authErr := e.pendingAuthError(ctx, snapshot); authErr != nil {
+			return authErr
+		}
+		if !e.onDemand && e.startup != nil && e.startup.EverReady() {
 			return netbird.ErrNotReady
 		}
-		if timeout == nil {
-			timeout = time.After(C.TCPTimeout)
-		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timeout:
-			return context.DeadlineExceeded
+		case <-waitCtx.Done():
+			return waitCtx.Err()
 		case <-snapshot.Changed:
+		case <-readyUpdated:
 		}
 	}
 }
@@ -519,6 +721,9 @@ func matchNetBirdPreferredDomain(snapshot preferredDomainSnapshot, metadata *ada
 }
 
 func (e *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
+	if !e.isStarted() {
+		return false
+	}
 	return e.client.PreferredAddress(address)
 }
 
@@ -568,7 +773,7 @@ func (e *Endpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (e *Endpoint) WritePackets(packets [][]byte) error {
-	if !e.started.Load() || e.client.Snapshot().Suspended {
+	if !e.isStarted() || e.client.Snapshot().Suspended {
 		return netbird.ErrNotReady
 	}
 	e.client.WritePackets(packets)
@@ -576,6 +781,9 @@ func (e *Endpoint) WritePackets(packets [][]byte) error {
 }
 
 func (e *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if !e.isInboundReady() {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	if e.isStackFlow(network, source, destination) {
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
@@ -589,6 +797,9 @@ func (e *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination n
 }
 
 func (e *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if !e.isInboundReady() {
+		return
+	}
 	ctx := log.ContextWithNewID(e.ctx)
 	metadata := e.inboundMetadata(source, destination)
 	metadata.Network = N.NetworkUDP
@@ -598,6 +809,10 @@ func (e *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination 
 }
 
 func (e *Endpoint) NewConnectionEx(_ context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !e.isInboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("NetBird inbound is not ready yet"))
+		return
+	}
 	ctx := log.ContextWithNewID(e.ctx)
 	metadata := e.inboundMetadata(source, destination)
 	if e.isDNSForwarder(destination.AddrPort()) {
@@ -625,6 +840,10 @@ func (e *Endpoint) NewConnectionEx(_ context.Context, conn net.Conn, source M.So
 }
 
 func (e *Endpoint) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !e.isInboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("NetBird inbound is not ready yet"))
+		return
+	}
 	ctx := log.ContextWithNewID(e.ctx)
 	metadata := e.inboundMetadata(source, destination)
 	if e.isDNSForwarder(destination.AddrPort()) {

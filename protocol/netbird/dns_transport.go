@@ -119,6 +119,20 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
+	if t.endpoint != nil && !t.endpoint.isReadyForDNS() {
+		go func() {
+			if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
+				callback(nil, err)
+				return
+			}
+			t.exchangeReadyAsync(ctx, message, callback)
+		}()
+		return
+	}
+	t.exchangeReadyAsync(ctx, message, callback)
+}
+
+func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	config := t.endpoint.client.Snapshot().DNS
 	if config == nil {
 		callback(nil, netbird.ErrNotReady)

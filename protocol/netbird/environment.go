@@ -5,15 +5,18 @@ package netbird
 import (
 	"context"
 	"crypto/tls"
+	"net"
 	"net/netip"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/process"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-netbird"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/service"
@@ -32,11 +35,11 @@ func (e *Endpoint) newEnvironment() (netbird.Environment, error) {
 		return netbird.Environment{}, err
 	}
 	controlQueryOptions := e.controlDialer.(dialer.ResolveDialer).QueryOptions()
-	controlService := e.newService(&dialer.LoggingDialer{Dialer: e.controlDialer, Logger: e.logger}, controlQueryOptions, e.controlDetour)
+	controlService := e.newService(&dialer.LoggingDialer{Dialer: e.wrapUnderlayDialer(e.controlDialer), Logger: e.logger}, controlQueryOptions, e.controlDetour)
 	var relayService netbird.Service
 	if e.relayDialer == nil {
 		relayDialer := dialer.NewResolveDialer(e.ctx, hostDialer, true, "", controlQueryOptions, 0)
-		relayService = e.newService(relayDialer, controlQueryOptions, "")
+		relayService = e.newService(e.wrapUnderlayDialer(relayDialer), controlQueryOptions, "")
 	} else {
 		relayOptions := *e.relayDialer
 		if relayOptions.DomainResolver == nil || relayOptions.DomainResolver.Server == "" {
@@ -52,7 +55,8 @@ func (e *Endpoint) newEnvironment() (netbird.Environment, error) {
 		if err != nil {
 			return netbird.Environment{}, E.Cause(err, "create relay dialer")
 		}
-		relayService = e.newService(relayDialer, relayDialer.(dialer.ResolveDialer).QueryOptions(), relayOptions.Detour.Tag)
+		relayQueryOptions := relayDialer.(dialer.ResolveDialer).QueryOptions()
+		relayService = e.newService(e.wrapUnderlayDialer(relayDialer), relayQueryOptions, relayOptions.Detour.Tag)
 	}
 	peer, err := e.newPeerEnvironment(hostDialer, controlService.Lookup)
 	if err != nil {
@@ -107,7 +111,7 @@ func (e *Endpoint) newPeerEnvironment(peerDialer *dialer.DefaultDialer, lookup f
 		if err != nil {
 			return netbird.PeerEnvironment{}, err
 		}
-		return netbird.PeerEnvironment{UDPDetour: detour, Lookup: lookup}, nil
+		return netbird.PeerEnvironment{UDPDetour: e.wrapUnderlayDialer(detour), Lookup: lookup}, nil
 	}
 	if options != nil {
 		var err error
@@ -133,6 +137,61 @@ func (e *Endpoint) newPeerEnvironment(peerDialer *dialer.DefaultDialer, lookup f
 
 func (e *Endpoint) newLookup(queryOptions adapter.DNSQueryOptions) func(ctx context.Context, domain string) ([]netip.Addr, error) {
 	return func(ctx context.Context, domain string) ([]netip.Addr, error) {
-		return e.dnsRouter.Lookup(ctx, domain, queryOptions)
+		lookupCtx := ctx
+		if e.startup != nil {
+			lookupCtx = endpoint.ContextWithStartupOwner(ctx, e.startup.Node())
+		}
+		addresses, err := e.dnsRouter.Lookup(lookupCtx, domain, queryOptions)
+		if err != nil {
+			if endpoint.IsStartupFastFailError(err) {
+				e.setCycleError(err)
+			}
+			return nil, err
+		}
+		e.setCycleError(nil)
+		return addresses, nil
 	}
+}
+
+func (e *Endpoint) wrapUnderlayDialer(d N.Dialer) N.Dialer {
+	if d == nil || e.startup == nil {
+		return d
+	}
+	return &netbirdUnderlayDialer{
+		Dialer:   endpoint.WrapUnderlayDialer(d, e.startup.Node()),
+		endpoint: e,
+	}
+}
+
+type netbirdUnderlayDialer struct {
+	N.Dialer
+	endpoint *Endpoint
+}
+
+func (d *netbirdUnderlayDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil {
+		if endpoint.IsStartupFastFailError(err) {
+			d.endpoint.setCycleError(err)
+		}
+		return nil, err
+	}
+	d.endpoint.setCycleError(nil)
+	return conn, nil
+}
+
+func (d *netbirdUnderlayDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	conn, err := d.Dialer.ListenPacket(ctx, destination)
+	if err != nil {
+		if endpoint.IsStartupFastFailError(err) {
+			d.endpoint.setCycleError(err)
+		}
+		return nil, err
+	}
+	d.endpoint.setCycleError(nil)
+	return conn, nil
+}
+
+func (d *netbirdUnderlayDialer) Upstream() any {
+	return d.Dialer
 }
