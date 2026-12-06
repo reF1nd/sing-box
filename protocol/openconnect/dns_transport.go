@@ -2,6 +2,7 @@ package openconnect
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -36,6 +37,7 @@ type DNSTransport struct {
 	acceptDefaultResolvers bool
 	acceptSearchDomain     bool
 	endpointManager        adapter.EndpointManager
+	endpoint               *Endpoint
 	dialer                 N.Dialer
 	access                 sync.RWMutex
 	closed                 bool
@@ -107,6 +109,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 		openConnectEndpoint.dnsTransportAccess.Unlock()
 		return nil
 	})
+	t.endpoint = openConnectEndpoint
 	t.dialer = openConnectEndpoint
 	state := openConnectEndpoint.state.Load()
 	if state.started && state.tunnelConfigured && openConnectEndpoint.client.Ready() {
@@ -116,7 +119,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	return nil
 }
 
-func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Configuration) {
+func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Configuration) error {
 	resolverByAddress := make(map[netip.Addr]adapter.DNSTransport)
 	var serverAddresses []netip.Addr
 	resolverFor := func(address netip.Addr) adapter.DNSTransport {
@@ -209,14 +212,14 @@ func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Co
 		if err != nil {
 			resolverScope.Close()
 			t.logger.Error(E.Cause(err, "start DNS resolver"))
-			return
+			return E.Cause(err, "start DNS resolver")
 		}
 	}
 	t.access.Lock()
 	if t.closed {
 		t.access.Unlock()
 		resolverScope.Close()
-		return
+		return net.ErrClosed
 	}
 	oldResolverScope := t.resolverScope
 	t.routes = routes
@@ -233,6 +236,7 @@ func (t *DNSTransport) updateConfiguration(configuration openconnecttransport.Co
 	} else {
 		t.logger.Info("cleared DNS configuration")
 	}
+	return nil
 }
 
 func (t *DNSTransport) References() ([]string, []string) {
@@ -291,6 +295,20 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
+	if t.endpoint != nil && (!t.endpoint.readyForDNS() || !t.endpoint.client.Ready()) {
+		go func() {
+			if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
+				callback(nil, err)
+				return
+			}
+			t.exchangeReadyAsync(ctx, message, callback)
+		}()
+		return
+	}
+	t.exchangeReadyAsync(ctx, message, callback)
+}
+
+func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	t.access.RLock()
 	searchDomains := append([]string(nil), t.searchDomains...)
 	t.access.RUnlock()

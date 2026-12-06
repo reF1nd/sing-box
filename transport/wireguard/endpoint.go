@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/service/powerreport"
 	"github.com/sagernet/sing-tun"
@@ -20,6 +21,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
@@ -51,6 +53,16 @@ type Endpoint struct {
 	networkPaused  bool
 	pauseAccess    sync.Mutex
 	pauseUpdated   chan struct{}
+	startAccess    sync.Mutex
+	deviceStarted  bool
+	cycleAccess      sync.Mutex
+	cycleErrors      map[device.NoisePublicKey]cycleErrorEntry
+	peerResolved     map[device.NoisePublicKey]bool
+	bindConnected    bool
+	bindStartupError cycleErrorEntry
+	cycleUpdated     chan struct{}
+	resolveCtx     context.Context
+	resolveCancel  context.CancelFunc
 	done           chan struct{}
 	closeOnce      sync.Once
 	closeErr       error
@@ -120,12 +132,18 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 	if options.MTU == 0 {
 		options.MTU = 1408
 	}
+	resolveCtx, resolveCancel := context.WithCancel(options.Context)
 	return &Endpoint{
 		options:        options,
 		peers:          peers,
 		ipcConf:        ipcConf,
 		allowedAddress: allowedAddresses,
 		pauseUpdated:   make(chan struct{}),
+		cycleErrors:    make(map[device.NoisePublicKey]cycleErrorEntry),
+		peerResolved:   make(map[device.NoisePublicKey]bool),
+		cycleUpdated:   make(chan struct{}),
+		resolveCtx:     resolveCtx,
+		resolveCancel:  resolveCancel,
 		done:           make(chan struct{}),
 	}, nil
 }
@@ -161,11 +179,26 @@ func (e *Endpoint) Initialize(memoryPressure func() tun.MemoryPressure) error {
 	return nil
 }
 
-func (e *Endpoint) Start(postStart bool) error {
-	hasDomainPeer := common.Any(e.peers, func(peer peerConfig) bool {
+func (e *Endpoint) HasDomainPeer() bool {
+	return common.Any(e.peers, func(peer peerConfig) bool {
 		return peer.destination.IsDomain()
 	})
-	if postStart != hasDomainPeer {
+}
+
+func (e *Endpoint) Start(postStart bool) error {
+	if postStart != e.HasDomainPeer() {
+		return nil
+	}
+	return e.StartDevice()
+}
+
+func (e *Endpoint) StartDevice() error {
+	e.startAccess.Lock()
+	defer e.startAccess.Unlock()
+	if isDone(e.done) {
+		return net.ErrClosed
+	}
+	if e.deviceStarted {
 		return nil
 	}
 	var bind conn.Bind
@@ -210,7 +243,11 @@ func (e *Endpoint) Start(postStart bool) error {
 				destination = M.SocksaddrFromNetIP(e.peers[0].endpoint)
 			}
 		}
-		clientBind := NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, destination, reserved)
+		bindDialer := &startupErrorDialer{
+			Dialer:   e.options.Dialer,
+			endpoint: e,
+		}
+		clientBind := NewClientBind(e.resolveCtx, e.options.Logger, bindDialer, destination, reserved)
 		e.clientBind.Store(clientBind)
 		bind = clientBind
 	}
@@ -246,9 +283,17 @@ func (e *Endpoint) Start(postStart bool) error {
 			if !found {
 				return nil, nil
 			}
-			addresses, lookupErr := e.options.ResolvePeer(peer.destination.Fqdn)
+			addresses, lookupErr := e.options.ResolvePeer(e.resolveCtx, peer.destination.Fqdn)
 			if lookupErr != nil {
+				if endpoint.IsStartupFastFailError(lookupErr) {
+					e.setPeerCycleError(publicKey, lookupErr)
+				}
 				return nil, lookupErr
+			}
+			if len(addresses) > 0 {
+				e.setPeerResolved(publicKey)
+			} else {
+				e.setPeerCycleError(publicKey, nil)
 			}
 			endpoints := make([]conn.Endpoint, 0, len(addresses))
 			for _, address := range addresses {
@@ -283,13 +328,182 @@ func (e *Endpoint) Start(postStart bool) error {
 		}
 	}
 	e.tunDevice.SetDevice(wgDevice, wgPeers)
+	e.stateAccess.Lock()
+	if isDone(e.done) {
+		e.stateAccess.Unlock()
+		wgDevice.Close()
+		return net.ErrClosed
+	}
 	e.device.Store(wgDevice)
 	e.pause = service.FromContext[pause.Manager](e.options.Context)
 	if e.pause != nil {
 		e.pauseCallback = e.pause.RegisterCallback(e.onPauseUpdated)
 	}
 	e.allowedIPs = wgDevice.AllowedIPs()
+	e.deviceStarted = true
+	if e.suspended.Load() {
+		wgDevice.Down()
+	}
+	e.stateAccess.Unlock()
 	return nil
+}
+
+type cycleErrorEntry struct {
+	err error
+	at  time.Time
+}
+
+func (e *Endpoint) setPeerCycleError(publicKey device.NoisePublicKey, err error) {
+	e.cycleAccess.Lock()
+	if err == nil {
+		delete(e.cycleErrors, publicKey)
+	} else {
+		e.cycleErrors[publicKey] = cycleErrorEntry{err: err, at: time.Now()}
+	}
+	close(e.cycleUpdated)
+	e.cycleUpdated = make(chan struct{})
+	e.cycleAccess.Unlock()
+}
+
+func (e *Endpoint) setPeerResolved(publicKey device.NoisePublicKey) {
+	e.cycleAccess.Lock()
+	e.peerResolved[publicKey] = true
+	delete(e.cycleErrors, publicKey)
+	close(e.cycleUpdated)
+	e.cycleUpdated = make(chan struct{})
+	e.cycleAccess.Unlock()
+}
+
+func (e *Endpoint) setBindStartupError(err error) {
+	e.cycleAccess.Lock()
+	if err == nil {
+		e.bindConnected = true
+		e.bindStartupError = cycleErrorEntry{}
+	} else if !e.bindConnected {
+		e.bindStartupError = cycleErrorEntry{err: err, at: time.Now()}
+	}
+	close(e.cycleUpdated)
+	e.cycleUpdated = make(chan struct{})
+	e.cycleAccess.Unlock()
+}
+
+func (e *Endpoint) CancelPeerResolution() {
+	if e.resolveCancel != nil {
+		e.resolveCancel()
+	}
+	if clientBind := e.clientBind.Load(); clientBind != nil {
+		_ = clientBind.Shutdown()
+	}
+}
+
+type startupErrorDialer struct {
+	N.Dialer
+	endpoint *Endpoint
+}
+
+func (d *startupErrorDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil {
+		if endpoint.IsStartupFastFailError(err) {
+			d.endpoint.setBindStartupError(err)
+		}
+		return nil, err
+	}
+	d.endpoint.setBindStartupError(nil)
+	return conn, nil
+}
+
+func (d *startupErrorDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	conn, err := d.Dialer.ListenPacket(ctx, destination)
+	if err != nil {
+		if endpoint.IsStartupFastFailError(err) {
+			d.endpoint.setBindStartupError(err)
+		}
+		return nil, err
+	}
+	d.endpoint.setBindStartupError(nil)
+	return conn, nil
+}
+
+func (d *startupErrorDialer) Upstream() any {
+	return d.Dialer
+}
+
+func (e *Endpoint) peerCycleError(addr netip.Addr) (error, <-chan struct{}) {
+	var targetPeer *peerConfig
+	if peer := e.Lookup(addr); peer != nil {
+		if wgDevice := e.device.Load(); wgDevice != nil {
+			for i := range e.peers {
+				if !e.peers[i].destination.IsDomain() {
+					continue
+				}
+				if activePeer, loaded := wgDevice.LookupActivePeer(e.peers[i].publicKey); loaded && activePeer == peer {
+					targetPeer = &e.peers[i]
+					break
+				}
+			}
+		}
+	}
+	hasClientBind := e.clientBind.Load() != nil
+	e.cycleAccess.Lock()
+	defer e.cycleAccess.Unlock()
+	if hasClientBind && !e.bindConnected && e.bindStartupError.err != nil && time.Since(e.bindStartupError.at) < device.RekeyTimeout {
+		return e.bindStartupError.err, e.cycleUpdated
+	}
+	if targetPeer != nil && !e.peerResolved[targetPeer.publicKey] {
+		entry := e.cycleErrors[targetPeer.publicKey]
+		// Only treat a recently recorded cycle error (within WireGuard's
+		// handshake retransmit window) as active so a peer that later
+		// recovers via inbound handshake is never permanently blocked.
+		if entry.err != nil && time.Since(entry.at) < device.RekeyTimeout {
+			return entry.err, e.cycleUpdated
+		}
+		return nil, e.cycleUpdated
+	}
+	if hasClientBind && !e.bindConnected {
+		return nil, e.cycleUpdated
+	}
+	return nil, nil
+}
+
+func (e *Endpoint) withCycleWatch(ctx context.Context, addr netip.Addr) (context.Context, func()) {
+	if !e.HasDomainPeer() && e.clientBind.Load() == nil {
+		return ctx, func() {}
+	}
+	err, updated := e.peerCycleError(addr)
+	if updated == nil {
+		return ctx, func() {}
+	}
+	watchCtx, cancel := context.WithCancelCause(ctx)
+	if err != nil {
+		cancel(err)
+		return watchCtx, func() { cancel(nil) }
+	}
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-watchCtx.Done():
+				return
+			case <-updated:
+				cycleErr, next := e.peerCycleError(addr)
+				if cycleErr != nil {
+					cancel(cycleErr)
+					return
+				}
+				if next == nil {
+					return
+				}
+				updated = next
+			}
+		}
+	}()
+	return watchCtx, func() {
+		close(stop)
+		cancel(nil)
+	}
 }
 
 func (e *Endpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -299,7 +513,16 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 	if err := e.ensureDeviceStarted(ctx); err != nil {
 		return nil, err
 	}
-	return e.tunDevice.DialContext(ctx, network, destination)
+	dialCtx, stopWatch := e.withCycleWatch(ctx, destination.Addr)
+	defer stopWatch()
+	conn, err := e.tunDevice.DialContext(dialCtx, network, destination)
+	if err != nil {
+		if cause := context.Cause(dialCtx); endpoint.IsStartupFastFailError(cause) {
+			return nil, cause
+		}
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (e *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -317,6 +540,7 @@ func (e *Endpoint) SetIdle(idle bool) {
 	defer e.stateAccess.Unlock()
 	wgDevice := e.device.Load()
 	if wgDevice == nil {
+		e.suspended.Store(idle)
 		return
 	}
 	if idle {
@@ -325,6 +549,7 @@ func (e *Endpoint) SetIdle(idle bool) {
 		}
 		e.suspended.Store(true)
 		if clientBind := e.clientBind.Load(); clientBind != nil {
+			e.resetBindConnected()
 			_ = clientBind.Close()
 		}
 		wgDevice.Down()
@@ -420,6 +645,9 @@ func (e *Endpoint) notifyPauseUpdated() {
 
 func (e *Endpoint) Close() error {
 	e.closeOnce.Do(func() {
+		if e.resolveCancel != nil {
+			e.resolveCancel()
+		}
 		close(e.done)
 		if clientBind := e.clientBind.Load(); clientBind != nil {
 			_ = clientBind.Shutdown()
@@ -455,6 +683,12 @@ func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
 	return e.allowedIPs.LookupFromPacket(netip.Addr{}, address, nil)
 }
 
+func (e *Endpoint) resetBindConnected() {
+	e.cycleAccess.Lock()
+	e.bindConnected = false
+	e.cycleAccess.Unlock()
+}
+
 func (e *Endpoint) BindUpdate() error {
 	if e.isNetworkPaused() {
 		return nil
@@ -469,6 +703,7 @@ func (e *Endpoint) BindUpdate() error {
 		return nil
 	}
 	if clientBind := e.clientBind.Load(); clientBind != nil {
+		e.resetBindConnected()
 		_ = clientBind.Close()
 	}
 	return wgDevice.BindUpdate()
@@ -493,6 +728,7 @@ func (e *Endpoint) updateNetworkPause() {
 	e.networkPaused = e.isNetworkPaused()
 	if e.networkPaused {
 		if clientBind := e.clientBind.Load(); clientBind != nil {
+			e.resetBindConnected()
 			_ = clientBind.Close()
 		}
 		err = wgDevice.Down()
@@ -505,11 +741,11 @@ func (e *Endpoint) updateNetworkPause() {
 }
 
 type peerConfig struct {
-	destination     M.Socksaddr
-	endpoint        netip.AddrPort
-	publicKey       device.NoisePublicKey
-	preSharedKeyHex string
-	allowedIPs      []netip.Prefix
+	destination         M.Socksaddr
+	endpoint            netip.AddrPort
+	publicKey           device.NoisePublicKey
+	preSharedKeyHex     string
+	allowedIPs          []netip.Prefix
 	keepalive       uint16
 	reserved        [3]uint8
 }
