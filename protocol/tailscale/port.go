@@ -65,7 +65,7 @@ func (t *Endpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (t *Endpoint) WritePackets(packets [][]byte) error {
-	if !t.started.Load() || t.suspended.Load() {
+	if !t.isStarted() || t.suspended.Load() {
 		return tailscale.ErrNotReady
 	}
 	t.client.WritePackets(packets)
@@ -73,6 +73,9 @@ func (t *Endpoint) WritePackets(packets [][]byte) error {
 }
 
 func (t *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if !t.startup.InboundReady() {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	switch t.client.LocalService(flowNetwork(network), source, destination) {
 	case tailscale.LocalServiceNone:
 	case tailscale.LocalServiceReject:
@@ -139,6 +142,9 @@ func (t *Endpoint) closeViaPingPorts() error {
 }
 
 func (t *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if !t.startup.InboundReady() {
+		return
+	}
 	ctx := log.ContextWithNewID(t.ctx)
 	var metadata adapter.InboundContext
 	metadata.Inbound = t.Tag()
@@ -152,6 +158,10 @@ func (t *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination 
 }
 
 func (t *Endpoint) NewConnectionEx(_ context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !t.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("Tailscale inbound is not ready yet"))
+		return
+	}
 	ctx := log.ContextWithNewID(t.ctx)
 	metadata := t.inboundMetadata(source, destination)
 	service := t.client.LocalService(N.NetworkTCP, source.AddrPort(), destination.AddrPort())
@@ -195,6 +205,10 @@ func (t *Endpoint) NewConnectionEx(_ context.Context, conn net.Conn, source M.So
 }
 
 func (t *Endpoint) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !t.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("Tailscale inbound is not ready yet"))
+		return
+	}
 	ctx := log.ContextWithNewID(t.ctx)
 	metadata := t.inboundMetadata(source, destination)
 	if t.client.LocalService(N.NetworkUDP, source.AddrPort(), destination.AddrPort()) == tailscale.LocalServiceDNS {

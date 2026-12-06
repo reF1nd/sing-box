@@ -99,7 +99,11 @@ func authChallengeError(err error) error {
 
 func (c *ClientEndpoint) notifyStatusUpdated() {
 	c.statusAccess.Lock()
-	defer c.statusAccess.Unlock()
+	c.notifyStatusUpdatedLocked()
+	c.statusAccess.Unlock()
+}
+
+func (c *ClientEndpoint) notifyStatusUpdatedLocked() {
 	close(c.statusUpdated)
 	c.statusUpdated = make(chan struct{})
 }
@@ -113,6 +117,9 @@ func (c *ClientEndpoint) watchClient(ctx context.Context) {
 		if challenge != nil && challenge.ID != loggedChallengeID {
 			loggedChallengeID = challenge.ID
 			c.logChallenge(challenge)
+		}
+		if c.ready() && c.client.Ready() {
+			c.startup.MarkReady()
 		}
 		c.notifyStatusUpdated()
 		select {

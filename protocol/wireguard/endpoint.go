@@ -2,9 +2,11 @@ package wireguard
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,11 +44,17 @@ import (
 const (
 	networkPauseGracePeriod = time.Second
 	maxPendingWakePackets   = 64
+	wireGuardCycleErrorTTL  = 5 * time.Second
 )
 
 type pendingWakePacket struct {
 	peer   *wireguard.Peer[struct{}]
 	buffer *buf.Buffer
+}
+
+type wireGuardCycleError struct {
+	err error
+	at  time.Time
 }
 
 var errNetworkPaused = E.New("network is paused")
@@ -94,12 +102,19 @@ type Endpoint struct {
 	active         bool
 	bindAccess           sync.Mutex
 	started              atomic.Bool
+	startup              *endpoint.StartupCoordinator
+	startupGraph         *endpoint.StartupGraph
+	testStartDevice      func(*adapter.Scope) error
 	innerDNSQueryOptions adapter.DNSQueryOptions
 	wakeInFlight         atomic.Bool
 	pendingWakeAccess    sync.Mutex
 	pendingWakeQueue     []pendingWakePacket
 	pendingWakeClosed    bool
 	pendingWakeActive    atomic.Bool
+	cycleAccess          sync.Mutex
+	cycleUpdated         chan struct{}
+	underlayCycleError   wireGuardCycleError
+	peerCycleErrors      map[string]wireGuardCycleError
 	pauseAccess          sync.Mutex
 	pauseUpdated         chan struct{}
 	done                 chan struct{}
@@ -109,6 +124,7 @@ type Endpoint struct {
 
 type peerConfig struct {
 	tag      string
+	peer     *wireguard.Peer[struct{}]
 	stack    *peerStack
 	options  wireguard.PeerOptions
 	address  M.Socksaddr
@@ -130,6 +146,9 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		onDemand:       options.OnDemand,
 		listenPort:     options.ListenPort,
 		workers:        options.Workers,
+		startup:        endpoint.NewStartupCoordinator(tag),
+		startupGraph:   endpoint.StartupGraphFromContext(ctx),
+		cycleUpdated:   make(chan struct{}),
 		pauseUpdated:   make(chan struct{}),
 		done:           make(chan struct{}),
 	}
@@ -207,7 +226,11 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 				netip.PrefixFrom(netip.IPv6Unspecified(), 0),
 			}
 		} else {
-			peer.stack = &peerStack{endpoint: ep}
+			var domain string
+			if peer.address.IsDomain() {
+				domain = peer.address.Fqdn
+			}
+			peer.stack = &peerStack{endpoint: ep, domain: domain}
 		}
 		if len(rawPeer.Reserved) > 0 {
 			if len(rawPeer.Reserved) != 3 {
@@ -325,6 +348,7 @@ func (w *Endpoint) initialize() error {
 		peers[i].Endpoint = w.link.Endpoint(peer.address, peer.reserved)
 	}
 	err = wgDevice.SetPeers(peers, func(index int, peer *wireguard.Peer[struct{}]) {
+		w.peers[index].peer = peer
 		if stack := w.peers[index].stack; stack != nil {
 			stack.peer = peer
 			peer.SetUnmatchedReceiver(stack.writeInbound)
@@ -341,11 +365,22 @@ func (w *Endpoint) newLink(wgDevice *wireguard.Device[struct{}]) *udp.Link[struc
 		Logger:        w.logger,
 		FrontHeadroom: tun.MaxReturnHeadroom,
 		Lookup: func(ctx context.Context, domain string) ([]netip.Addr, error) {
-			return w.dnsRouter.Lookup(ctx, domain, w.outboundDialer.(dialer.ResolveDialer).QueryOptions())
+			addresses, err := w.dnsRouter.Lookup(endpoint.ContextWithStartupOwner(ctx, w.startup.Node()), domain, w.outboundDialer.(dialer.ResolveDialer).QueryOptions())
+			if err != nil {
+				if endpoint.IsStartupFastFailError(err) {
+					w.setPeerCycleError(domain, err)
+				}
+				return nil, err
+			}
+			w.clearPeerCycleError(domain)
+			return addresses, nil
 		},
 	}
 	if w.udpDialer == nil {
-		options.UDPDetour = w.outboundDialer
+		options.UDPDetour = &wireGuardUnderlayDialer{
+			Dialer:   endpoint.WrapUnderlayDialer(w.outboundDialer, w.startup.Node()),
+			endpoint: w,
+		}
 		return udp.NewLink(w.ctx, wgDevice, options, w.listenPort)
 	}
 	options.UDPListener = w.udpDialer
@@ -378,26 +413,262 @@ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		scope.Add(w.device.Close)
 		scope.Add(w.close)
+		w.startup.Initialize(scope, w.logger, false, func() {
+			w.bindAccess.Lock()
+			w.started.Store(false)
+			w.bindAccess.Unlock()
+			w.notifyCycleUpdated()
+		})
 	case adapter.StartStateStart:
+		w.startup.MarkPrepared()
 		if w.system && !w.hasDomainPeer {
-			return w.start(scope)
+			return w.ensureStarted(scope.Context())
 		}
 	case adapter.StartStatePostStart:
-		if !w.system || w.hasDomainPeer {
-			err := w.start(scope)
-			if err != nil {
-				return err
-			}
+		err := w.ensureStarted(scope.Context())
+		if err != nil {
+			return err
+		}
+		w.startup.EnableInbound()
+	}
+	return nil
+}
+
+func (w *Endpoint) isStarted() bool {
+	return w.started.Load() && (w.startup == nil || !w.startup.Closed())
+}
+
+func (w *Endpoint) ensureStarted(ctx context.Context) error {
+	if err := endpoint.CheckDirectSelf(ctx, w.startup.Node()); err != nil {
+		return err
+	}
+	return w.startup.EnsureStarted(ctx, w.startupGraph, func(scope *adapter.Scope) error {
+		startDevice := w.start
+		if w.testStartDevice != nil {
+			startDevice = w.testStartDevice
+		}
+		err := startDevice(scope)
+		if err != nil {
+			return err
+		}
+		if scope.Context().Err() != nil {
+			return scope.Context().Err()
+		}
+		w.bindAccess.Lock()
+		if w.startup.Closed() {
+			w.bindAccess.Unlock()
+			return net.ErrClosed
 		}
 		w.started.Store(true)
+		w.bindAccess.Unlock()
 		scope.Add(func() error {
 			w.bindAccess.Lock()
 			w.started.Store(false)
 			w.bindAccess.Unlock()
 			return nil
 		})
+		return nil
+	})
+}
+
+func (w *Endpoint) beginUnderlayWait(ctx context.Context) (func(), error) {
+	if endpoint.StartupOwnerFromContext(ctx) == nil {
+		return func() {}, nil
+	}
+	return w.startupGraph.BeginWait(ctx, w.startup.Node())
+}
+
+func (w *Endpoint) notifyCycleUpdated() {
+	w.cycleAccess.Lock()
+	if w.cycleUpdated != nil {
+		close(w.cycleUpdated)
+		w.cycleUpdated = make(chan struct{})
+	}
+	w.cycleAccess.Unlock()
+}
+
+func normalizePeerDomain(domain string) string {
+	return strings.TrimSuffix(strings.ToLower(domain), ".")
+}
+
+func (w *Endpoint) setUnderlayCycleError(err error) {
+	w.cycleAccess.Lock()
+	if err == nil {
+		w.underlayCycleError = wireGuardCycleError{}
+	} else {
+		w.underlayCycleError = wireGuardCycleError{err: err, at: time.Now()}
+	}
+	if w.cycleUpdated != nil {
+		close(w.cycleUpdated)
+		w.cycleUpdated = make(chan struct{})
+	}
+	w.cycleAccess.Unlock()
+}
+
+func (w *Endpoint) setPeerCycleError(domain string, err error) {
+	key := normalizePeerDomain(domain)
+	if key == "" {
+		return
+	}
+	w.cycleAccess.Lock()
+	if w.peerCycleErrors == nil {
+		w.peerCycleErrors = make(map[string]wireGuardCycleError)
+	}
+	w.peerCycleErrors[key] = wireGuardCycleError{err: err, at: time.Now()}
+	if w.cycleUpdated != nil {
+		close(w.cycleUpdated)
+		w.cycleUpdated = make(chan struct{})
+	}
+	w.cycleAccess.Unlock()
+}
+
+func (w *Endpoint) clearPeerCycleError(domain string) {
+	key := normalizePeerDomain(domain)
+	if key == "" {
+		return
+	}
+	w.cycleAccess.Lock()
+	if _, loaded := w.peerCycleErrors[key]; loaded {
+		delete(w.peerCycleErrors, key)
+		if w.cycleUpdated != nil {
+			close(w.cycleUpdated)
+			w.cycleUpdated = make(chan struct{})
+		}
+	}
+	w.cycleAccess.Unlock()
+}
+
+func (w *Endpoint) targetPeerDomain(destination M.Socksaddr) string {
+	if !w.legacyRouting {
+		if len(w.peers) > 0 && w.peers[0].address.IsDomain() {
+			return w.peers[0].address.Fqdn
+		}
+		return ""
+	}
+	if destination.IsIP() && w.wgDevice != nil {
+		if target := w.wgDevice.Lookup(destination.Addr); target != nil {
+			for _, peer := range w.peers {
+				if peer.peer == target {
+					if peer.address.IsDomain() {
+						return peer.address.Fqdn
+					}
+					return ""
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (w *Endpoint) applicableCycleError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	startupDial := (w.startup != nil && !w.startup.InboundReady()) || endpoint.IsStartupDialFromContext(ctx)
+	if errors.Is(err, endpoint.ErrInteractiveAuthRequired) && !startupDial {
+		return nil
+	}
+	return err
+}
+
+func (w *Endpoint) activeCycleErrorLocked(ctx context.Context, domain string, now time.Time) error {
+	if w.underlayCycleError.err != nil && now.Sub(w.underlayCycleError.at) < wireGuardCycleErrorTTL {
+		if err := w.applicableCycleError(ctx, w.underlayCycleError.err); err != nil {
+			return err
+		}
+	}
+	if key := normalizePeerDomain(domain); key != "" {
+		if entry, loaded := w.peerCycleErrors[key]; loaded && entry.err != nil && now.Sub(entry.at) < wireGuardCycleErrorTTL {
+			if err := w.applicableCycleError(ctx, entry.err); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+func (w *Endpoint) currentCycleErrorForDomain(ctx context.Context, domain string) error {
+	w.cycleAccess.Lock()
+	err := w.activeCycleErrorLocked(ctx, domain, time.Now())
+	w.cycleAccess.Unlock()
+	return err
+}
+
+func (w *Endpoint) withCycleWatchForDomain(ctx context.Context, domain string) (context.Context, func(), error) {
+	if normalizePeerDomain(domain) == "" && w.udpDialer != nil {
+		return ctx, func() {}, nil
+	}
+	if err := w.currentCycleErrorForDomain(ctx, domain); err != nil {
+		return nil, nil, err
+	}
+	watchCtx, cancelWatch := context.WithCancelCause(ctx)
+	stopWatch := make(chan struct{})
+	var watchGroup sync.WaitGroup
+	watchGroup.Go(func() {
+		for {
+			w.cycleAccess.Lock()
+			updated := w.cycleUpdated
+			cycleErr := w.activeCycleErrorLocked(ctx, domain, time.Now())
+			w.cycleAccess.Unlock()
+			if cycleErr != nil {
+				cancelWatch(cycleErr)
+				return
+			}
+			if w.startup != nil && w.startup.Closed() {
+				cancelWatch(net.ErrClosed)
+				return
+			}
+			if updated == nil {
+				return
+			}
+			select {
+			case <-stopWatch:
+				return
+			case <-watchCtx.Done():
+				return
+			case <-updated:
+			}
+		}
+	})
+	cleanup := func() {
+		close(stopWatch)
+		watchGroup.Wait()
+		cancelWatch(nil)
+	}
+	return watchCtx, cleanup, nil
+}
+
+type wireGuardUnderlayDialer struct {
+	N.Dialer
+	endpoint *Endpoint
+}
+
+func (d *wireGuardUnderlayDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil {
+		if endpoint.IsStartupFastFailError(err) {
+			d.endpoint.setUnderlayCycleError(err)
+		}
+		return nil, err
+	}
+	d.endpoint.setUnderlayCycleError(nil)
+	return conn, nil
+}
+
+func (d *wireGuardUnderlayDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	conn, err := d.Dialer.ListenPacket(ctx, destination)
+	if err != nil {
+		if endpoint.IsStartupFastFailError(err) {
+			d.endpoint.setUnderlayCycleError(err)
+		}
+		return nil, err
+	}
+	d.endpoint.setUnderlayCycleError(nil)
+	return conn, nil
+}
+
+func (d *wireGuardUnderlayDialer) Upstream() any {
+	return d.Dialer
 }
 
 func (w *Endpoint) start(scope *adapter.Scope) error {
@@ -450,6 +721,10 @@ func (w *Endpoint) start(scope *adapter.Scope) error {
 	if !w.suspended.Load() && !w.isNetworkPaused() {
 		err = w.link.Start()
 		if err != nil {
+			if w.pauseCallback != nil {
+				w.pause.UnregisterCallback(w.pauseCallback)
+				w.pauseCallback = nil
+			}
 			return err
 		}
 	}
@@ -494,7 +769,7 @@ func (w *Endpoint) MultiplexEnabled() bool {
 }
 
 func (w *Endpoint) InterfaceUpdated(ctx context.Context) {
-	if w.watchBind || !w.started.Load() {
+	if w.watchBind || !w.isStarted() {
 		return
 	}
 	go w.updateBind(ctx)
@@ -704,7 +979,7 @@ func (w *Endpoint) enqueuePendingWakeBuffersForPeer(peer *wireguard.Peer[struct{
 }
 
 func (w *Endpoint) triggerAsyncWake() {
-	if !w.started.Load() {
+	if !w.isStarted() {
 		return
 	}
 	select {
@@ -815,7 +1090,7 @@ func (w *Endpoint) startLink() error {
 func (w *Endpoint) updateBind(ctx context.Context) {
 	w.bindAccess.Lock()
 	defer w.bindAccess.Unlock()
-	if ctx.Err() != nil || !w.started.Load() {
+	if ctx.Err() != nil || !w.isStarted() || w.isNetworkPaused() {
 		return
 	}
 	w.stateAccess.Lock()
@@ -955,6 +1230,9 @@ func (w *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination n
 }
 
 func (w *Endpoint) judgeFlow(system bool, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if w.startup != nil && !w.startup.InboundReady() {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	for _, localPrefix := range w.localAddresses {
 		if destination.Addr() == localPrefix.Addr() {
 			if system {
@@ -967,6 +1245,9 @@ func (w *Endpoint) judgeFlow(system bool, network uint8, source netip.AddrPort, 
 }
 
 func (w *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if w.startup != nil && !w.startup.InboundReady() {
+		return
+	}
 	ctx := log.ContextWithNewID(w.ctx)
 	var metadata adapter.InboundContext
 	metadata.Inbound = w.Tag()
@@ -980,7 +1261,7 @@ func (w *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination 
 }
 
 func (w *Endpoint) WritePackets(packets [][]byte) error {
-	if !w.started.Load() {
+	if !w.isStarted() {
 		return E.New("WireGuard is not ready yet")
 	}
 	if w.shouldQueuePacket() {
@@ -1014,6 +1295,10 @@ func (w *Endpoint) WritePackets(packets [][]byte) error {
 }
 
 func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if w.startup != nil && !w.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("WireGuard inbound is not ready yet"))
+		return
+	}
 	var metadata adapter.InboundContext
 	metadata.Inbound = w.Tag()
 	metadata.InboundType = w.Type()
@@ -1036,6 +1321,10 @@ func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.
 }
 
 func (w *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if w.startup != nil && !w.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("WireGuard inbound is not ready yet"))
+		return
+	}
 	var metadata adapter.InboundContext
 	metadata.Inbound = w.Tag()
 	metadata.InboundType = w.Type()
@@ -1064,8 +1353,8 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkUDP:
 		w.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
-	if !w.started.Load() {
-		return nil, E.New("WireGuard is not ready yet")
+	if err := w.ensureStarted(ctx); err != nil {
+		return nil, err
 	}
 	if err := w.ensureLinkStarted(ctx); err != nil {
 		return nil, err
@@ -1075,17 +1364,55 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 		if err != nil {
 			return nil, err
 		}
-		return N.DialSerial(ctx, w.device, network, destination, destinationAddresses)
+		releaseWait, err := w.beginUnderlayWait(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseWait()
+		var targetDomain string
+		if len(destinationAddresses) > 0 {
+			targetDomain = w.targetPeerDomain(M.SocksaddrFrom(destinationAddresses[0], destination.Port))
+		}
+		watchCtx, cleanupWatch, err := w.withCycleWatchForDomain(ctx, targetDomain)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanupWatch()
+		conn, err := N.DialSerial(watchCtx, w.device, network, destination, destinationAddresses)
+		if err != nil {
+			if cause := context.Cause(watchCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+				return nil, cause
+			}
+			return nil, err
+		}
+		return conn, nil
 	} else if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
 	}
-	return w.device.DialContext(ctx, network, destination)
+	releaseWait, err := w.beginUnderlayWait(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseWait()
+	watchCtx, cleanupWatch, err := w.withCycleWatchForDomain(ctx, w.targetPeerDomain(destination))
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupWatch()
+	conn, err := w.device.DialContext(watchCtx, network, destination)
+	if err != nil {
+		if cause := context.Cause(watchCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+			return nil, cause
+		}
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	w.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-	if !w.started.Load() {
-		return nil, netip.Addr{}, E.New("WireGuard is not ready yet")
+	if err := w.ensureStarted(ctx); err != nil {
+		return nil, netip.Addr{}, err
 	}
 	if err := w.ensureLinkStarted(ctx); err != nil {
 		return nil, netip.Addr{}, err
@@ -1095,12 +1422,32 @@ func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination 
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
+		var targetDomain string
+		if len(destinationAddresses) > 0 {
+			targetDomain = w.targetPeerDomain(M.SocksaddrFrom(destinationAddresses[0], destination.Port))
+		}
+		if err := w.currentCycleErrorForDomain(ctx, targetDomain); err != nil {
+			return nil, netip.Addr{}, err
+		}
+		releaseWait, err := w.beginUnderlayWait(ctx)
+		if err != nil {
+			return nil, netip.Addr{}, err
+		}
+		defer releaseWait()
 		packetConn, destinationAddress, err := N.ListenSerial(ctx, w.device, destination, destinationAddresses)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
 		return iponly.NewPacketConn(w.logger, packetConn), destinationAddress, nil
 	}
+	if err := w.currentCycleErrorForDomain(ctx, w.targetPeerDomain(destination)); err != nil {
+		return nil, netip.Addr{}, err
+	}
+	releaseWait, err := w.beginUnderlayWait(ctx)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	defer releaseWait()
 	packetConn, err := w.device.ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, netip.Addr{}, err
@@ -1127,7 +1474,7 @@ func (w *Endpoint) PreferredDomain(metadata *adapter.InboundContext, domain stri
 }
 
 func (w *Endpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
-	if !w.started.Load() {
+	if !w.isStarted() {
 		return false
 	}
 	return w.wgDevice.Lookup(address) != nil

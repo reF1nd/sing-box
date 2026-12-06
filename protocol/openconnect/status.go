@@ -115,7 +115,11 @@ func authChallengeError(err error) error {
 
 func (e *Endpoint) notifyStatusUpdated() {
 	e.statusAccess.Lock()
-	defer e.statusAccess.Unlock()
+	e.notifyStatusUpdatedLocked()
+	e.statusAccess.Unlock()
+}
+
+func (e *Endpoint) notifyStatusUpdatedLocked() {
 	close(e.statusUpdated)
 	e.statusUpdated = make(chan struct{})
 }
@@ -133,6 +137,9 @@ func (e *Endpoint) watchClient(ctx context.Context) {
 			} else {
 				e.logger.Info("waiting for authentication")
 			}
+		}
+		if e.ready() && e.client.Ready() {
+			e.startup.MarkReady()
 		}
 		e.notifyStatusUpdated()
 		select {

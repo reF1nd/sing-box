@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -81,6 +82,9 @@ type Client struct {
 	current               *clientSession
 	suspended             bool
 	resetting             int
+	started               bool
+	closed                bool
+	everReady             bool
 	lastError             error
 	stateUpdated          chan struct{}
 	loopDone              chan struct{}
@@ -155,16 +159,34 @@ func NewClient(options ClientOptions) (*Client, error) {
 }
 
 func (c *Client) Start() {
+	c.access.Lock()
+	if c.started || c.closed {
+		c.access.Unlock()
+		return
+	}
+	c.started = true
 	c.loopDone = make(chan struct{})
+	c.access.Unlock()
 	go c.loop()
 }
 
 func (c *Client) Close() error {
+	c.access.Lock()
+	c.closed = true
+	loopDone := c.loopDone
+	c.notifyStateLocked()
+	c.access.Unlock()
 	c.cancel()
-	if c.loopDone != nil {
-		<-c.loopDone
+	if loopDone != nil {
+		<-loopDone
 	}
 	return c.httpClient.Close()
+}
+
+func (c *Client) EverReady() bool {
+	c.access.Lock()
+	defer c.access.Unlock()
+	return c.everReady
 }
 
 func (c *Client) notifyStateLocked() {
@@ -304,20 +326,28 @@ func (c *Client) activeSession() *clientSession {
 }
 
 func (c *Client) Ready() bool {
+	ready, _ := c.ReadyState()
+	return ready
+}
+
+func (c *Client) ReadyState() (ready bool, everReady bool) {
 	c.access.Lock()
 	defer c.access.Unlock()
+	everReady = c.everReady
 	current := c.current
 	if current == nil || c.suspended || c.resetting > 0 || current.ctx.Err() != nil {
-		return false
+		return false, everReady
 	}
 	current.access.Lock()
 	defer current.access.Unlock()
-	return current.ready
+	return current.ready, everReady
 }
 
 func (c *Client) WaitReady(ctx context.Context) error {
 	for {
 		c.access.Lock()
+		started := c.started
+		closed := c.closed
 		suspended := c.suspended
 		current := c.current
 		ready := false
@@ -329,11 +359,17 @@ func (c *Client) WaitReady(ctx context.Context) error {
 		lastError := c.lastError
 		stateUpdated := c.stateUpdated
 		c.access.Unlock()
-		if suspended {
-			return E.Cause(context.Canceled, "client suspended")
-		}
 		if ready {
 			return nil
+		}
+		if closed {
+			return net.ErrClosed
+		}
+		if !started {
+			return E.New("endpoint is not ready yet")
+		}
+		if suspended {
+			return E.Cause(context.Canceled, "client suspended")
 		}
 		if current == nil && lastError != nil {
 			return lastError
@@ -515,6 +551,7 @@ func (s *clientSession) updateConfiguration(configuration Configuration) error {
 		s.access.Lock()
 		s.ready = true
 		s.access.Unlock()
+		s.client.everReady = true
 		s.client.lastError = nil
 		s.client.notifyStateLocked()
 	}
