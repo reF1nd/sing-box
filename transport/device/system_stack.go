@@ -2,6 +2,7 @@ package device
 
 import (
 	"net/netip"
+	"sync"
 
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
@@ -14,6 +15,7 @@ var _ Device = (*systemStackDevice)(nil)
 type systemStackDevice struct {
 	*systemDevice
 	stackDevice  *stackDevice
+	startAccess  sync.Mutex
 	stackStarted bool
 }
 
@@ -34,6 +36,8 @@ func (d *systemStackDevice) SetPacketWriter(writer PacketWriter) {
 }
 
 func (d *systemStackDevice) Start() error {
+	d.startAccess.Lock()
+	defer d.startAccess.Unlock()
 	if !d.stackStarted {
 		err := d.stackDevice.Start()
 		if err != nil {

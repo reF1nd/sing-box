@@ -1,17 +1,38 @@
 package option
 
 import (
+	"context"
 	"net/netip"
+	"reflect"
 	"slices"
 
+	"github.com/sagernet/sing-box/schema"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
-type VPNServerUser struct {
+type _VPNServerUser struct {
 	Username string                           `json:"username"`
 	Password string                           `json:"password"`
 	Address  badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+}
+
+type VPNServerUser _VPNServerUser
+
+func (u *VPNServerUser) UnmarshalJSONContext(ctx context.Context, content []byte) error {
+	return json.UnmarshalContextDisallowUnknownFields(ctx, content, (*_VPNServerUser)(u))
+}
+
+func (u VPNServerUser) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("VPNServerUser", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		err := builder.FlattenStruct(node, reflect.TypeFor[_VPNServerUser]())
+		if err != nil {
+			return nil, err
+		}
+		return node, nil
+	})
 }
 
 func BuildVPNAddressPools(users []VPNServerUser, addresses []netip.Prefix) (map[string][]netip.Prefix, error) {
