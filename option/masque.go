@@ -1,6 +1,7 @@
 package option
 
 import (
+	"bytes"
 	"context"
 	"net/netip"
 	"reflect"
@@ -8,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-box/schema"
-	"github.com/sagernet/sing/common/auth"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badjson"
@@ -99,12 +99,30 @@ func (o *MASQUEClientEndpointOptions) Validate() error {
 	if err := o.H3CongestionControl.Validate([]int{o.ResolvedVersion()}, true); err != nil {
 		return err
 	}
+	warpEnabled := o.Warp != nil && o.Warp.Enabled
+	var hasStaticV4, hasStaticV6 bool
 	for _, prefix := range o.Address {
 		if !prefix.IsValid() || prefix.Addr().IsUnspecified() || prefix.Addr().Zone() != "" {
 			return E.New("invalid address: ", prefix)
 		}
+		if !warpEnabled {
+			if prefix.Addr().Is4In6() {
+				return E.New("invalid address: ", prefix)
+			}
+			if prefix.Addr().Is4() {
+				if hasStaticV4 {
+					return E.New("multiple IPv4 addresses are not supported")
+				}
+				hasStaticV4 = true
+			} else {
+				if hasStaticV6 {
+					return E.New("multiple IPv6 addresses are not supported")
+				}
+				hasStaticV6 = true
+			}
+		}
 	}
-	if o.Warp != nil && o.Warp.Enabled {
+	if warpEnabled {
 		version := o.ResolvedVersion()
 		if version != 2 && version != 3 {
 			return E.New("warp only supports HTTP version 2 or 3")
@@ -363,11 +381,56 @@ func describeMASQUEWarp(node *schema.Node) {
 	})
 }
 
+type _MASQUEServerUser struct {
+	Username string                         `json:"username"`
+	Password string                         `json:"password"`
+	Address  badoption.Listable[netip.Addr] `json:"address,omitempty"`
+}
+
+type MASQUEServerUser _MASQUEServerUser
+
+func (u *MASQUEServerUser) UnmarshalJSONContext(ctx context.Context, content []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.UnmarshalContext(ctx, content, &raw); err == nil {
+		for key, addrRaw := range raw {
+			if !strings.EqualFold(key, "address") {
+				continue
+			}
+			trimmed := bytes.TrimSpace(addrRaw)
+			if bytes.Equal(trimmed, []byte("null")) {
+				return E.New("invalid address: null")
+			}
+			if len(trimmed) > 0 && trimmed[0] == '[' {
+				var items []json.RawMessage
+				if err := json.UnmarshalContext(ctx, trimmed, &items); err == nil {
+					for _, item := range items {
+						if bytes.Equal(bytes.TrimSpace(item), []byte("null")) {
+							return E.New("invalid address: null")
+						}
+					}
+				}
+			}
+		}
+	}
+	return json.UnmarshalContextDisallowUnknownFields(ctx, content, (*_MASQUEServerUser)(u))
+}
+
+func (u MASQUEServerUser) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("MASQUEServerUser", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		err := builder.FlattenStruct(node, reflect.TypeFor[_MASQUEServerUser]())
+		if err != nil {
+			return nil, err
+		}
+		return node, nil
+	})
+}
+
 type _MASQUEServerEndpointOptions struct {
 	H3CongestionControl H3CongestionControl `json:"h3_congestion_control,omitempty" enum:"new_reno,cubic,bbr,none"`
 	ListenOptions
 	MASQUEEndpointOptions
-	Users   []auth.User             `json:"users,omitempty"`
+	Users   []MASQUEServerUser      `json:"users,omitempty"`
 	Version badoption.Listable[int] `json:"version,omitempty" enum:"1,2,3"`
 	InboundTLSOptionsContainer
 	Path            string                           `json:"path,omitempty"`

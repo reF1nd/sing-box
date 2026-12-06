@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -413,6 +414,63 @@ func TestClientEndpointStaticStartFailurePropagates(t *testing.T) {
 	require.False(t, ep.state.Load().configured)
 }
 
+func readStaticTestCapsule(r *bufio.Reader) (uint64, []byte, error) {
+	readVarint := func() (uint64, error) {
+		first, err := r.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		prefix := first >> 6
+		val := uint64(first & 0x3f)
+		switch prefix {
+		case 0:
+			return val, nil
+		case 1:
+			b, err := r.ReadByte()
+			return (val << 8) | uint64(b), err
+		case 2:
+			var rest [3]byte
+			if _, err := io.ReadFull(r, rest[:]); err != nil {
+				return 0, err
+			}
+			return (val << 24) | uint64(binary.BigEndian.Uint32(append([]byte{0}, rest[:]...))), nil
+		default:
+			var rest [7]byte
+			if _, err := io.ReadFull(r, rest[:]); err != nil {
+				return 0, err
+			}
+			var buf8 [8]byte
+			buf8[0] = byte(val)
+			copy(buf8[1:], rest[:])
+			return binary.BigEndian.Uint64(buf8[:]), nil
+		}
+	}
+	capsuleType, err := readVarint()
+	if err != nil {
+		return 0, nil, err
+	}
+	capsuleLen, err := readVarint()
+	if err != nil {
+		return 0, nil, err
+	}
+	payload := make([]byte, capsuleLen)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
+	}
+	return capsuleType, payload, nil
+}
+
+func writeStaticTestCapsule(w io.Writer, capsuleType byte, payload []byte) error {
+	if len(payload) >= 64 {
+		return errors.New("test capsule payload too large for single-byte varint")
+	}
+	frame := make([]byte, 0, 2+len(payload))
+	frame = append(frame, capsuleType, byte(len(payload)))
+	frame = append(frame, payload...)
+	_, err := w.Write(frame)
+	return err
+}
+
 func startFakeStaticUpgradeServer(t *testing.T, onUpgrade func(conn net.Conn, reader *bufio.Reader)) netip.AddrPort {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -440,6 +498,13 @@ func startFakeStaticUpgradeServer(t *testing.T, onUpgrade func(conn net.Conn, re
 					onUpgrade(c, reader)
 					return
 				}
+				capsuleType, payload, capErr := readStaticTestCapsule(reader)
+				if capErr != nil || capsuleType != 2 {
+					return
+				}
+				if err := writeStaticTestCapsule(c, 1, payload); err != nil {
+					return
+				}
 				_, _ = io.Copy(io.Discard, reader)
 			}(conn)
 		}
@@ -456,6 +521,13 @@ func TestClientEndpointStaticDeviceColdStartRaces(t *testing.T) {
 			var onUpgrade func(conn net.Conn, reader *bufio.Reader)
 			if order == "concurrent_overlap" {
 				onUpgrade = func(conn net.Conn, reader *bufio.Reader) {
+					capType, payload, err := readStaticTestCapsule(reader)
+					if err != nil || capType != 2 {
+						return
+					}
+					if err := writeStaticTestCapsule(conn, 1, payload); err != nil {
+						return
+					}
 					select {
 					case upgradeSent <- struct{}{}:
 					default:
@@ -615,4 +687,215 @@ func TestClientEndpointStaticDeviceStartFailureSharedAcrossColdStart(t *testing.
 			}
 		})
 	}
+}
+
+func TestClientEndpointStaticNegotiationOnPrestartedDevice(t *testing.T) {
+	v4Prefix := netip.MustParsePrefix("10.80.3.5/24")
+	v6Prefix := netip.MustParsePrefix("fd80::5/64")
+	v4Assign := []byte{1, 4, 10, 80, 3, 5, 32}
+	v6Addr := v6Prefix.Addr().As16()
+	v6Assign := append(append([]byte{2, 6}, v6Addr[:]...), 128)
+	bothAssign := append(slices.Clone(v4Assign), v6Assign...)
+
+	t.Run("partial_confirm_full_confirm_withdraw_and_reconnect", func(t *testing.T) {
+		var sessions atomic.Int32
+		partialSent := make(chan struct{}, 1)
+		confirmBoth := make(chan struct{})
+		withdrawV6 := make(chan struct{})
+		var confirmOnce, withdrawOnce sync.Once
+		t.Cleanup(func() {
+			confirmOnce.Do(func() { close(confirmBoth) })
+			withdrawOnce.Do(func() { close(withdrawV6) })
+		})
+		routeAdvertised := make(chan struct{}, 4)
+		secondSessionConfirmed := make(chan struct{}, 1)
+
+		serverAddr := startFakeStaticUpgradeServer(t, func(conn net.Conn, reader *bufio.Reader) {
+			n := sessions.Add(1)
+			capType, _, err := readStaticTestCapsule(reader)
+			if err != nil || capType != 2 {
+				return
+			}
+			// Continuously drain client capsules in the background so any premature
+			// ROUTE_ADVERTISEMENT sent during partial confirmation is observed immediately.
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				for {
+					ct, _, rErr := readStaticTestCapsule(reader)
+					if rErr != nil {
+						return
+					}
+					if ct == 3 {
+						select {
+						case routeAdvertised <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}()
+			if n == 1 {
+				// Confirm only IPv4 first; dual-stack client must remain unready and not advertise routes.
+				if err := writeStaticTestCapsule(conn, 1, v4Assign); err != nil {
+					return
+				}
+				partialSent <- struct{}{}
+				<-confirmBoth
+				if err := writeStaticTestCapsule(conn, 1, bothAssign); err != nil {
+					return
+				}
+				<-withdrawV6
+				// Withdraw IPv6 by sending an ADDRESS_ASSIGN containing only IPv4.
+				_ = writeStaticTestCapsule(conn, 1, v4Assign)
+				<-readDone
+				return
+			}
+			// Reconnect session: confirm both addresses immediately.
+			if err := writeStaticTestCapsule(conn, 1, bothAssign); err != nil {
+				return
+			}
+			secondSessionConfirmed <- struct{}{}
+			<-readDone
+		})
+
+		ctx := service.ContextWith[adapter.NetworkManager](t.Context(), warpTestNetworkManager{})
+		ctx = service.ContextWithPtr(ctx, endpoint.NewStartupGraph())
+		recLog := newRecordingLogger()
+
+		rawEP, err := NewClientEndpoint(ctx, nil, recLog, "mq-neg", option.MASQUEClientEndpointOptions{
+			ServerOptions: option.ServerOptions{
+				Server:     serverAddr.Addr().String(),
+				ServerPort: serverAddr.Port(),
+			},
+			MASQUEEndpointOptions: option.MASQUEEndpointOptions{
+				System: true,
+			},
+			Version:                1,
+			DisableVersionFallback: true,
+			Address:                []netip.Prefix{v4Prefix, v6Prefix},
+			AdvertiseRoutes:        []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")},
+		})
+		require.NoError(t, err)
+		ep := rawEP.(*ClientEndpoint)
+
+		countingDev := newCountingDevice(ep.deviceOptions.Configuration)
+		scope := adapter.NewScope(ctx, recLog)
+		t.Cleanup(func() { require.NoError(t, scope.Close()) })
+		ep.device = countingDev
+		ep.deviceOptions = nil
+		scope.Add(countingDev.Close)
+		scope.Add(ep.client.Close)
+		ep.startup.Initialize(scope, recLog, true, nil)
+
+		require.NoError(t, ep.Start(adapter.StartStateStart, scope))
+		require.Equal(t, int32(1), countingDev.startCount.Load())
+		require.NoError(t, ep.Start(adapter.StartStatePostStart, scope))
+
+		select {
+		case <-partialSent:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for partial IPv4 ADDRESS_ASSIGN")
+		}
+		time.Sleep(50 * time.Millisecond)
+		require.False(t, ep.client.Ready(), "partial confirmation must not mark session ready")
+		require.False(t, ep.state.Load().configured, "partial confirmation must not publish configuration")
+		p4, p6 := ep.PortAddresses()
+		require.False(t, p4.IsValid())
+		require.False(t, p6.IsValid())
+		select {
+		case <-routeAdvertised:
+			t.Fatal("advertise_routes must not be sent before full confirmation")
+		default:
+		}
+
+		confirmOnce.Do(func() { close(confirmBoth) })
+		require.Eventually(t, func() bool {
+			return ep.client.Ready() && ep.state.Load().configured
+		}, 5*time.Second, 10*time.Millisecond)
+		select {
+		case <-routeAdvertised:
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected advertise_routes after full confirmation")
+		}
+		require.Equal(t, int32(1), countingDev.startCount.Load())
+		require.Equal(t, []netip.Prefix{v4Prefix, v6Prefix}, countingDev.lastConfig().Address, "local prefix lengths must be preserved")
+		p4, p6 = ep.PortAddresses()
+		require.Equal(t, v4Prefix.Addr(), p4)
+		require.Equal(t, v6Prefix.Addr(), p6)
+
+		// Withdraw IPv6 -> session drops and reconnects cleanly without restarting device.
+		withdrawOnce.Do(func() { close(withdrawV6) })
+		select {
+		case <-secondSessionConfirmed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected reconnect after post-ready withdrawal")
+		}
+		require.Eventually(t, func() bool {
+			return ep.client.Ready()
+		}, 5*time.Second, 10*time.Millisecond)
+		require.Equal(t, int32(1), countingDev.startCount.Load(), "reconnect must not restart prestarted device")
+	})
+
+	t.Run("rejection_keeps_prestarted_device_without_publishing_session", func(t *testing.T) {
+		rejected := make(chan struct{}, 2)
+		serverAddr := startFakeStaticUpgradeServer(t, func(conn net.Conn, reader *bufio.Reader) {
+			capType, _, err := readStaticTestCapsule(reader)
+			if err != nil || capType != 2 {
+				return
+			}
+			// RFC 9484 §4.7.2 rejection: 0.0.0.0/32 for requestID 1.
+			_ = writeStaticTestCapsule(conn, 1, []byte{1, 4, 0, 0, 0, 0, 32})
+			select {
+			case rejected <- struct{}{}:
+			default:
+			}
+			_, _ = io.Copy(io.Discard, reader)
+		})
+
+		ctx := service.ContextWith[adapter.NetworkManager](t.Context(), warpTestNetworkManager{})
+		ctx = service.ContextWithPtr(ctx, endpoint.NewStartupGraph())
+		recLog := newRecordingLogger()
+
+		rawEP, err := NewClientEndpoint(ctx, nil, recLog, "mq-rej", option.MASQUEClientEndpointOptions{
+			ServerOptions: option.ServerOptions{
+				Server:     serverAddr.Addr().String(),
+				ServerPort: serverAddr.Port(),
+			},
+			MASQUEEndpointOptions: option.MASQUEEndpointOptions{
+				System: true,
+			},
+			Version:                1,
+			DisableVersionFallback: true,
+			Address:                []netip.Prefix{v4Prefix},
+		})
+		require.NoError(t, err)
+		ep := rawEP.(*ClientEndpoint)
+
+		countingDev := newCountingDevice(ep.deviceOptions.Configuration)
+		scope := adapter.NewScope(ctx, recLog)
+		t.Cleanup(func() { require.NoError(t, scope.Close()) })
+		ep.device = countingDev
+		ep.deviceOptions = nil
+		scope.Add(countingDev.Close)
+		scope.Add(ep.client.Close)
+		ep.startup.Initialize(scope, recLog, true, nil)
+
+		require.NoError(t, ep.Start(adapter.StartStateStart, scope))
+		require.Equal(t, int32(1), countingDev.startCount.Load())
+		require.NoError(t, ep.Start(adapter.StartStatePostStart, scope))
+
+		select {
+		case <-rejected:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server rejection")
+		}
+		time.Sleep(50 * time.Millisecond)
+		require.False(t, ep.client.Ready())
+		require.False(t, ep.state.Load().configured)
+		require.Equal(t, int32(0), countingDev.updateCount.Load())
+		require.Equal(t, int32(1), countingDev.startCount.Load())
+		p4, p6 := ep.PortAddresses()
+		require.False(t, p4.IsValid())
+		require.False(t, p6.IsValid())
+	})
 }

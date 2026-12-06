@@ -4,6 +4,7 @@ package box_test
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -160,6 +161,52 @@ func verifySOCKS5ConnectEcho(t *testing.T, conn net.Conn, echoPort uint16, paylo
 	require.NoError(t, conn.SetDeadline(time.Time{}))
 }
 
+func readTestCapsule(r *bufio.Reader) (uint64, []byte, error) {
+	readVarint := func() (uint64, error) {
+		first, err := r.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		prefix := first >> 6
+		val := uint64(first & 0x3f)
+		switch prefix {
+		case 0:
+			return val, nil
+		case 1:
+			b, err := r.ReadByte()
+			return (val << 8) | uint64(b), err
+		case 2:
+			var rest [3]byte
+			if _, err := io.ReadFull(r, rest[:]); err != nil {
+				return 0, err
+			}
+			return (val << 24) | uint64(binary.BigEndian.Uint32(append([]byte{0}, rest[:]...))), nil
+		default:
+			var rest [7]byte
+			if _, err := io.ReadFull(r, rest[:]); err != nil {
+				return 0, err
+			}
+			var buf8 [8]byte
+			buf8[0] = byte(val)
+			copy(buf8[1:], rest[:])
+			return binary.BigEndian.Uint64(buf8[:]), nil
+		}
+	}
+	capsuleType, err := readVarint()
+	if err != nil {
+		return 0, nil, err
+	}
+	capsuleLen, err := readVarint()
+	if err != nil {
+		return 0, nil, err
+	}
+	payload := make([]byte, capsuleLen)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
+	}
+	return capsuleType, payload, nil
+}
+
 func TestMASQUEStaticSystemInboundBind(t *testing.T) {
 	if !runInIsolatedNetns(t) {
 		return
@@ -210,6 +257,17 @@ func TestMASQUEStaticSystemInboundBind(t *testing.T) {
 				<-releaseUpgrade
 				_, err := io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n\r\n")
 				if err != nil {
+					return
+				}
+				capsuleType, payload, capErr := readTestCapsule(reader)
+				if capErr != nil || capsuleType != 2 || len(payload) >= 64 {
+					return
+				}
+				// Echo the explicit ADDRESS_REQUEST payload back as ADDRESS_ASSIGN (type=1).
+				frame := make([]byte, 0, 2+len(payload))
+				frame = append(frame, 1, byte(len(payload)))
+				frame = append(frame, payload...)
+				if _, err := c.Write(frame); err != nil {
 					return
 				}
 				_, _ = io.Copy(io.Discard, reader)

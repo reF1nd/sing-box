@@ -118,7 +118,17 @@ Required for HTTP/3.
 
 Optional list of static tunnel IP prefixes (for example `10.0.0.2/24` or `172.16.0.2/32`).
 
-When configured, the local tunnel device is initialized and started with these addresses during endpoint startup (allowing local inbounds to bind the address when `system` is `true` before the tunnel connects). Once the tunnel is established, the client uses these addresses directly for tunnel traffic, skips `ADDRESS_REQUEST`, and ignores server `ADDRESS_ASSIGN` and `ADDRESS_REQUEST` capsules.
+When configured, the local tunnel device is initialized and started with these addresses during endpoint startup (allowing local inbounds to bind the address when `system` is `true` before the tunnel connects).
+
+In standard CONNECT-IP mode (`warp.enabled` is `false`, at most one IPv4 and one IPv6 prefix):
+
+- When omitted or empty, the client performs standard wildcard `ADDRESS_REQUEST` negotiation and receives dynamic or server-reserved host addresses (`/32` or `/128`).
+- When configured, the client sends explicit RFC 9484 `ADDRESS_REQUEST` host entries (for example `10.80.1.8/32` while preserving the local interface prefix `10.80.1.8/24`) and waits for the server to confirm every configured address before marking the session ready, forwarding tunnel traffic, or advertising routes.
+- If the server account has a matching `users[].address` reservation, or has no reservation for that family and the requested IP is assignable and currently unoccupied in the server's pool (not reserved for another user), the server adopts the requested IP.
+- If any requested address is rejected, occupied, reserved for another user, out of range, or assigned a different IP (such as by an official server that ignores explicit requests), the client fails without falling back to another IP or downgrading HTTP versions, and retries with reconnect backoff.
+- Configuring only one IP family enables only that family locally even when the server is dual-stack; configuring both IPv4 and IPv6 requires both families to be confirmed.
+
+In Cloudflare WARP mode (`warp.enabled` is `true`), `address` remains purely static: once the WARP tunnel is established, the client uses these addresses for tunnel traffic, skips `ADDRESS_REQUEST`, and ignores server address capsules.
 
 ### advertise_routes
 
