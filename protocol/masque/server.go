@@ -106,11 +106,40 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		h3CongestionControl:  options.H3CongestionControl,
 		localAddresses:       options.Address,
 	}
+	authUsers := make([]auth.User, 0, len(options.Users))
+	usernameCount := make(map[string]int, len(options.Users))
+	var userAddresses map[string][]netip.Addr
+	for _, user := range options.Users {
+		authUsers = append(authUsers, auth.User{
+			Username: user.Username,
+			Password: user.Password,
+		})
+		usernameCount[user.Username]++
+		if len(user.Address) == 0 {
+			continue
+		}
+		if user.Username == "" {
+			return nil, E.New("masque user with reserved address requires a non-empty username")
+		}
+		if userAddresses == nil {
+			userAddresses = make(map[string][]netip.Addr)
+		}
+		if _, exists := userAddresses[user.Username]; exists {
+			return nil, E.New("duplicate username with reserved address: ", user.Username)
+		}
+		userAddresses[user.Username] = slices.Clone(user.Address)
+	}
+	for username := range userAddresses {
+		if usernameCount[username] > 1 {
+			return nil, E.New("duplicate username with reserved address: ", username)
+		}
+	}
 	server, err := masque.NewServer(masque.ServerOptions{
 		Context:         ctx,
 		Logger:          logger,
 		Path:            options.Path,
 		Address:         options.Address,
+		UserAddresses:   userAddresses,
 		AdvertiseRoutes: options.AdvertiseRoutes,
 		Resolve:         serverEndpoint.resolve,
 		Handler:         serverEndpoint,
@@ -120,7 +149,7 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	}
 	serverEndpoint.server = server
 	serverEndpoint.httpServer = http.NewServer(http.ServerOptions{
-		Authenticator: auth.NewAuthenticator(options.Users),
+		Authenticator: auth.NewAuthenticator(authUsers),
 		Logger:        logger,
 		HTTP1:         serveHTTP1,
 		HTTP2:         serveHTTP2,
