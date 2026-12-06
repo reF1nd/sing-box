@@ -2,6 +2,7 @@ package wireguard
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -48,6 +50,7 @@ func (w *Endpoint) DeriveOutbound(parameters json.RawMessage) (adapter.Outbound,
 
 type peerStack struct {
 	endpoint *Endpoint
+	domain   string
 	peer     *wireguard.Peer[struct{}]
 	access   sync.Mutex
 	device   device.Device
@@ -55,13 +58,63 @@ type peerStack struct {
 }
 
 func (s *peerStack) prepare(ctx context.Context) (N.Dialer, error) {
-	if !s.endpoint.started.Load() {
-		return nil, E.New("WireGuard is not ready yet")
+	if err := s.endpoint.ensureStarted(ctx); err != nil {
+		return nil, err
 	}
 	if err := s.endpoint.ensureLinkStarted(ctx); err != nil {
 		return nil, err
 	}
-	return s.load()
+	if err := s.endpoint.currentCycleErrorForDomain(ctx, s.domain); err != nil {
+		return nil, err
+	}
+	stack, err := s.load()
+	if err != nil {
+		return nil, err
+	}
+	return &peerCycleDialer{
+		endpoint: s.endpoint,
+		domain:   s.domain,
+		dialer:   stack,
+	}, nil
+}
+
+type peerCycleDialer struct {
+	endpoint *Endpoint
+	domain   string
+	dialer   N.Dialer
+}
+
+func (d *peerCycleDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	releaseWait, err := d.endpoint.beginUnderlayWait(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseWait()
+	watchCtx, cleanupWatch, err := d.endpoint.withCycleWatchForDomain(ctx, d.domain)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupWatch()
+	conn, err := d.dialer.DialContext(watchCtx, network, destination)
+	if err != nil {
+		if cause := context.Cause(watchCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+			return nil, cause
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (d *peerCycleDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if err := d.endpoint.currentCycleErrorForDomain(ctx, d.domain); err != nil {
+		return nil, err
+	}
+	releaseWait, err := d.endpoint.beginUnderlayWait(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseWait()
+	return d.dialer.ListenPacket(ctx, destination)
 }
 
 func (s *peerStack) load() (device.Device, error) {
