@@ -17,6 +17,9 @@ func (c *ClientEndpoint) VPNStatus() adapter.VPNStatus {
 		status.LastError = clientStatus.LastError.Error()
 	}
 	if clientStatus.Ready {
+		if c.ready() {
+			c.startup.MarkReady()
+		}
 		status.TunnelInfo = &adapter.VPNTunnelInfo{
 			Server:         c.server,
 			Transport:      string(clientStatus.Transport),

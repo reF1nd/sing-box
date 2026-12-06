@@ -21,6 +21,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 
 	mDNS "github.com/miekg/dns"
@@ -125,6 +126,20 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
+	if t.endpoint != nil && !t.endpoint.isReadyForDestination(t.endpoint.client.Snapshot(), M.Socksaddr{}, false) {
+		go func() {
+			if err := t.endpoint.waitReady(ctx, M.Socksaddr{}, false); err != nil {
+				callback(nil, err)
+				return
+			}
+			t.exchangeReadyAsync(ctx, message, callback)
+		}()
+		return
+	}
+	t.exchangeReadyAsync(ctx, message, callback)
+}
+
+func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	config := t.endpoint.client.Snapshot().DNS
 	if t.acceptSearchDomain && mDNS.CountLabel(message.Question[0].Name) == 1 {
 		t.exchangeWithSearchDomains(ctx, config, message, callback)

@@ -5,6 +5,8 @@ package tailscale
 import (
 	"context"
 	"crypto/tls"
+	"net"
+	"net/http"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -14,6 +16,8 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tailscale"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 )
 
@@ -68,14 +72,32 @@ func (p *CertificateProvider) GetCertificate(clientHello *tls.ClientHelloInfo) (
 	if clientHello.ServerName == "" {
 		return nil, E.New("missing SNI server name")
 	}
-	if !p.endpoint.started.Load() {
-		return nil, tailscale.ErrNotReady
-	}
 	ctx, cancel := context.WithTimeout(clientHello.Context(), time.Minute)
 	defer cancel()
-	pair, err := p.endpoint.certificates.Get(ctx, clientHello.ServerName, 0)
+	if err := p.endpoint.waitReady(ctx, M.Socksaddr{}, false); err != nil {
+		return nil, err
+	}
+	certificates := p.endpoint.certificates
+	if certificates == nil {
+		return nil, tailscale.ErrNotReady
+	}
+	pair, err := certificates.Get(ctx, clientHello.ServerName, 0)
 	if err != nil {
 		return nil, err
 	}
 	return &pair.Certificate, nil
+}
+
+func newCertificateHTTPTransport(controlDialer N.Dialer, tlsConfig *tls.Config) *http.Transport {
+	var clonedTLSConfig *tls.Config
+	if tlsConfig != nil {
+		clonedTLSConfig = tlsConfig.Clone()
+	}
+	return &http.Transport{
+		ForceAttemptHTTP2: true,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return controlDialer.DialContext(ctx, network, M.ParseSocksaddr(address))
+		},
+		TLSClientConfig: clonedTLSConfig,
+	}
 }

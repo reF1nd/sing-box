@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -32,11 +33,7 @@ func (t *Endpoint) DeriveOutbound(parameters json.RawMessage) (adapter.Outbound,
 	tag := t.Tag() + "[exit_node=" + options.ExitNode + "]"
 	exitDialer := t.client.NewExitNodeDialer(options.ExitNode)
 	return device.NewPeerOutbound(t.ctx, t, tag, t.innerDNSQueryOptions, func(ctx context.Context) (N.Dialer, error) {
-		if !t.started.Load() {
-			return nil, tailscale.ErrNotReady
-		}
-		err := t.resume(ctx)
-		if err != nil {
+		if err := t.waitReady(ctx, M.Socksaddr{}, false); err != nil {
 			return nil, err
 		}
 		return exitDialer, nil

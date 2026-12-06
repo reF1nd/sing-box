@@ -2,9 +2,11 @@ package sstp
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -39,6 +41,11 @@ type ClientEndpoint struct {
 	client        *sstp.Client
 	server        string
 	onDemand      bool
+	startup       *endpoint.StartupCoordinator
+	startupGraph  *endpoint.StartupGraph
+	statusAccess  sync.Mutex
+	statusUpdated chan struct{}
+	cycleError    error
 	deviceStarted bool
 	configuration common.TypedValue[tunnelConfiguration]
 }
@@ -90,18 +97,24 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	}
 	identity := endpoint.NewAdapterWithDialerOptions(C.TypeSSTPClient, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions)
 	c := &ClientEndpoint{
-		server:   options.Server,
-		onDemand: options.OnDemand,
+		server:        options.Server,
+		onDemand:      options.OnDemand,
+		startup:       endpoint.NewStartupCoordinator(tag),
+		startupGraph:  endpoint.StartupGraphFromContext(ctx),
+		statusUpdated: make(chan struct{}),
 	}
 	c.endpointBase, err = newEndpointBase(ctx, router, logger, identity, c, options.SSTPEndpointOptions, time.Duration(options.UDPTimeout))
 	if err != nil {
 		return nil, err
 	}
 	clientOptions := sstp.ClientOptions{
-		Context:                ctx,
-		Logger:                 logger,
-		Server:                 options.ServerOptions.Build(),
-		Dialer:                 outboundDialer,
+		Context: ctx,
+		Logger:  logger,
+		Server:  options.ServerOptions.Build(),
+		Dialer: &sstpUnderlayDialer{
+			Dialer:   endpoint.WrapUnderlayDialer(outboundDialer, c.startup.Node()),
+			endpoint: c,
+		},
 		TLS:                    tlsConfig,
 		Host:                   options.Host,
 		Username:               options.Username,
@@ -121,6 +134,9 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if err != nil {
 		return nil, err
 	}
+	if options.OnDemand {
+		c.client.Suspend()
+	}
 	c.deviceOptions.MTU = c.client.MTU()
 	return c, nil
 }
@@ -128,18 +144,97 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
-		return c.initializeDevice(scope, c.writePacketBuffers)
-	case adapter.StartStatePostStart:
-		if c.onDemand {
-			c.client.Suspend()
+		err := c.initializeDevice(scope, c.writePacketBuffers)
+		if err != nil {
+			return err
 		}
+		c.startup.Initialize(scope, c.logger, true, c.notifyStatusUpdated)
+	case adapter.StartStatePostStart:
+		if err := c.ensureStarted(scope.Context()); err != nil {
+			return err
+		}
+		c.startup.EnableInbound()
+	}
+	return nil
+}
+
+func (c *ClientEndpoint) ensureStarted(ctx context.Context) error {
+	if err := endpoint.CheckDirectSelf(ctx, c.startup.Node()); err != nil {
+		return err
+	}
+	return c.startup.EnsureStarted(ctx, c.startupGraph, func(scope *adapter.Scope) error {
 		err := c.client.Start()
 		if err != nil {
 			return err
 		}
 		c.startReading(scope, c.client)
+		var watchGroup sync.WaitGroup
+		scope.Add(func() error {
+			watchGroup.Wait()
+			return nil
+		})
+		watchGroup.Go(func() {
+			c.watchInitialReady(scope.Context())
+		})
+		return nil
+	})
+}
+
+func (c *ClientEndpoint) watchInitialReady(ctx context.Context) {
+	for {
+		if c.startup.EverReady() {
+			return
+		}
+		clientUpdated := c.client.StatusUpdated()
+		if c.client.Ready() {
+			c.startup.MarkReady()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-clientUpdated:
+		}
 	}
-	return nil
+}
+
+type sstpUnderlayDialer struct {
+	N.Dialer
+	endpoint *ClientEndpoint
+}
+
+func (d *sstpUnderlayDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil {
+		if endpoint.IsStartupFastFailError(err) {
+			d.endpoint.setCycleError(err)
+		}
+		return nil, err
+	}
+	d.endpoint.setCycleError(nil)
+	return conn, nil
+}
+
+func (d *sstpUnderlayDialer) Upstream() any {
+	return d.Dialer
+}
+
+func (c *ClientEndpoint) notifyStatusUpdated() {
+	c.statusAccess.Lock()
+	c.notifyStatusUpdatedLocked()
+	c.statusAccess.Unlock()
+}
+
+func (c *ClientEndpoint) notifyStatusUpdatedLocked() {
+	close(c.statusUpdated)
+	c.statusUpdated = make(chan struct{})
+}
+
+func (c *ClientEndpoint) setCycleError(err error) {
+	c.statusAccess.Lock()
+	c.cycleError = err
+	c.notifyStatusUpdatedLocked()
+	c.statusAccess.Unlock()
 }
 
 func (c *ClientEndpoint) configureTunnel(configuration sstp.TunnelConfiguration) error {
@@ -205,16 +300,7 @@ func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
 	}
 }
 
-func (c *ClientEndpoint) waitForTunnel(ctx context.Context) error {
-	if c.client.Ready() {
-		return nil
-	}
-	if c.onDemand {
-		c.client.Resume()
-		waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
-		defer cancel()
-		return c.client.WaitReady(waitCtx)
-	}
+func (c *ClientEndpoint) notReadyError() error {
 	status := c.client.Status()
 	if status.TerminalError != nil {
 		return status.TerminalError
@@ -223,6 +309,104 @@ func (c *ClientEndpoint) waitForTunnel(ctx context.Context) error {
 		return E.Cause(status.LastError, "endpoint is not ready yet")
 	}
 	return E.New("endpoint is not ready yet")
+}
+
+func (c *ClientEndpoint) waitForTunnel(ctx context.Context) error {
+	if err := c.ensureStarted(ctx); err != nil {
+		return err
+	}
+	if c.client.Ready() {
+		c.startup.MarkReady()
+		return nil
+	}
+	if !c.onDemand && c.startup.EverReady() {
+		return c.notReadyError()
+	}
+	startupDial := !c.startup.InboundReady() || endpoint.IsStartupDialFromContext(ctx)
+	applicableCycleError := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, endpoint.ErrInteractiveAuthRequired) && !startupDial {
+			return nil
+		}
+		return err
+	}
+	releaseWait, err := c.startupGraph.BeginWait(ctx, c.startup.Node())
+	if err != nil {
+		return err
+	}
+	defer releaseWait()
+	if c.onDemand {
+		c.client.Resume()
+	}
+	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, C.TCPTimeout)
+	defer cancelTimeout()
+	waitCtx, cancelWait := context.WithCancelCause(timeoutCtx)
+	defer cancelWait(nil)
+
+	stopWatch := make(chan struct{})
+	var watchGroup sync.WaitGroup
+	watchGroup.Go(func() {
+		for {
+			clientUpdated := c.client.StatusUpdated()
+			c.statusAccess.Lock()
+			statusUpdated := c.statusUpdated
+			cycleError := c.cycleError
+			c.statusAccess.Unlock()
+			if status := c.client.Status(); status.TerminalError != nil {
+				cancelWait(status.TerminalError)
+				return
+			}
+			if !c.startup.Started() {
+				cancelWait(net.ErrClosed)
+				return
+			}
+			if !c.onDemand && c.startup.EverReady() && !c.client.Ready() {
+				cancelWait(c.notReadyError())
+				return
+			}
+			if cycleErr := applicableCycleError(cycleError); cycleErr != nil && !c.client.Ready() {
+				cancelWait(cycleErr)
+				return
+			}
+			if c.client.Ready() {
+				return
+			}
+			select {
+			case <-stopWatch:
+				return
+			case <-waitCtx.Done():
+				return
+			case <-statusUpdated:
+			case <-clientUpdated:
+			}
+		}
+	})
+	defer func() {
+		close(stopWatch)
+		watchGroup.Wait()
+	}()
+
+	err = c.client.WaitReady(waitCtx)
+	if err == nil {
+		c.startup.MarkReady()
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !c.startup.Started() {
+		return net.ErrClosed
+	}
+	if cause := context.Cause(waitCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return err
+}
+
+func (c *ClientEndpoint) inboundReady() bool {
+	return c.startup.InboundReady()
 }
 
 func (c *ClientEndpoint) inboundContext(source netip.Addr) adapter.InboundContext {

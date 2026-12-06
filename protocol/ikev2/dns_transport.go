@@ -2,7 +2,9 @@ package ikev2
 
 import (
 	"context"
+	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 
@@ -105,14 +107,14 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	return nil
 }
 
-func (t *DNSTransport) updateConfiguration(configuration ikev2.TunnelConfiguration) {
+func (t *DNSTransport) updateConfiguration(configuration ikev2.TunnelConfiguration) error {
 	t.updateAccess.Lock()
 	defer t.updateAccess.Unlock()
 	t.access.RLock()
 	closed := t.closed
 	t.access.RUnlock()
 	if closed {
-		return
+		return net.ErrClosed
 	}
 	resolverScope := adapter.NewScope(t.ctx, t.logger)
 	resolvers := make([]adapter.DNSTransport, 0, len(configuration.DNS))
@@ -125,8 +127,21 @@ func (t *DNSTransport) updateConfiguration(configuration ikev2.TunnelConfigurati
 		)
 		err := resolver.Start(adapter.StartStateStart, resolverScope)
 		if err != nil {
-			t.logger.Error(E.Cause(E.Errors(err, resolverScope.Close()), "start DNS resolver"))
-			return
+			updateErr := E.Cause(E.Errors(err, resolverScope.Close()), "start DNS resolver")
+			t.access.Lock()
+			oldResolverScope := t.resolverScope
+			t.resolvers = nil
+			t.defaultResolvers = nil
+			t.resolverScope = nil
+			t.serverAddresses = nil
+			t.domains = nil
+			t.access.Unlock()
+			var oldCloseErr error
+			if oldResolverScope != nil {
+				oldCloseErr = oldResolverScope.Close()
+			}
+			t.logger.Error(updateErr)
+			return E.Errors(updateErr, oldCloseErr)
 		}
 		resolvers = append(resolvers, resolver)
 	}
@@ -143,10 +158,12 @@ func (t *DNSTransport) updateConfiguration(configuration ikev2.TunnelConfigurati
 	t.serverAddresses = slices.Clone(configuration.DNS)
 	t.domains = domains
 	t.access.Unlock()
+	var closeErr error
 	if oldResolverScope != nil {
-		oldResolverScope.Close()
+		closeErr = oldResolverScope.Close()
 	}
 	t.logger.Info("updated ", len(resolvers), " DNS servers and ", len(domains), " DNS domains")
+	return closeErr
 }
 
 func (t *DNSTransport) References() ([]string, []string) {
@@ -188,6 +205,24 @@ func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 }
 
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	if len(message.Question) != 1 {
+		callback(nil, os.ErrInvalid)
+		return
+	}
+	if t.endpoint != nil && (!t.endpoint.readyForDNS() || !t.endpoint.client.Ready()) {
+		go func() {
+			if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
+				callback(nil, err)
+				return
+			}
+			t.exchangeReadyAsync(ctx, message, callback)
+		}()
+		return
+	}
+	t.exchangeReadyAsync(ctx, message, callback)
+}
+
+func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	var searchDomains []string
 	if t.acceptSearchDomain {
 		searchDomains = t.SearchDomains()
