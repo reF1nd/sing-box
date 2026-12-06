@@ -24,9 +24,13 @@ import (
 const defaultExternalUIDownloadURL = "https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
 
 func (s *Server) checkAndDownloadExternalUI(update bool) error {
+	return s.checkAndDownloadExternalUIContext(s.ctx, update)
+}
+
+func (s *Server) checkAndDownloadExternalUIContext(ctx context.Context, update bool) error {
 	s.updateAccess.Lock()
 	defer s.updateAccess.Unlock()
-	if err := s.ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if s.externalUI == "" {
@@ -47,7 +51,7 @@ func (s *Server) checkAndDownloadExternalUI(update bool) error {
 		if len(entries) == 0 && s.lastEtag != "" {
 			s.lastEtag = ""
 		}
-		err = s.downloadExternalUI()
+		err = s.downloadExternalUIContext(ctx)
 		if err != nil {
 			s.logger.Error("download external UI error: ", err)
 			return err
@@ -57,6 +61,10 @@ func (s *Server) checkAndDownloadExternalUI(update bool) error {
 }
 
 func (s *Server) downloadExternalUI() error {
+	return s.downloadExternalUIContext(s.ctx)
+}
+
+func (s *Server) downloadExternalUIContext(ctx context.Context) error {
 	transport := s.externalUITransport
 	if transport == nil {
 		var err error
@@ -75,7 +83,7 @@ func (s *Server) downloadExternalUI() error {
 	if s.lastEtag != "" {
 		request.Header.Set("If-None-Match", s.lastEtag)
 	}
-	response, err := httpClient.Do(request.WithContext(interrupt.ContextWithIsResourceDownload(s.ctx, true)))
+	response, err := httpClient.Do(request.WithContext(interrupt.ContextWithIsResourceDownload(ctx, true)))
 	if err != nil {
 		return err
 	}
