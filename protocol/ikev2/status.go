@@ -23,6 +23,9 @@ func (c *ClientEndpoint) IKEv2Status() adapter.IKEv2Status {
 	case status.Error != "":
 		status.State = adapter.IKEv2StateError
 	case clientStatus.Ready:
+		if c.ready() {
+			c.startup.MarkReady()
+		}
 		status.State = adapter.IKEv2StateConnected
 		status.TunnelInfo = &adapter.IKEv2TunnelInfo{
 			Server:        c.server,

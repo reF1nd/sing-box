@@ -2,6 +2,7 @@ package ikev2
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
@@ -52,21 +53,29 @@ type ClientEndpoint struct {
 	server               string
 	client              *ikev2.Client
 	deviceOptions       *device.Options
-	device              device.Device
-	onDemand            bool
-	stateAccess         sync.Mutex
-	state               atomic.Pointer[clientState]
-	dnsTransport        *DNSTransport
-	deviceStarted       bool
-	deviceConfiguration device.Configuration
+	device               device.Device
+	onDemand             bool
+	startup              *endpoint.StartupCoordinator
+	startupGraph         *endpoint.StartupGraph
+	stateAccess          sync.Mutex
+	state                atomic.Pointer[clientState]
+	dnsTransport         *DNSTransport
+	deviceStarted        bool
+	deviceConfiguration  device.Configuration
+	statusAccess         sync.Mutex
+	statusUpdated        chan struct{}
+	cycleError           error
 }
 
 type clientState struct {
-	started          bool
-	tunnelConfigured bool
-	routeSet         *netipx.IPSet
-	preferredDomains []string
-	configuration    ikev2.TunnelConfiguration
+	started           bool
+	tunnelConfigured  bool
+	dnsConfigured     bool
+	dnsEverConfigured bool
+	dnsConfigErr      error
+	routeSet          *netipx.IPSet
+	preferredDomains  []string
+	configuration     ikev2.TunnelConfiguration
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.IKEv2ClientEndpointOptions) (adapter.Endpoint, error) {
@@ -92,7 +101,10 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
 		innerDNSQueryOptions: innerDNSQueryOptions,
 		server:               options.Server,
-		onDemand:    options.OnDemand,
+		onDemand:             options.OnDemand,
+		startup:              endpoint.NewStartupCoordinator(tag),
+		startupGraph:         endpoint.StartupGraphFromContext(ctx),
+		statusUpdated:        make(chan struct{}),
 	}
 	clientEndpoint.state.Store(new(clientState))
 	success := false
@@ -116,7 +128,11 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if isResolveDialer {
 		clientEndpoint.queryOptions = resolveDialer.QueryOptions()
 	}
-	clientOptions, err := clientEndpoint.buildClientOptions(options, outboundDialer)
+	underlayDialer := &ikev2UnderlayDialer{
+		Dialer:   endpoint.WrapUnderlayDialer(outboundDialer, clientEndpoint.startup.Node()),
+		endpoint: clientEndpoint,
+	}
+	clientOptions, err := clientEndpoint.buildClientOptions(options, underlayDialer)
 	if err != nil {
 		return nil, err
 	}
@@ -170,9 +186,17 @@ func (c *ClientEndpoint) buildClientOptions(options option.IKEv2ClientEndpointOp
 		NATTraversalPort: options.NATTraversalPort,
 		TCPFallback:      options.TCPFallback,
 		TCPFallbackPort:  options.TCPFallbackPort,
-		Dialer:           outboundDialer,
+		Dialer: outboundDialer,
 		LookupAddresses: func(ctx context.Context, domain string) ([]netip.Addr, error) {
-			return c.dnsRouter.Lookup(ctx, domain, c.queryOptions)
+			underlayCtx := endpoint.ContextWithStartupOwner(ctx, c.startup.Node())
+			addresses, lookupErr := c.dnsRouter.Lookup(underlayCtx, domain, c.queryOptions)
+			if lookupErr != nil {
+				if endpoint.IsStartupFastFailError(lookupErr) {
+					c.setCycleError(lookupErr)
+				}
+				return nil, lookupErr
+			}
+			return addresses, nil
 		},
 		LocalID:              options.LocalID,
 		RemoteID:             options.RemoteID,
@@ -242,18 +266,41 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ikev2.TunnelConfigurati
 	}
 	previousState := c.state.Load()
 	dnsUpdated := !previousState.tunnelConfigured ||
+		!previousState.dnsConfigured ||
 		!slices.Equal(previousState.configuration.DNS, configuration.DNS) ||
 		!slices.Equal(previousState.configuration.SplitDNSDomains, configuration.SplitDNSDomains)
 	c.updateState(func(state *clientState) {
 		state.tunnelConfigured = true
+		if dnsUpdated {
+			state.dnsConfigured = false
+			state.dnsConfigErr = nil
+		}
 		state.routeSet = routeSet
 		state.preferredDomains = canonicalDomains(configuration.SplitDNSDomains)
 		state.configuration = configuration
 	})
 	dnsTransport := c.dnsTransport
 	c.stateAccess.Unlock()
-	if dnsUpdated && dnsTransport != nil {
-		dnsTransport.updateConfiguration(configuration)
+	if dnsUpdated {
+		var dnsErr error
+		if dnsTransport != nil {
+			dnsErr = dnsTransport.updateConfiguration(configuration)
+		}
+		c.stateAccess.Lock()
+		c.updateState(func(state *clientState) {
+			if state.tunnelConfigured {
+				state.dnsConfigured = dnsErr == nil
+				if dnsErr == nil {
+					state.dnsEverConfigured = true
+				}
+				state.dnsConfigErr = dnsErr
+			}
+		})
+		c.stateAccess.Unlock()
+	}
+	c.notifyStatusUpdated()
+	if c.ready() && c.client.Ready() {
+		c.startup.MarkReady()
 	}
 	switch event.Reason {
 	case ikev2.TunnelConfigurationEventMobility:
@@ -310,7 +357,19 @@ func (c *ClientEndpoint) installDNSTransport(dnsTransport *DNSTransport) error {
 	state := *c.state.Load()
 	c.stateAccess.Unlock()
 	if state.tunnelConfigured {
-		dnsTransport.updateConfiguration(state.configuration)
+		dnsErr := dnsTransport.updateConfiguration(state.configuration)
+		c.stateAccess.Lock()
+		c.updateState(func(current *clientState) {
+			if current.tunnelConfigured {
+				current.dnsConfigured = dnsErr == nil
+				if dnsErr == nil {
+					current.dnsEverConfigured = true
+				}
+				current.dnsConfigErr = dnsErr
+			}
+		})
+		c.stateAccess.Unlock()
+		c.notifyStatusUpdated()
 	}
 	return nil
 }
@@ -327,6 +386,10 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	switch stage {
 	case adapter.StartStateInitialize:
 		scope.Add(func() error {
+			c.notifyStatusUpdated()
+			return nil
+		})
+		scope.Add(func() error {
 			c.cancelLoop()
 			return nil
 		})
@@ -339,7 +402,21 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		tunnelDevice.SetPacketWriter(c.writePacketBuffers)
 		c.device = tunnelDevice
 		c.deviceOptions = nil
+		c.startup.Initialize(scope, c.logger, true, c.notifyStatusUpdated)
 	case adapter.StartStatePostStart:
+		if err := c.ensureStarted(scope.Context()); err != nil {
+			return err
+		}
+		c.startup.EnableInbound()
+	}
+	return nil
+}
+
+func (c *ClientEndpoint) ensureStarted(ctx context.Context) error {
+	if err := endpoint.CheckDirectSelf(ctx, c.startup.Node()); err != nil {
+		return err
+	}
+	return c.startup.EnsureStarted(ctx, c.startupGraph, func(scope *adapter.Scope) error {
 		var loopGroup sync.WaitGroup
 		scope.Add(func() error {
 			loopGroup.Wait()
@@ -355,19 +432,99 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			state.started = true
 		})
 		c.stateAccess.Unlock()
+		c.notifyStatusUpdated()
 		scope.Add(func() error {
 			c.stateAccess.Lock()
 			c.updateState(func(state *clientState) {
 				state.started = false
 			})
 			c.stateAccess.Unlock()
+			c.notifyStatusUpdated()
 			return nil
 		})
 		loopGroup.Go(func() {
 			c.readLoop(scope.Context())
 		})
+		loopGroup.Go(func() {
+			c.watchInitialReady(scope.Context())
+		})
+		return nil
+	})
+}
+
+func (c *ClientEndpoint) watchInitialReady(ctx context.Context) {
+	for {
+		if c.startup.EverReady() {
+			return
+		}
+		clientUpdated := c.client.StatusUpdated()
+		c.statusAccess.Lock()
+		statusUpdated := c.statusUpdated
+		c.statusAccess.Unlock()
+		if c.ready() && c.client.Ready() {
+			c.startup.MarkReady()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-statusUpdated:
+		case <-clientUpdated:
+		}
 	}
-	return nil
+}
+
+type ikev2UnderlayDialer struct {
+	N.Dialer
+	endpoint *ClientEndpoint
+}
+
+func (d *ikev2UnderlayDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil {
+		if endpoint.IsStartupFastFailError(err) {
+			d.endpoint.setCycleError(err)
+		}
+		return nil, err
+	}
+	d.endpoint.setCycleError(nil)
+	return conn, nil
+}
+
+func (d *ikev2UnderlayDialer) Upstream() any {
+	return d.Dialer
+}
+
+func (c *ClientEndpoint) notifyStatusUpdated() {
+	c.statusAccess.Lock()
+	c.notifyStatusUpdatedLocked()
+	c.statusAccess.Unlock()
+}
+
+func (c *ClientEndpoint) notifyStatusUpdatedLocked() {
+	close(c.statusUpdated)
+	c.statusUpdated = make(chan struct{})
+}
+
+func (c *ClientEndpoint) setCycleError(err error) {
+	c.statusAccess.Lock()
+	c.cycleError = err
+	c.notifyStatusUpdatedLocked()
+	c.statusAccess.Unlock()
+}
+
+var errIKEv2LocalReady = errors.New("ikev2 local ready")
+
+func (c *ClientEndpoint) readyForDNS() bool {
+	state := c.state.Load()
+	return state.started && state.tunnelConfigured && state.dnsConfigured
+}
+
+func (c *ClientEndpoint) readyCondition(requireDNS bool) bool {
+	if requireDNS {
+		return c.readyForDNS()
+	}
+	return c.ready()
 }
 
 func (c *ClientEndpoint) readLoop(ctx context.Context) {
@@ -404,18 +561,190 @@ func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
 }
 
 func (c *ClientEndpoint) waitReady(ctx context.Context) error {
-	if c.onDemand {
-		c.client.Resume()
-		waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
-		defer cancel()
-		err := c.client.WaitReady(waitCtx)
-		if err != nil {
-			return err
+	return c.waitReadyMode(ctx, false)
+}
+
+func (c *ClientEndpoint) waitReadyForDNS(ctx context.Context) error {
+	return c.waitReadyMode(ctx, true)
+}
+
+func (c *ClientEndpoint) waitReadyMode(ctx context.Context, requireDNS bool) error {
+	if err := c.ensureStarted(ctx); err != nil {
+		return err
+	}
+	if requireDNS {
+		if dnsErr := c.state.Load().dnsConfigErr; dnsErr != nil {
+			return dnsErr
 		}
 	}
-	if c.ready() && c.client.Ready() {
+	if c.readyCondition(requireDNS) && c.client.Ready() {
+		c.startup.MarkReady()
 		return nil
 	}
+	if !c.onDemand && c.startup.EverReady() {
+		state := c.state.Load()
+		clientReady := c.client.Ready()
+		if requireDNS {
+			if state.dnsConfigErr != nil {
+				return state.dnsConfigErr
+			}
+			if state.started && state.tunnelConfigured && state.dnsConfigured && clientReady {
+				return nil
+			}
+			if !(!state.dnsEverConfigured && state.started && state.tunnelConfigured && !state.dnsConfigured && clientReady) {
+				return c.notReadyError()
+			}
+		} else {
+			if state.started && state.tunnelConfigured && clientReady {
+				return nil
+			}
+			return c.notReadyError()
+		}
+	}
+	startupDial := !c.startup.InboundReady() || endpoint.IsStartupDialFromContext(ctx)
+	applicableCycleError := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, endpoint.ErrInteractiveAuthRequired) && !startupDial {
+			return nil
+		}
+		return err
+	}
+	releaseWait, err := c.startupGraph.BeginWait(ctx, c.startup.Node())
+	if err != nil {
+		return err
+	}
+	defer releaseWait()
+	if c.onDemand {
+		c.client.Resume()
+	}
+	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, C.TCPTimeout)
+	defer cancelTimeout()
+	waitCtx, cancelWait := context.WithCancelCause(timeoutCtx)
+	defer cancelWait(nil)
+
+	stopWatch := make(chan struct{})
+	var watchGroup sync.WaitGroup
+	watchGroup.Go(func() {
+		for {
+			clientUpdated := c.client.StatusUpdated()
+			c.statusAccess.Lock()
+			statusUpdated := c.statusUpdated
+			cycleError := c.cycleError
+			c.statusAccess.Unlock()
+			if status := c.client.Status(); status.TerminalError != nil {
+				cancelWait(status.TerminalError)
+				return
+			}
+			if requireDNS {
+				if dnsErr := c.state.Load().dnsConfigErr; dnsErr != nil {
+					cancelWait(dnsErr)
+					return
+				}
+			}
+			if cycleErr := applicableCycleError(cycleError); cycleErr != nil && !c.client.Ready() {
+				cancelWait(cycleErr)
+				return
+			}
+			if c.readyCondition(requireDNS) && c.client.Ready() {
+				cancelWait(errIKEv2LocalReady)
+				return
+			}
+			select {
+			case <-stopWatch:
+				return
+			case <-waitCtx.Done():
+				return
+			case <-statusUpdated:
+			case <-clientUpdated:
+			}
+		}
+	})
+	defer func() {
+		close(stopWatch)
+		watchGroup.Wait()
+	}()
+
+	recheckLocalReady := func(waitErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if c.loopContext.Err() != nil || !c.startup.Started() {
+			return net.ErrClosed
+		}
+		if requireDNS {
+			if dnsErr := c.state.Load().dnsConfigErr; dnsErr != nil {
+				return dnsErr
+			}
+		}
+		if c.readyCondition(requireDNS) && c.client.Ready() {
+			c.startup.MarkReady()
+			return nil
+		}
+		if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+			return waitErr
+		}
+		return c.notReadyError()
+	}
+
+	for {
+		if !c.client.Ready() {
+			if !c.onDemand && c.startup.EverReady() {
+				return c.notReadyError()
+			}
+			err = c.client.WaitReady(waitCtx)
+			if err != nil {
+				cause := context.Cause(waitCtx)
+				if errors.Is(cause, errIKEv2LocalReady) {
+					return recheckLocalReady(err)
+				}
+				if cause != nil && !errors.Is(cause, context.Canceled) {
+					return cause
+				}
+				return err
+			}
+		}
+		clientUpdated := c.client.StatusUpdated()
+		c.statusAccess.Lock()
+		statusUpdated := c.statusUpdated
+		cycleError := c.cycleError
+		c.statusAccess.Unlock()
+		if status := c.client.Status(); status.TerminalError != nil {
+			return status.TerminalError
+		}
+		if requireDNS {
+			if dnsErr := c.state.Load().dnsConfigErr; dnsErr != nil {
+				return dnsErr
+			}
+		}
+		if cycleErr := applicableCycleError(cycleError); cycleErr != nil && !c.client.Ready() {
+			return cycleErr
+		}
+		if c.readyCondition(requireDNS) {
+			if c.client.Ready() {
+				c.startup.MarkReady()
+				return nil
+			}
+			continue
+		}
+		select {
+		case <-waitCtx.Done():
+			cause := context.Cause(waitCtx)
+			if errors.Is(cause, errIKEv2LocalReady) {
+				return recheckLocalReady(waitCtx.Err())
+			}
+			if cause != nil && !errors.Is(cause, context.Canceled) {
+				return cause
+			}
+			return waitCtx.Err()
+		case <-statusUpdated:
+		case <-clientUpdated:
+		}
+	}
+}
+
+func (c *ClientEndpoint) notReadyError() error {
 	clientStatus := c.client.Status()
 	if clientStatus.TerminalError != nil {
 		return clientStatus.TerminalError
@@ -460,10 +789,16 @@ func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (c *ClientEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if !c.startup.InboundReady() {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	return c.judgeFlow(c.ctx, c, c.state.Load().configuration.Addresses, network, source, destination, firstPacket)
 }
 
 func (c *ClientEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if !c.startup.InboundReady() {
+		return
+	}
 	c.newDNSPacket(log.ContextWithNewID(c.ctx), c, payload, source, destination, writer)
 }
 
@@ -503,10 +838,18 @@ func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !c.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("IKEv2 inbound is not ready yet"))
+		return
+	}
 	c.newConnection(ctx, c, c.state.Load().configuration.Addresses, conn, source, destination, onClose)
 }
 
 func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !c.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("IKEv2 inbound is not ready yet"))
+		return
+	}
 	c.newPacketConnection(ctx, c, c.state.Load().configuration.Addresses, conn, source, destination, onClose)
 }
 

@@ -426,6 +426,42 @@ func TestIKEv2ServerRestart(t *testing.T) {
 	waitForOpenVPNRemoteReady(t, proxyPort, "10.8.1.1", echoPort, 15*time.Second)
 }
 
+func TestIKEv2BackgroundInitialReadyThenDisconnectFastFails(t *testing.T) {
+	t.Parallel()
+	serverOptions := option.IKEv2ServerEndpointOptions{
+		LocalID:      ikev2ServerID,
+		PreSharedKey: ikev2PreSharedKey,
+	}
+	clientOptions := option.IKEv2ClientEndpointOptions{
+		PreSharedKey: ikev2PreSharedKey,
+	}
+	setIKEv2Transport(t, &serverOptions, &clientOptions, netip.MustParseAddr("127.0.0.1"), "127.0.0.1")
+	serverInstance := startInstance(t, ikev2InstanceOptions(C.TypeIKEv2Server, &serverOptions, reserveOpenVPNTCPPort(t)))
+	clientInstance := startInstance(t, ikev2InstanceOptions(C.TypeIKEv2Client, &clientOptions, reserveOpenVPNTCPPort(t)))
+	clientEndpoint := requireIKEv2Endpoint(t, clientInstance, "ikev2")
+
+	// Wait for initial connection ONLY via status observation (no business dial).
+	waitForIKEv2Status(t, clientEndpoint, 30*time.Second, func(status adapter.IKEv2Status) bool {
+		return status.State == adapter.IKEv2StateConnected
+	})
+
+	// Close the server so the tunnel disconnects without ever having received a business dial.
+	require.NoError(t, serverInstance.Close())
+	waitForIKEv2Status(t, clientEndpoint, 30*time.Second, func(status adapter.IKEv2Status) bool {
+		return status.State != adapter.IKEv2StateConnected
+	})
+
+	// Non-on_demand client must fail fast instead of entering the 15s cold-start wait.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := clientEndpoint.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(ikev2ServerAddress, 80))
+	elapsed := time.Since(start)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, elapsed, 2*time.Second, "post-ready disconnect should fail fast, took %v", elapsed)
+}
+
 func setIKEv2Transport(t *testing.T, serverOptions *option.IKEv2ServerEndpointOptions, clientOptions *option.IKEv2ClientEndpointOptions, listenAddress netip.Addr, server string) {
 	t.Helper()
 	serverOptions.Listen = common.Ptr(badoption.Addr(listenAddress))

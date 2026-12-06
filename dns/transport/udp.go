@@ -4,8 +4,10 @@ import (
 	"context"
 	"net"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
@@ -101,7 +103,17 @@ func (t *UDPTransport) CloseIdleConnections() {
 
 func (t *UDPTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	t.updateUDPSize(message)
-	response, err := t.multiplexer.Exchange(ctx, message)
+	var (
+		response *mDNS.Msg
+		err      error
+	)
+	if endpoint.StartupOwnerFromContext(ctx) != nil {
+		// Endpoint underlay/peer resolutions must not reuse an outer shared UDP
+		// socket that may itself be blocked waiting on this endpoint.
+		response, err = t.exchangeDirectUDP(ctx, message)
+	} else {
+		response, err = t.multiplexer.Exchange(ctx, message)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +125,12 @@ func (t *UDPTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 }
 
 func (t *UDPTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	if endpoint.StartupOwnerFromContext(ctx) != nil {
+		go func() {
+			callback(t.Exchange(ctx, message))
+		}()
+		return
+	}
 	t.updateUDPSize(message)
 	t.multiplexer.ExchangeAsync(ctx, message, func(response *mDNS.Msg, err error) {
 		if err == nil && response.Truncated {
@@ -124,6 +142,40 @@ func (t *UDPTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		}
 		callback(response, err)
 	})
+}
+
+func (t *UDPTransport) exchangeDirectUDP(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	conn, err := t.dialer.DialContext(ctx, N.NetworkUDP, t.serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	defer setConnDeadline(ctx, conn, deadline.NeedAdditionalReadDeadline(conn))()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+	queryID := mDNS.Id()
+	if queryID == 0 {
+		queryID = 1
+	}
+	err = t.writeQuery(conn, message, queryID)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		response, readErr := t.readResponse(conn)
+		if readErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, readErr
+		}
+		if response != nil && response.Id == queryID {
+			response.Id = message.Id
+			return response, nil
+		}
+	}
 }
 
 func (t *UDPTransport) updateUDPSize(message *mDNS.Msg) {

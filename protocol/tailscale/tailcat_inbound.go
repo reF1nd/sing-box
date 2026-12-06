@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
@@ -132,7 +133,7 @@ func (i *TailcatInbound) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	if err != nil {
 		return err
 	}
-	region, err := i.derp.resolve(i.ctx)
+	region, err := i.derp.resolve(endpoint.ContextWithStartupDial(i.ctx))
 	if err != nil {
 		return err
 	}
