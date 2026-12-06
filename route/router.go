@@ -225,10 +225,9 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			}
 		}
 	case adapter.StartStateStart:
-		var startContext *adapter.HTTPStartContext
 		if len(r.ruleSets) > 0 {
 			monitor.Start("initialize rule-set")
-			startContext = adapter.NewHTTPStartContext()
+			startContext := adapter.NewHTTPStartContext()
 			var ruleSetStartGroup task.Group
 			for i, ruleSet := range r.ruleSets {
 				ruleSetInPlace := ruleSet
@@ -243,13 +242,11 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			ruleSetStartGroup.Concurrency(5)
 			ruleSetStartGroup.FastFail()
 			err := ruleSetStartGroup.Run(r.ctx)
+			startContext.Close()
 			monitor.Finish()
 			if err != nil {
 				return err
 			}
-		}
-		if startContext != nil {
-			startContext.Close()
 		}
 		r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, r.logger, r.ruleSets)
 		if r.ruleSetUpdater != nil {
@@ -303,15 +300,15 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			}
 		}
 	case adapter.StartStatePostStart:
-		if r.ruleSetUpdater != nil {
-			r.ruleSetUpdater.Start()
-		}
 		return nil
 	case adapter.StartStateStarted:
 		for _, ruleSet := range r.ruleSets {
 			ruleSet.Cleanup()
 		}
 		runtime.GC()
+		if r.ruleSetUpdater != nil {
+			r.ruleSetUpdater.Start()
+		}
 	}
 	return nil
 }

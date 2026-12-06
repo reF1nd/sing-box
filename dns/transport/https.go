@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
@@ -267,9 +268,19 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		request.Header.Set("Content-Type", MimeType)
 	}
 	request.Header.Set("Accept", MimeType)
-	t.transportAccess.Lock()
-	currentTransport := t.transport
-	t.transportAccess.Unlock()
+	var currentTransport *HTTPSTransportWrapper
+	if endpoint.StartupOwnerFromContext(ctx) != nil {
+		// Endpoint underlay/peer resolutions must not coalesce onto an outer
+		// http2 dial that may itself be blocked waiting on that endpoint.
+		var fallback atomic.Bool
+		fallback.Store(t.fallback.Load())
+		currentTransport = NewHTTPSTransportWrapper(t.dialer, t.serverAddr, &fallback)
+		defer currentTransport.Close()
+	} else {
+		t.transportAccess.Lock()
+		currentTransport = t.transport
+		t.transportAccess.Unlock()
+	}
 	response, err := currentTransport.RoundTrip(request)
 	requestBuffer.Release()
 	if err != nil {
