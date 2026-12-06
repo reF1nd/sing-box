@@ -4889,6 +4889,13 @@
                 }
               ]
             },
+            "address_mode": {
+              "type": "string",
+              "enum": [
+                "static",
+                "request"
+              ]
+            },
             "advertise_routes": {
               "anyOf": [
                 {
@@ -5030,6 +5037,9 @@
                   },
                   "disable_capsule_context_id": {
                     "const": false
+                  },
+                  "address_mode": {
+                    "const": ""
                   },
                   "warp": {
                     "properties": {
@@ -5391,6 +5401,41 @@
                       "tls"
                     ]
                   }
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "address_mode": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "address_mode"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "address": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "address"
                 ]
               }
             }
