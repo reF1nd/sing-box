@@ -69,6 +69,7 @@ type _MASQUEClientEndpointOptions struct {
 	HTTP2ConnectMode        string                           `json:"http2_connect_mode,omitempty" enum:"extended,plain"`
 	DisableCapsuleContextID bool                             `json:"disable_capsule_context_id,omitempty"`
 	Address                 badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	AddressMode             string                           `json:"address_mode,omitempty" enum:"static,request"`
 	AdvertiseRoutes         badoption.Listable[netip.Prefix] `json:"advertise_routes,omitempty"`
 	Warp                    *MASQUEWarpOptions               `json:"warp,omitempty"`
 	UDPTimeout              badoption.Duration               `json:"udp_timeout,omitempty"`
@@ -100,12 +101,39 @@ func (o *MASQUEClientEndpointOptions) Validate() error {
 	if err := o.H3CongestionControl.Validate([]int{o.ResolvedVersion()}, true); err != nil {
 		return err
 	}
+	warpEnabled := o.Warp != nil && o.Warp.Enabled
+	switch o.AddressMode {
+	case "", "static", "request":
+	default:
+		return E.New("unknown address_mode: ", o.AddressMode)
+	}
+	if o.AddressMode != "" && len(o.Address) == 0 {
+		return E.New("address_mode requires address")
+	}
+	requestAddressMode := !warpEnabled && o.AddressMode == "request"
+	var hasStaticV4, hasStaticV6 bool
 	for _, prefix := range o.Address {
 		if !prefix.IsValid() || prefix.Addr().IsUnspecified() || prefix.Addr().Zone() != "" {
 			return E.New("invalid address: ", prefix)
 		}
+		if requestAddressMode {
+			if prefix.Addr().Is4In6() {
+				return E.New("invalid address: ", prefix)
+			}
+			if prefix.Addr().Is4() {
+				if hasStaticV4 {
+					return E.New("multiple IPv4 addresses are not supported")
+				}
+				hasStaticV4 = true
+			} else {
+				if hasStaticV6 {
+					return E.New("multiple IPv6 addresses are not supported")
+				}
+				hasStaticV6 = true
+			}
+		}
 	}
-	if o.Warp != nil && o.Warp.Enabled {
+	if warpEnabled {
 		version := o.ResolvedVersion()
 		if version != 2 && version != 3 {
 			return E.New("warp only supports HTTP version 2 or 3")
@@ -124,6 +152,9 @@ func (o *MASQUEClientEndpointOptions) Validate() error {
 		}
 		if o.DisableCapsuleContextID {
 			return E.New("warp does not support disable_capsule_context_id")
+		}
+		if o.AddressMode != "" {
+			return E.New("warp does not support address_mode")
 		}
 		if version == 2 && len(o.AdvertiseRoutes) > 0 {
 			return E.New("warp HTTP/2 does not support advertise_routes")
@@ -238,6 +269,7 @@ func describeMASQUEWarp(node *schema.Node) {
 			"protocol", &schema.Node{Const: ""},
 			"http2_connect_mode", &schema.Node{Const: ""},
 			"disable_capsule_context_id", &schema.Node{Const: false},
+			"address_mode", &schema.Node{Const: ""},
 			"warp", &schema.Node{
 				Properties: nodeMap("private_key", nonBlankString),
 				Required:   []string{"private_key"},
@@ -370,15 +402,67 @@ func describeMASQUEWarp(node *schema.Node) {
 		},
 	}
 
-	node.AllOf = append(node.AllOf, &schema.Node{
-		If:   warpEnabledIf,
-		Then: warpThen,
-	})
+	node.AllOf = append(node.AllOf,
+		&schema.Node{
+			If:   warpEnabledIf,
+			Then: warpThen,
+		},
+		&schema.Node{
+			If: &schema.Node{
+				Properties: nodeMap("address_mode", nonBlankString),
+				Required:   []string{"address_mode"},
+			},
+			Then: &schema.Node{
+				Required:   []string{"address"},
+				Properties: nodeMap("address", nonEmptyListableString),
+			},
+		},
+	)
+}
+
+type _MASQUEServerUser struct {
+	Username      string                           `json:"username"`
+	Password      string                           `json:"password"`
+	Address       badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	AllowedRoutes badoption.Listable[netip.Prefix] `json:"allowed_routes,omitempty"`
 }
 
 type MASQUEServerUser struct {
 	VPNServerUser
 	AllowedRoutes badoption.Listable[netip.Prefix] `json:"allowed_routes,omitempty"`
+}
+
+func (u *MASQUEServerUser) UnmarshalJSONContext(ctx context.Context, content []byte) error {
+	var raw _MASQUEServerUser
+	err := json.UnmarshalContextDisallowUnknownFields(ctx, content, &raw)
+	if err != nil {
+		return err
+	}
+	u.Username = raw.Username
+	u.Password = raw.Password
+	u.Address = raw.Address
+	u.AllowedRoutes = raw.AllowedRoutes
+	return nil
+}
+
+func (u MASQUEServerUser) MarshalJSON() ([]byte, error) {
+	return json.Marshal(_MASQUEServerUser{
+		Username:      u.Username,
+		Password:      u.Password,
+		Address:       u.Address,
+		AllowedRoutes: u.AllowedRoutes,
+	})
+}
+
+func (u MASQUEServerUser) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("MASQUEServerUser", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		err := builder.FlattenStruct(node, reflect.TypeFor[_MASQUEServerUser]())
+		if err != nil {
+			return nil, err
+		}
+		return node, nil
+	})
 }
 
 type _MASQUEServerEndpointOptions struct {

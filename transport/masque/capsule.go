@@ -21,6 +21,17 @@ type AssignedAddress struct {
 	Prefix    netip.Prefix
 }
 
+func rejectedAddress(requestID uint64, is6 bool) AssignedAddress {
+	unspecified := netip.IPv4Unspecified()
+	if is6 {
+		unspecified = netip.IPv6Unspecified()
+	}
+	return AssignedAddress{
+		RequestID: requestID,
+		Prefix:    netip.PrefixFrom(unspecified, unspecified.BitLen()),
+	}
+}
+
 type AddressRange struct {
 	Start    netip.Addr
 	End      netip.Addr
