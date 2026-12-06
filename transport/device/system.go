@@ -79,6 +79,7 @@ type systemDevice struct {
 	ports         *kernelports.Pool
 	readLoopDone  chan struct{}
 	reconfiguring bool
+	started       bool
 	inet4Address  netip.Addr
 	inet6Address  netip.Addr
 	closed        bool
@@ -171,6 +172,7 @@ func (d *systemDevice) startLocked() error {
 		return err
 	}
 	d.device = tunInterface
+	d.started = true
 	d.options.Logger.Info("started at ", d.options.Name)
 	readLoopDone := make(chan struct{})
 	d.readLoopDone = readLoopDone
@@ -339,6 +341,9 @@ func (d *systemDevice) UpdateConfiguration(configuration Configuration) error {
 	d.options.MTU = updatedMTU
 	d.options.Configuration = configuration
 	if d.device == nil {
+		if d.started {
+			return d.startLocked()
+		}
 		inet4Address, inet6Address := firstAddresses(configuration.Address)
 		d.inet4Address = inet4Address
 		d.inet6Address = inet6Address

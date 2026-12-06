@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,7 +23,6 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/json/badjson"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
@@ -59,7 +59,7 @@ func startMASQUEConfigured(t *testing.T, serverVersions []int, clientVersion int
 	masquePort := reserveOpenVPNEchoPort(t)
 	environment.serverPort = masquePort
 	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
-	users := []auth.User{{Username: "sekai", Password: "password"}}
+	users := []option.MASQUEServerUser{{Username: "sekai", Password: "password"}}
 	serverOptions := masqueInstanceOptions(C.TypeMASQUEServer, &option.MASQUEServerEndpointOptions{
 		ListenOptions: option.ListenOptions{
 			Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
@@ -588,4 +588,608 @@ func TestMASQUETCPCongestionShadowsocks(t *testing.T) {
 		route.OverrideAddress = "127.0.0.1"
 	})
 	testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
+}
+
+func TestMASQUEReservedAddressModes(t *testing.T) {
+	const reservedIP = "10.8.0.8"
+	type modeCase struct {
+		name        string
+		address     []netip.Prefix
+		addressMode string
+	}
+	modes := []modeCase{
+		{name: "dynamic"},
+		{name: "static_default", address: []netip.Prefix{netip.MustParsePrefix(reservedIP + "/24")}},
+		{name: "static_explicit", address: []netip.Prefix{netip.MustParsePrefix(reservedIP + "/24")}, addressMode: "static"},
+		{name: "request_match", address: []netip.Prefix{netip.MustParsePrefix(reservedIP + "/24")}, addressMode: "request"},
+		{name: "request_fallback_to_reserved", address: []netip.Prefix{netip.MustParsePrefix("10.8.0.99/24")}, addressMode: "request"},
+	}
+	for _, version := range []int{3, 2, 1} {
+		for _, tc := range modes {
+			t.Run("HTTP"+strconv.Itoa(version)+"/"+tc.name, func(t *testing.T) {
+				environment := startMASQUEConfigured(t, []int{version}, version, true, 1280, nil, nil, func(server, client *option.Options) {
+					serverEndpoint := server.Endpoints[0].Options.(*option.MASQUEServerEndpointOptions)
+					serverEndpoint.Users = []option.MASQUEServerUser{{
+						Username: "sekai",
+						Password: "password",
+						Address:  []netip.Addr{netip.MustParseAddr(reservedIP)},
+					}}
+					clientEndpoint := client.Endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
+					clientEndpoint.Address = tc.address
+					clientEndpoint.AddressMode = tc.addressMode
+				})
+				// Verify bidirectional TCP & UDP: client -> server and server -> client reserved IP.
+				testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
+				testSuitOpenVPN(t, environment.serverProxyPort, reserveOpenVPNEchoPort(t), reservedIP)
+			})
+		}
+	}
+}
+
+func startTaggedEchoServers(t *testing.T, tag string) (uint16, uint16) {
+	t.Helper()
+	tcpListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { tcpListener.Close() })
+	go func() {
+		for {
+			conn, acceptErr := tcpListener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 2048)
+				for {
+					n, readErr := c.Read(buf)
+					if n > 0 {
+						_, writeErr := c.Write(append([]byte(tag+":"), buf[:n]...))
+						if writeErr != nil {
+							return
+						}
+					}
+					if readErr != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { udpConn.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, readErr := udpConn.ReadFrom(buf)
+			if readErr != nil {
+				return
+			}
+			_, _ = udpConn.WriteTo(append([]byte(tag+":"), buf[:n]...), addr)
+		}
+	}()
+
+	return uint16(tcpListener.Addr().(*net.TCPAddr).Port), uint16(udpConn.LocalAddr().(*net.UDPAddr).Port)
+}
+
+func verifyTaggedEchoViaSOCKS(t *testing.T, proxyPort uint16, tcpPort uint16, udpPort uint16, expectedTag string) {
+	t.Helper()
+	socksClient := socks.NewClient(N.SystemDialer, M.ParseSocksaddrHostPort("127.0.0.1", proxyPort), socks.Version5, "", "")
+
+	// TCP check with retry until tunnel is ready.
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		conn, err := socksClient.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("127.0.0.1", tcpPort))
+		if err != nil {
+			return false
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err = conn.Write([]byte("ping-tcp")); err != nil {
+			return false
+		}
+		reply := make([]byte, 64)
+		n, err := conn.Read(reply)
+		return err == nil && strings.EqualFold(string(reply[:n]), expectedTag+":ping-tcp")
+	}, 20*time.Second, 150*time.Millisecond, "TCP through %s failed", expectedTag)
+
+	// UDP check.
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		conn, err := socksClient.ListenPacket(ctx, M.ParseSocksaddrHostPort("127.0.0.1", udpPort))
+		if err != nil {
+			return false
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		target := M.ParseSocksaddrHostPort("127.0.0.1", udpPort)
+		if _, err = conn.WriteTo([]byte("ping-udp"), target.UDPAddr()); err != nil {
+			return false
+		}
+		reply := make([]byte, 64)
+		n, _, err := conn.ReadFrom(reply)
+		return err == nil && string(reply[:n]) == expectedTag+":ping-udp"
+	}, 10*time.Second, 150*time.Millisecond, "UDP through %s failed", expectedTag)
+}
+
+func TestMASQUEFourNodeShadowsocksTopology(t *testing.T) {
+	const (
+		ssMethod = "aes-128-gcm"
+		ssPort   = uint16(8388)
+	)
+	masquePort := reserveOpenVPNEchoPort(t)
+	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
+
+	type nodeSpec struct {
+		name         string
+		username     string
+		masquePass   string
+		ssPass       string
+		reservedIP   string
+		staticClient bool
+		socksPortA   uint16
+		localSSPort  uint16
+		echoTCPPort  uint16
+		echoUDPPort  uint16
+	}
+	nodes := []nodeSpec{
+		{name: "B", username: "b", masquePass: "mb", ssPass: "ss-pass-b", reservedIP: "10.80.1.8", staticClient: true},
+		{name: "C", username: "c", masquePass: "mc", ssPass: "ss-pass-c", reservedIP: "10.80.1.9", staticClient: true},
+		{name: "D", username: "d", masquePass: "md", ssPass: "ss-pass-d", reservedIP: "10.80.1.10", staticClient: false},
+	}
+	for i := range nodes {
+		nodes[i].socksPortA = reserveOpenVPNTCPPort(t)
+		nodes[i].localSSPort = reserveOpenVPNEchoPort(t)
+		nodes[i].echoTCPPort, nodes[i].echoUDPPort = startTaggedEchoServers(t, "node-"+nodes[i].name)
+	}
+
+	buildServerA := func() option.Options {
+		users := make([]option.MASQUEServerUser, 0, len(nodes)+1)
+		inbounds := make([]option.Inbound, 0, len(nodes))
+		outbounds := make([]option.Outbound, 0, len(nodes)+1)
+		rules := make([]option.Rule, 0, len(nodes))
+		for _, n := range nodes {
+			users = append(users, option.MASQUEServerUser{
+				Username: n.username,
+				Password: n.masquePass,
+				Address:  []netip.Addr{netip.MustParseAddr(n.reservedIP)},
+			})
+			inbounds = append(inbounds, option.Inbound{
+				Type: C.TypeSOCKS,
+				Tag:  "socks-" + n.username,
+				Options: &option.SocksInboundOptions{
+					ListenOptions: option.ListenOptions{
+						Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+						ListenPort: n.socksPortA,
+					},
+				},
+			})
+			outbounds = append(outbounds, option.Outbound{
+				Type: C.TypeShadowsocks,
+				Tag:  "ss-" + n.username,
+				Options: &option.ShadowsocksOutboundOptions{
+					DialerOptions: option.DialerOptions{
+						Detour: "mq-hub",
+					},
+					ServerOptions: option.ServerOptions{
+						Server:     n.reservedIP,
+						ServerPort: ssPort,
+					},
+					Method:   ssMethod,
+					Password: n.ssPass,
+				},
+			})
+			rules = append(rules, option.Rule{
+				Type: C.RuleTypeDefault,
+				DefaultOptions: option.DefaultRule{
+					RawDefaultRule: option.RawDefaultRule{
+						Inbound: []string{"socks-" + n.username},
+					},
+					RuleAction: option.RuleAction{
+						Action: C.RuleActionTypeRoute,
+						RouteOptions: option.RouteActionOptions{
+							Outbound: "ss-" + n.username,
+						},
+					},
+				},
+			})
+		}
+		users = append(users, option.MASQUEServerUser{Username: "other", Password: "mo"})
+		outbounds = append(outbounds, option.Outbound{Type: C.TypeDirect, Tag: "direct"})
+		return option.Options{
+			Endpoints: []option.Endpoint{{
+				Type: C.TypeMASQUEServer,
+				Tag:  "mq-hub",
+				Options: &option.MASQUEServerEndpointOptions{
+					ListenOptions: option.ListenOptions{
+						Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+						ListenPort: masquePort,
+					},
+					Users:   users,
+					Version: []int{3},
+					InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
+						TLS: &option.InboundTLSOptions{
+							Enabled:         true,
+							ServerName:      "example.org",
+							CertificatePath: certPem,
+							KeyPath:         keyPem,
+						},
+					},
+					Address: []netip.Prefix{netip.MustParsePrefix("10.80.1.1/24")},
+				},
+			}},
+			Inbounds:  inbounds,
+			Outbounds: outbounds,
+			Route:     &option.RouteOptions{Rules: rules},
+		}
+	}
+
+	buildClientNode := func(n nodeSpec) option.Options {
+		clientOpts := &option.MASQUEClientEndpointOptions{
+			ServerOptions: option.ServerOptions{
+				Server:     "127.0.0.1",
+				ServerPort: masquePort,
+			},
+			Username:               n.username,
+			Password:               n.masquePass,
+			Version:                3,
+			DisableVersionFallback: true,
+			HTTP3Options: option.QUICOptions{
+				HTTP2Options: option.HTTP2Options{
+					IdleTimeout:     badoption.Duration(2 * time.Second),
+					KeepAlivePeriod: badoption.Duration(500 * time.Millisecond),
+				},
+			},
+			OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+				TLS: &option.OutboundTLSOptions{
+					Enabled:         true,
+					ServerName:      "example.org",
+					CertificatePath: certPem,
+				},
+			},
+		}
+		if n.staticClient {
+			clientOpts.Address = []netip.Prefix{netip.MustParsePrefix(n.reservedIP + "/24")}
+		}
+		return option.Options{
+			Endpoints: []option.Endpoint{{
+				Type:    C.TypeMASQUEClient,
+				Tag:     "mq-" + n.username,
+				Options: clientOpts,
+			}},
+			Inbounds: []option.Inbound{{
+				Type: C.TypeShadowsocks,
+				Tag:  "ss-in-" + n.username,
+				Options: &option.ShadowsocksInboundOptions{
+					ListenOptions: option.ListenOptions{
+						Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+						ListenPort: n.localSSPort,
+					},
+					Method:   ssMethod,
+					Password: n.ssPass,
+				},
+			}},
+			Outbounds: []option.Outbound{{Type: C.TypeDirect, Tag: "direct"}},
+			Route: &option.RouteOptions{
+				Rules: []option.Rule{{
+					Type: C.RuleTypeDefault,
+					DefaultOptions: option.DefaultRule{
+						RawDefaultRule: option.RawDefaultRule{
+							Inbound: []string{"mq-" + n.username},
+						},
+						RuleAction: option.RuleAction{
+							Action: C.RuleActionTypeRoute,
+							RouteOptions: option.RouteActionOptions{
+								Outbound: "direct",
+								RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{
+									OverrideAddress: "127.0.0.1",
+									OverridePort:    n.localSSPort,
+								},
+							},
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	instanceA := startInstance(t, buildServerA())
+
+	// Start in scrambled order: D -> B -> C.
+	_ = startInstance(t, buildClientNode(nodes[2]))
+	instanceB := startInstance(t, buildClientNode(nodes[0]))
+	_ = startInstance(t, buildClientNode(nodes[1]))
+
+	for _, n := range nodes {
+		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "node-"+n.name)
+	}
+
+	// Reconnect B: A's ss-b must still reach B, and C/D remain unaffected.
+	require.NoError(t, instanceB.Close())
+	_ = startInstance(t, buildClientNode(nodes[0]))
+	for _, n := range nodes {
+		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "node-"+n.name)
+	}
+
+	// Restart A: B/C/D reconnect and A's ss-b/ss-c/ss-d still reach the exact right node.
+	require.NoError(t, instanceA.Close())
+	_ = startInstance(t, buildServerA())
+	for _, n := range nodes {
+		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "node-"+n.name)
+	}
+}
+
+func TestMASQUEClientRequestedIPMixedTopology(t *testing.T) {
+	const (
+		ssMethod = "aes-128-gcm"
+		ssPort   = uint16(8388)
+	)
+	masquePort := reserveOpenVPNEchoPort(t)
+	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
+
+	type nodeSpec struct {
+		name           string
+		username       string
+		masquePass     string
+		ssPass         string
+		ip             string
+		serverReserved bool
+		clientStatic   bool
+		socksPortA     uint16
+		localSSPort    uint16
+		echoTCPPort    uint16
+		echoUDPPort    uint16
+	}
+	// B: NO server reservation, client requests 10.80.1.8/24 (adopted by A)
+	// C: server reserved 10.80.1.9, client requests matching 10.80.1.9/24
+	// D: server reserved 10.80.1.10, dynamic client (omits address)
+	nodes := []nodeSpec{
+		{name: "B", username: "b", masquePass: "mb", ssPass: "ss-pass-b", ip: "10.80.1.8", serverReserved: false, clientStatic: true},
+		{name: "C", username: "c", masquePass: "mc", ssPass: "ss-pass-c", ip: "10.80.1.9", serverReserved: true, clientStatic: true},
+		{name: "D", username: "d", masquePass: "md", ssPass: "ss-pass-d", ip: "10.80.1.10", serverReserved: true, clientStatic: false},
+	}
+	for i := range nodes {
+		nodes[i].socksPortA = reserveOpenVPNTCPPort(t)
+		nodes[i].localSSPort = reserveOpenVPNEchoPort(t)
+		nodes[i].echoTCPPort, nodes[i].echoUDPPort = startTaggedEchoServers(t, "mixed-"+nodes[i].name)
+	}
+
+	buildServerA := func() option.Options {
+		users := make([]option.MASQUEServerUser, 0, len(nodes)+1)
+		inbounds := make([]option.Inbound, 0, len(nodes))
+		outbounds := make([]option.Outbound, 0, len(nodes)+1)
+		rules := make([]option.Rule, 0, len(nodes))
+		for _, n := range nodes {
+			user := option.MASQUEServerUser{
+				Username: n.username,
+				Password: n.masquePass,
+			}
+			if n.serverReserved {
+				user.Address = []netip.Addr{netip.MustParseAddr(n.ip)}
+			}
+			users = append(users, user)
+			inbounds = append(inbounds, option.Inbound{
+				Type: C.TypeSOCKS,
+				Tag:  "socks-" + n.username,
+				Options: &option.SocksInboundOptions{
+					ListenOptions: option.ListenOptions{
+						Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+						ListenPort: n.socksPortA,
+					},
+				},
+			})
+			outbounds = append(outbounds, option.Outbound{
+				Type: C.TypeShadowsocks,
+				Tag:  "ss-" + n.username,
+				Options: &option.ShadowsocksOutboundOptions{
+					DialerOptions: option.DialerOptions{Detour: "mq-hub"},
+					ServerOptions: option.ServerOptions{Server: n.ip, ServerPort: ssPort},
+					Method:        ssMethod,
+					Password:      n.ssPass,
+				},
+			})
+			rules = append(rules, option.Rule{
+				Type: C.RuleTypeDefault,
+				DefaultOptions: option.DefaultRule{
+					RawDefaultRule: option.RawDefaultRule{Inbound: []string{"socks-" + n.username}},
+					RuleAction: option.RuleAction{
+						Action:       C.RuleActionTypeRoute,
+						RouteOptions: option.RouteActionOptions{Outbound: "ss-" + n.username},
+					},
+				},
+			})
+		}
+		users = append(users, option.MASQUEServerUser{Username: "conflict", Password: "mcx"})
+		outbounds = append(outbounds, option.Outbound{Type: C.TypeDirect, Tag: "direct"})
+		return option.Options{
+			Endpoints: []option.Endpoint{{
+				Type: C.TypeMASQUEServer,
+				Tag:  "mq-hub",
+				Options: &option.MASQUEServerEndpointOptions{
+					ListenOptions: option.ListenOptions{
+						Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+						ListenPort: masquePort,
+					},
+					Users:   users,
+					Version: []int{3},
+					InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
+						TLS: &option.InboundTLSOptions{
+							Enabled:         true,
+							ServerName:      "example.org",
+							CertificatePath: certPem,
+							KeyPath:         keyPem,
+						},
+					},
+					Address: []netip.Prefix{netip.MustParsePrefix("10.80.1.1/24")},
+				},
+			}},
+			Inbounds:  inbounds,
+			Outbounds: outbounds,
+			Route:     &option.RouteOptions{Rules: rules},
+		}
+	}
+
+	buildClientNode := func(n nodeSpec) option.Options {
+		clientOpts := &option.MASQUEClientEndpointOptions{
+			ServerOptions: option.ServerOptions{
+				Server:     "127.0.0.1",
+				ServerPort: masquePort,
+			},
+			Username:               n.username,
+			Password:               n.masquePass,
+			Version:                3,
+			DisableVersionFallback: true,
+			HTTP3Options: option.QUICOptions{
+				HTTP2Options: option.HTTP2Options{
+					IdleTimeout:     badoption.Duration(2 * time.Second),
+					KeepAlivePeriod: badoption.Duration(500 * time.Millisecond),
+				},
+			},
+			OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+				TLS: &option.OutboundTLSOptions{
+					Enabled:         true,
+					ServerName:      "example.org",
+					CertificatePath: certPem,
+				},
+			},
+		}
+		if n.clientStatic {
+			clientOpts.Address = []netip.Prefix{netip.MustParsePrefix(n.ip + "/24")}
+			clientOpts.AddressMode = "request"
+		}
+		return option.Options{
+			Endpoints: []option.Endpoint{{
+				Type:    C.TypeMASQUEClient,
+				Tag:     "mq-" + n.username,
+				Options: clientOpts,
+			}},
+			Inbounds: []option.Inbound{{
+				Type: C.TypeShadowsocks,
+				Tag:  "ss-in-" + n.username,
+				Options: &option.ShadowsocksInboundOptions{
+					ListenOptions: option.ListenOptions{
+						Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+						ListenPort: n.localSSPort,
+					},
+					Method:   ssMethod,
+					Password: n.ssPass,
+				},
+			}},
+			Outbounds: []option.Outbound{{Type: C.TypeDirect, Tag: "direct"}},
+			Route: &option.RouteOptions{
+				Rules: []option.Rule{{
+					Type: C.RuleTypeDefault,
+					DefaultOptions: option.DefaultRule{
+						RawDefaultRule: option.RawDefaultRule{Inbound: []string{"mq-" + n.username}},
+						RuleAction: option.RuleAction{
+							Action: C.RuleActionTypeRoute,
+							RouteOptions: option.RouteActionOptions{
+								Outbound: "direct",
+								RawRouteOptionsActionOptions: option.RawRouteOptionsActionOptions{
+									OverrideAddress: "127.0.0.1",
+									OverridePort:    n.localSSPort,
+								},
+							},
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	instanceA := startInstance(t, buildServerA())
+	_ = startInstance(t, buildClientNode(nodes[2]))
+	instanceB := startInstance(t, buildClientNode(nodes[0]))
+	_ = startInstance(t, buildClientNode(nodes[1]))
+
+	for _, n := range nodes {
+		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "mixed-"+n.name)
+	}
+
+	// Conflicting client requesting B's online 10.80.1.8/24 must fall back to another
+	// usable dynamic IP without disturbing B/C/D.
+	conflictProxy := reserveOpenVPNTCPPort(t)
+	conflictClient := startInstance(t, masqueInstanceOptions(C.TypeMASQUEClient, &option.MASQUEClientEndpointOptions{
+		ServerOptions:          option.ServerOptions{Server: "127.0.0.1", ServerPort: masquePort},
+		Username:               "conflict",
+		Password:               "mcx",
+		Version:                3,
+		DisableVersionFallback: true,
+		Address:                []netip.Prefix{netip.MustParsePrefix("10.80.1.8/24")},
+		AddressMode:            "request",
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{Enabled: true, ServerName: "example.org", CertificatePath: certPem},
+		},
+	}, conflictProxy, "127.0.0.1"))
+	conflictEndpoint, loaded := conflictClient.Endpoint().Get("masque")
+	require.True(t, loaded)
+	conflictPortEP, ok := conflictEndpoint.(interface{ PortAddresses() (netip.Addr, netip.Addr) })
+	require.True(t, ok)
+	var fallbackIP netip.Addr
+	require.Eventually(t, func() bool {
+		v4, _ := conflictPortEP.PortAddresses()
+		if !v4.IsValid() {
+			return false
+		}
+		fallbackIP = v4
+		return true
+	}, 10*time.Second, 50*time.Millisecond, "conflicting request client must fall back to a server-assigned IP")
+	require.NotEqual(t, netip.MustParseAddr("10.80.1.1"), fallbackIP)
+	require.NotEqual(t, netip.MustParseAddr("10.80.1.8"), fallbackIP)
+	require.NotEqual(t, netip.MustParseAddr("10.80.1.9"), fallbackIP)
+	require.NotEqual(t, netip.MustParseAddr("10.80.1.10"), fallbackIP)
+	require.True(t, netip.MustParsePrefix("10.80.1.0/24").Contains(fallbackIP))
+
+	// Verify B/C/D remain completely unaffected while the conflicting client is running on its fallback IP.
+	for _, n := range nodes {
+		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "mixed-"+n.name)
+	}
+	require.NoError(t, conflictClient.Close())
+
+	// Reconnect B and verify all 3 nodes.
+	require.NoError(t, instanceB.Close())
+	_ = startInstance(t, buildClientNode(nodes[0]))
+	for _, n := range nodes {
+		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "mixed-"+n.name)
+	}
+
+	// Restart A and verify all 3 nodes recover their exact IPs.
+	require.NoError(t, instanceA.Close())
+	_ = startInstance(t, buildServerA())
+	for _, n := range nodes {
+		verifyTaggedEchoViaSOCKS(t, n.socksPortA, n.echoTCPPort, n.echoUDPPort, "mixed-"+n.name)
+	}
+}
+
+func TestMASQUERequestedAddressSingleStackAndFamilyFilter(t *testing.T) {
+	t.Run("dual_stack_client_against_ipv4_only_server", func(t *testing.T) {
+		environment := startMASQUEConfigured(t, []int{3}, 3, true, 1280, nil, nil, func(server, client *option.Options) {
+			clientEndpoint := client.Endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
+			clientEndpoint.Address = []netip.Prefix{
+				netip.MustParsePrefix("10.8.0.50/24"),
+				netip.MustParsePrefix("fd00::50/64"),
+			}
+			clientEndpoint.AddressMode = "request"
+		})
+		testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
+		testSuitOpenVPN(t, environment.serverProxyPort, reserveOpenVPNEchoPort(t), "10.8.0.50")
+	})
+
+	t.Run("ipv4_only_client_against_dual_stack_server", func(t *testing.T) {
+		environment := startMASQUEConfigured(t, []int{3}, 3, true, 1280, nil, nil, func(server, client *option.Options) {
+			serverEndpoint := server.Endpoints[0].Options.(*option.MASQUEServerEndpointOptions)
+			serverEndpoint.Address = []netip.Prefix{
+				netip.MustParsePrefix("10.8.0.1/24"),
+				netip.MustParsePrefix("fd80:8::1/64"),
+			}
+			clientEndpoint := client.Endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
+			clientEndpoint.Address = []netip.Prefix{netip.MustParsePrefix("10.8.0.51/24")}
+			clientEndpoint.AddressMode = "request"
+		})
+		testSuitOpenVPN(t, environment.clientProxyPort, reserveOpenVPNEchoPort(t), masqueServerAddress)
+		testSuitOpenVPN(t, environment.serverProxyPort, reserveOpenVPNEchoPort(t), "10.8.0.51")
+	})
 }

@@ -18,7 +18,8 @@
   "users": [
     {
       "username": "",
-      "password": ""
+      "password": "",
+      "address": []
     }
   ],
   "tls": {},
@@ -62,6 +63,25 @@ TLS is required for `3`.
 HTTP users, verified by the `Authorization` header.
 
 No authentication required if empty.
+
+Each entry supports an optional `address` field (a bare IP string or a list of bare IPs, at most one IPv4 and one IPv6) to reserve fixed tunnel IP address(es) for that authenticated username. Omitting `address` or setting it to `[]` preserves the existing dynamic pool allocation behavior.
+
+- A user with reserved `address` must have a non-empty `username` that does not collide with any other entry in `users`.
+- Each reserved address must be a bare IP (CIDR prefixes such as `10.80.1.8/24` belong on the client) belonging to and assignable within a configured top-level `address` pool of the same IP family, and must be unique across all users.
+- Reserved addresses are skipped by the dynamic allocator and cannot be claimed by other peers via `advertise_routes`, even while the owner is offline. If a reserved address is already occupied by an active or handshaking session, the new session is rejected with `503 Service Unavailable` for the client to retry.
+- For authenticated dynamic users without a reservation for an IP family (and in anonymous mode when `users` is empty), if a client sends an explicit RFC 9484 `ADDRESS_REQUEST` for a host IP that is assignable within the matching pool, currently unoccupied, and not reserved for another user, the server adopts that IP for the session; otherwise the server rejects the request per RFC 9484 without switching addresses. Unlike `users[].address`, a client-requested IP is not permanently reserved after the session disconnects.
+- In dual-stack configurations, reserving only one IP family (for example IPv4) keeps existing dynamic allocation for the other family.
+
+Example with reserved IPv4, dual-stack, and dynamic users:
+
+```json
+"address": ["10.80.1.1/24", "fd00::1/64"],
+"users": [
+  { "username": "b", "password": "<password>", "address": "10.80.1.8" },
+  { "username": "c", "password": "<password>", "address": ["10.80.1.9", "fd00::9"] },
+  { "username": "other", "password": "<password>" }
+]
+```
 
 ### h3_congestion_control
 
