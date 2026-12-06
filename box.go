@@ -3,6 +3,9 @@ package box
 import (
 	"context"
 	"io"
+	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -63,6 +66,10 @@ type Box struct {
 	ntpService          *ntp.Service
 	scope               *adapter.Scope
 	reloadChan          chan struct{}
+	preStartAccess      sync.Mutex
+	preStarted          bool
+	preStartErr         error
+	closed              atomic.Bool
 }
 
 type Options struct {
@@ -231,6 +238,7 @@ func New(options Options) (instance *Box, err error) {
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
 	providerManager := provider.NewManager(ctx, logFactory.NewLogger("provider"), providerRegistry)
 	service.MustRegister[adapter.EndpointManager](ctx, endpointManager)
+	service.MustRegister[*endpoint.StartupGraph](ctx, endpoint.NewStartupGraph())
 	service.MustRegister[adapter.InboundManager](ctx, inboundManager)
 	service.MustRegister[adapter.OutboundManager](ctx, outboundManager)
 	service.MustRegister[adapter.ProviderManager](ctx, providerManager)
@@ -635,6 +643,21 @@ func (s *Box) startInternalServices(stage adapter.StartStage) error {
 }
 
 func (s *Box) preStart() error {
+	s.preStartAccess.Lock()
+	defer s.preStartAccess.Unlock()
+	if s.closed.Load() {
+		return os.ErrClosed
+	}
+	if s.preStarted {
+		return s.preStartErr
+	}
+	err := s.runPreStart()
+	s.preStarted = true
+	s.preStartErr = err
+	return err
+}
+
+func (s *Box) runPreStart() error {
 	// This applies to every box, including a replacement configuration without
 	// an eBPF inbound. Do not start new network resources while stale hooks or
 	// routes from a previous box remain.
@@ -774,6 +797,7 @@ func (s *Box) start() error {
 }
 
 func (s *Box) Close() error {
+	s.closed.Store(true)
 	return s.scope.Close()
 }
 
