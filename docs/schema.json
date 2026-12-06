@@ -4856,6 +4856,13 @@
                 }
               ]
             },
+            "address_mode": {
+              "type": "string",
+              "enum": [
+                "static",
+                "request"
+              ]
+            },
             "advertise_routes": {
               "type": "array",
               "items": {
@@ -4987,6 +4994,9 @@
                   },
                   "capsule_include_context_id": {
                     "type": "null"
+                  },
+                  "address_mode": {
+                    "const": ""
                   },
                   "warp": {
                     "properties": {
@@ -5348,6 +5358,41 @@
                       "tls"
                     ]
                   }
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "address_mode": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "address_mode"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "address": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "address"
                 ]
               }
             }
