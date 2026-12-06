@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/certificate"
@@ -81,7 +82,15 @@ func (p *CertificateProvider) Start(stage adapter.StartStage, scope *adapter.Sco
 }
 
 func (p *CertificateProvider) GetCertificate(clientHello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if p.endpoint == nil || !p.endpoint.started.Load() {
+	if p.endpoint == nil {
+		return nil, E.New("Tailscale is not ready yet")
+	}
+	waitCtx, cancel := context.WithTimeout(clientHello.Context(), time.Minute)
+	defer cancel()
+	if err := p.endpoint.waitReady(waitCtx, M.Socksaddr{}, false); err != nil {
+		return nil, err
+	}
+	if !p.endpoint.started.Load() {
 		return nil, E.New("Tailscale is not ready yet")
 	}
 	p.access.Lock()

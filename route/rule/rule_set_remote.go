@@ -155,7 +155,16 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 		return E.New("rule-set is updating")
 	}
 	defer s.updating.Store(false)
-	s.logger.DebugContext(ctx, "updating rule-set ", s.tag, " from URL: ", s.url)
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	if ctx != s.ctx {
+		stop := context.AfterFunc(s.ctx, cancelFetch)
+		defer stop()
+	}
+	s.logger.DebugContext(fetchCtx, "updating rule-set ", s.tag, " from URL: ", s.url)
 	request, err := http.NewRequest("GET", s.url, nil)
 	if err != nil {
 		return err
@@ -166,7 +175,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	if !isStart {
 		defer s.httpClient.CloseIdleConnections()
 	}
-	response, err := s.httpClient.Do(request.WithContext(ctx))
+	response, err := s.httpClient.Do(request.WithContext(fetchCtx))
 	if err != nil {
 		return err
 	}

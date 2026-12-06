@@ -20,7 +20,7 @@ func TestEndpointPausedPeerNetworkRecovery(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				endpoint, manager, bind := newTestEndpoint(t)
 				// Public RFC 7748 test keys; no real network endpoint is needed.
-				if err := endpoint.device.IpcSet("private_key=77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a\n" +
+				if err := endpoint.device.Load().IpcSet("private_key=77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a\n" +
 					"public_key=de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f\n" +
 					"persistent_keepalive_interval=1\n"); err != nil {
 					t.Fatal(err)

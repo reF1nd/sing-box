@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -60,12 +61,14 @@ type LifecycleService interface {
 }
 
 type Scope struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	logger   log.ContextLogger
-	access   sync.Mutex
-	cleanups []func() error
-	children map[Lifecycle]*Scope
+	ctx          context.Context
+	cancel       context.CancelFunc
+	logger       log.ContextLogger
+	access       sync.Mutex
+	closed       bool
+	activeStarts int
+	cleanups     []func() error
+	children     map[Lifecycle]*Scope
 }
 
 func NewScope(ctx context.Context, logger log.ContextLogger) *Scope {
@@ -84,12 +87,28 @@ func (s *Scope) Context() context.Context {
 
 func (s *Scope) Add(cleanup func() error) {
 	s.access.Lock()
+	if s.closed && s.activeStarts == 0 {
+		s.access.Unlock()
+		err := runCleanups([]func() error{cleanup})
+		if err != nil && s.logger != nil {
+			s.logger.Error(err)
+		}
+		return
+	}
 	s.cleanups = append(s.cleanups, cleanup)
 	s.access.Unlock()
 }
 
 func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error {
 	s.access.Lock()
+	if s.closed {
+		err := s.ctx.Err()
+		s.access.Unlock()
+		if err != nil {
+			return err
+		}
+		return os.ErrClosed
+	}
 	err := s.ctx.Err()
 	if err != nil {
 		s.access.Unlock()
@@ -113,25 +132,72 @@ func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error 
 		})
 	}
 	s.access.Unlock()
+
+	child.access.Lock()
+	if child.closed {
+		childErr := child.ctx.Err()
+		child.access.Unlock()
+		if childErr == nil {
+			childErr = os.ErrClosed
+		}
+		return E.Cause(childErr, stage, " ", name)
+	}
+	child.activeStarts++
+	child.access.Unlock()
+
 	done := LogElapsed(s.logger, stage, " ", name)
 	monitor := taskmonitor.New(s.logger, C.StartTimeout)
 	monitor.Start(stage, " ", name)
 	err = component.Start(stage, child)
 	monitor.Finish()
 	done()
+
+	child.access.Lock()
+	child.activeStarts--
+	var lateCleanups []func() error
+	if child.closed && child.activeStarts == 0 {
+		lateCleanups = child.cleanups
+		child.cleanups = nil
+		child.children = nil
+	}
+	childClosed := child.closed
+	childCtxErr := child.ctx.Err()
+	child.access.Unlock()
+
+	if len(lateCleanups) > 0 {
+		lateCloseErr := runCleanups(lateCleanups)
+		if lateCloseErr != nil && s.logger != nil {
+			s.logger.Error(E.Cause(lateCloseErr, "close ", name))
+		}
+	}
 	if err != nil {
 		return E.Cause(err, stage, " ", name)
+	}
+	if childClosed {
+		if childCtxErr == nil {
+			childCtxErr = os.ErrClosed
+		}
+		return E.Cause(childCtxErr, stage, " ", name)
 	}
 	return nil
 }
 
 func (s *Scope) Close() error {
 	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
+		return nil
+	}
+	s.closed = true
 	s.cancel()
 	cleanups := s.cleanups
 	s.cleanups = nil
 	s.children = nil
 	s.access.Unlock()
+	return runCleanups(cleanups)
+}
+
+func runCleanups(cleanups []func() error) error {
 	var cleanupErrors []error
 	for _, cleanup := range slices.Backward(cleanups) {
 		cleanupErrors = append(cleanupErrors, E.Expand(cleanup())...)

@@ -3,10 +3,14 @@ package box
 import (
 	"context"
 	"io"
+	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	boxCertificate "github.com/sagernet/sing-box/adapter/certificate"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/adapter/provider"
@@ -40,6 +44,11 @@ import (
 
 var _ adapter.SimpleLifecycle = (*Box)(nil)
 
+type boxPhaseState struct {
+	done bool
+	err  error
+}
+
 type Box struct {
 	createdAt           time.Time
 	debugOptions        option.DebugOptions
@@ -62,6 +71,11 @@ type Box struct {
 	ntpService          *ntp.Service
 	scope               *adapter.Scope
 	reloadChan          chan struct{}
+	preStartAccess      sync.Mutex
+	loggerPhase         boxPhaseState
+	coreInitPhase       boxPhaseState
+	coreStartPhase      boxPhaseState
+	closed              atomic.Bool
 }
 
 type Options struct {
@@ -234,6 +248,7 @@ func New(options Options) (instance *Box, err error) {
 	serviceManager := boxService.NewManager(serviceRegistry)
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
 	providerManager := provider.NewManager(ctx, logFactory.NewLogger("provider"), providerRegistry)
+	service.MustRegister[*endpoint.StartupGraph](ctx, endpoint.NewStartupGraph())
 	service.MustRegister[adapter.InboundManager](ctx, inboundManager)
 	service.MustRegister[adapter.OutboundManager](ctx, outboundManager)
 	service.MustRegister[adapter.ProviderManager](ctx, providerManager)
@@ -634,7 +649,24 @@ func (s *Box) startServices(stage adapter.StartStage, services []adapter.Lifecyc
 	return nil
 }
 
+func (s *Box) runSharedPhaseLocked(state *boxPhaseState, fn func() error) error {
+	if s.closed.Load() {
+		return os.ErrClosed
+	}
+	if state.done {
+		return state.err
+	}
+	err := fn()
+	state.done = true
+	state.err = err
+	return err
+}
+
 func (s *Box) startLoggerAndDebug() error {
+	return s.runSharedPhaseLocked(&s.loggerPhase, s.runStartLoggerAndDebug)
+}
+
+func (s *Box) runStartLoggerAndDebug() error {
 	// This applies to every box, including a replacement configuration without
 	// an eBPF inbound. Do not start new network resources while stale hooks or
 	// routes from a previous box remain.
@@ -661,6 +693,10 @@ func (s *Box) startLoggerAndDebug() error {
 }
 
 func (s *Box) initializeCore() error {
+	return s.runSharedPhaseLocked(&s.coreInitPhase, s.runInitializeCore)
+}
+
+func (s *Box) runInitializeCore() error {
 	err := s.startServices(adapter.StartStateInitialize, s.baseServices)
 	if err != nil {
 		return err
@@ -678,6 +714,10 @@ func (s *Box) initializeCore() error {
 }
 
 func (s *Box) startCore() error {
+	return s.runSharedPhaseLocked(&s.coreStartPhase, s.runStartCore)
+}
+
+func (s *Box) runStartCore() error {
 	err := s.startComponents(adapter.StartStateStart,
 		boxComponent{"network", s.network},
 		boxComponent{"outbound", s.outbound},
@@ -699,6 +739,11 @@ func (s *Box) startCore() error {
 }
 
 func (s *Box) preStart() error {
+	s.preStartAccess.Lock()
+	defer s.preStartAccess.Unlock()
+	if s.closed.Load() {
+		return os.ErrClosed
+	}
 	err := s.startLoggerAndDebug()
 	if err != nil {
 		return err
@@ -711,6 +756,11 @@ func (s *Box) preStart() error {
 }
 
 func (s *Box) start() error {
+	s.preStartAccess.Lock()
+	defer s.preStartAccess.Unlock()
+	if s.closed.Load() {
+		return os.ErrClosed
+	}
 	err := s.startLoggerAndDebug()
 	if err != nil {
 		return err
@@ -796,6 +846,7 @@ func (s *Box) start() error {
 }
 
 func (s *Box) Close() error {
+	s.closed.Store(true)
 	return s.scope.Close()
 }
 
