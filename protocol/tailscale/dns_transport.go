@@ -419,6 +419,20 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
+	if t.endpoint != nil && !t.endpoint.isReadyForDestination(M.Socksaddr{}, false) {
+		go func() {
+			if err := t.endpoint.waitReady(ctx, M.Socksaddr{}, false); err != nil {
+				callback(nil, err)
+				return
+			}
+			t.exchangeReadyAsync(ctx, message, callback)
+		}()
+		return
+	}
+	t.exchangeReadyAsync(ctx, message, callback)
+}
+
+func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	if t.acceptSearchDomain && mDNS.CountLabel(message.Question[0].Name) == 1 {
 		t.exchangeWithSearchDomains(ctx, message, callback)
 		return

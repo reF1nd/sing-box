@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/compatible"
 	"github.com/sagernet/sing-box/common/interrupt"
 	C "github.com/sagernet/sing-box/constant"
@@ -413,6 +414,17 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 				return nil, response, exchangeDone, nil
 			}
 			if !loaded {
+				break
+			}
+			contextTransport, transportTagLoaded := adapter.DNSTransportTagFromContext(ctx)
+			if transportTagLoaded && transport.Tag() == contextTransport {
+				return nil, nil, exchangeDone, E.New("DNS query loopback in transport[", contextTransport, "]")
+			}
+			// Endpoint underlay/peer resolutions run on their own context without
+			// the outer query's transport tag. Avoid blocking on an in-flight
+			// deduplication entry that may itself be waiting on this endpoint;
+			// proceeding directly lets endpoint self-cycle detection fail fast.
+			if endpoint.StartupOwnerFromContext(ctx) != nil {
 				break
 			}
 			if !allowWait {

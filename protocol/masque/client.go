@@ -58,8 +58,11 @@ type ClientEndpoint struct {
 	mtu                  uint32
 	hasStaticAddress     bool
 	onDemand             bool
+	startup              *endpoint.StartupCoordinator
+	startupGraph         *endpoint.StartupGraph
 	stateAccess          sync.Mutex
 	deviceStarted        bool
+	deviceStartErr       error
 	state                atomic.Pointer[clientState]
 }
 
@@ -159,7 +162,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			}
 		}
 	}
-	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, tlsOptions, options.DomainResolver, http.ClientOptions{
+	startup := endpoint.NewStartupCoordinator(tag)
+	httpClient, err := http.NewClientWithTLS(ctx, logger, endpoint.WrapUnderlayDialer(outboundDialer, startup.Node()), options.ServerOptions, tlsOptions, options.DomainResolver, http.ClientOptions{
 		ClientCertificate:      clientCertProvider,
 		Authority:              authority,
 		Username:               options.Username,
@@ -189,6 +193,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		mtu:                  options.MTU,
 		hasStaticAddress:     len(options.Address) > 0,
 		onDemand:             options.OnDemand,
+		startup:              startup,
+		startupGraph:         endpoint.StartupGraphFromContext(ctx),
 	}
 	clientEndpoint.state.Store(&clientState{})
 	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), slices.Clone(options.Address))
@@ -222,6 +228,7 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		c.device = tunnelDevice
 		c.deviceOptions = nil
 		scope.Add(c.client.Close)
+		c.startup.Initialize(scope, c.logger, true, nil)
 	case adapter.StartStateStart:
 		if c.hasStaticAddress {
 			c.stateAccess.Lock()
@@ -232,18 +239,38 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			}
 		}
 	case adapter.StartStatePostStart:
-		c.client.Start()
+		if err := c.ensureStarted(scope.Context()); err != nil {
+			return err
+		}
+		c.startup.EnableInbound()
 	}
 	return nil
+}
+
+func (c *ClientEndpoint) ensureStarted(ctx context.Context) error {
+	if err := endpoint.CheckDirectSelf(ctx, c.startup.Node()); err != nil {
+		return err
+	}
+	return c.startup.EnsureStarted(ctx, c.startupGraph, func(scope *adapter.Scope) error {
+		c.client.Start()
+		return nil
+	})
 }
 
 func (c *ClientEndpoint) startDeviceLocked() error {
 	if c.deviceStarted {
 		return nil
 	}
+	if c.hasStaticAddress && c.deviceStartErr != nil {
+		return c.deviceStartErr
+	}
 	err := c.device.Start()
 	if err != nil {
-		return E.Cause(err, "start device")
+		err = E.Cause(err, "start device")
+		if c.hasStaticAddress {
+			c.deviceStartErr = err
+		}
+		return err
 	}
 	c.deviceStarted = true
 	return nil
@@ -315,16 +342,32 @@ func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
 }
 
 func (c *ClientEndpoint) waitReady(ctx context.Context) error {
-	if !c.onDemand {
-		if !c.client.Ready() {
-			return E.New("endpoint is not ready yet")
-		}
+	if err := c.ensureStarted(ctx); err != nil {
+		return err
+	}
+	if c.client.Ready() {
+		c.startup.MarkReady()
 		return nil
 	}
-	c.client.Resume()
+	if !c.onDemand && (c.startup.EverReady() || c.client.EverReady()) {
+		return E.New("endpoint is not ready yet")
+	}
+	releaseWait, err := c.startupGraph.BeginWait(ctx, c.startup.Node())
+	if err != nil {
+		return err
+	}
+	defer releaseWait()
+	if c.onDemand {
+		c.client.Resume()
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancel()
-	return c.client.WaitReady(waitCtx)
+	err = c.client.WaitReady(waitCtx)
+	if err != nil {
+		return err
+	}
+	c.startup.MarkReady()
+	return nil
 }
 
 func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
@@ -359,10 +402,16 @@ func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (c *ClientEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if !c.startup.InboundReady() {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	return c.judgeFlow(c.ctx, c, c.state.Load().localAddresses, network, source, destination, firstPacket)
 }
 
 func (c *ClientEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if !c.startup.InboundReady() {
+		return
+	}
 	c.newDNSPacket(log.ContextWithNewID(c.ctx), c, payload, source, destination, writer)
 }
 
@@ -389,10 +438,18 @@ func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !c.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("MASQUE inbound is not ready yet"))
+		return
+	}
 	c.newConnection(ctx, c, c.state.Load().localAddresses, conn, source, destination, onClose)
 }
 
 func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !c.startup.InboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("MASQUE inbound is not ready yet"))
+		return
+	}
 	c.newPacketConnection(ctx, c, c.state.Load().localAddresses, conn, source, destination, onClose)
 }
 

@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -75,10 +76,13 @@ type Client struct {
 	access             sync.Mutex
 	dialCancel         context.CancelFunc
 	current            *clientSession
-	suspended          bool
-	restarting         bool
-	resetting          int
-	attemptInterrupted bool
+	suspended             bool
+	restarting            bool
+	resetting             int
+	attemptInterrupted    bool
+	started               bool
+	closed                bool
+	everReady             bool
 	lastError             error
 	stateUpdated          chan struct{}
 	loopDone              chan struct{}
@@ -134,16 +138,34 @@ func NewClient(options ClientOptions) (*Client, error) {
 }
 
 func (c *Client) Start() {
+	c.access.Lock()
+	if c.started || c.closed {
+		c.access.Unlock()
+		return
+	}
+	c.started = true
 	c.loopDone = make(chan struct{})
+	c.access.Unlock()
 	go c.loop()
 }
 
 func (c *Client) Close() error {
+	c.access.Lock()
+	c.closed = true
+	loopDone := c.loopDone
+	c.notifyStateLocked()
+	c.access.Unlock()
 	c.cancel()
-	if c.loopDone != nil {
-		<-c.loopDone
+	if loopDone != nil {
+		<-loopDone
 	}
 	return c.httpClient.Close()
+}
+
+func (c *Client) EverReady() bool {
+	c.access.Lock()
+	defer c.access.Unlock()
+	return c.everReady
 }
 
 func (c *Client) notifyStateLocked() {
@@ -319,9 +341,12 @@ func (c *Client) Ready() bool {
 func (c *Client) WaitReady(ctx context.Context) error {
 	for {
 		c.access.Lock()
+		started := c.started
+		closed := c.closed
+		suspended := c.suspended
 		current := c.current
 		ready := false
-		if current != nil && !c.suspended && !c.restarting && current.ctx.Err() == nil {
+		if current != nil && !suspended && !c.restarting && current.ctx.Err() == nil {
 			current.access.Lock()
 			ready = current.ready
 			current.access.Unlock()
@@ -331,6 +356,15 @@ func (c *Client) WaitReady(ctx context.Context) error {
 		c.access.Unlock()
 		if ready {
 			return nil
+		}
+		if closed {
+			return net.ErrClosed
+		}
+		if !started {
+			return E.New("endpoint is not ready yet")
+		}
+		if suspended {
+			return E.New("suspended")
 		}
 		if current == nil && lastError != nil {
 			return lastError
@@ -360,9 +394,9 @@ func (c *Client) Suspend() {
 		c.attemptInterrupted = true
 		c.current.cancel(E.New("suspended"))
 	}
+	c.httpClient.SetKeepIdleConnections(false)
 	c.notifyStateLocked()
 	c.access.Unlock()
-	c.httpClient.SetKeepIdleConnections(false)
 }
 
 func (c *Client) Resume() {
@@ -512,6 +546,7 @@ func (s *clientSession) updateConfiguration(configuration Configuration) error {
 		s.access.Lock()
 		s.ready = true
 		s.access.Unlock()
+		s.client.everReady = true
 		s.client.lastError = nil
 		s.client.notifyStateLocked()
 	}

@@ -1,6 +1,8 @@
 package masque
 
 import (
+	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,19 +10,25 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-box/transport/masque"
 	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 	"github.com/stretchr/testify/require"
 )
@@ -132,6 +140,15 @@ func (d *countingDevice) PortMTU() uint32 {
 }
 
 func (d *countingDevice) FrontHeadroom() int { return 0 }
+
+func (d *countingDevice) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		_, _ = io.Copy(io.Discard, c2)
+	}()
+	return c1, nil
+}
 
 func (d *countingDevice) Close() error {
 	d.closeCount.Add(1)
@@ -394,4 +411,208 @@ func TestClientEndpointStaticStartFailurePropagates(t *testing.T) {
 	require.Equal(t, int32(1), countingDev.startCount.Load())
 	require.False(t, ep.deviceStarted)
 	require.False(t, ep.state.Load().configured)
+}
+
+func startFakeStaticUpgradeServer(t *testing.T, onUpgrade func(conn net.Conn, reader *bufio.Reader)) netip.AddrPort {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				reader := bufio.NewReader(c)
+				req, reqErr := http.ReadRequest(reader)
+				if reqErr != nil {
+					return
+				}
+				_ = req.Body.Close()
+				_, err := io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n\r\n")
+				if err != nil {
+					return
+				}
+				if onUpgrade != nil {
+					onUpgrade(c, reader)
+					return
+				}
+				_, _ = io.Copy(io.Discard, reader)
+			}(conn)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).AddrPort()
+}
+
+func TestClientEndpointStaticDeviceColdStartRaces(t *testing.T) {
+	staticPrefix := netip.MustParsePrefix("10.80.2.5/24")
+
+	for _, order := range []string{"start_before_callback", "callback_before_start", "concurrent_overlap"} {
+		t.Run(order, func(t *testing.T) {
+			upgradeSent := make(chan struct{}, 1)
+			var onUpgrade func(conn net.Conn, reader *bufio.Reader)
+			if order == "concurrent_overlap" {
+				onUpgrade = func(conn net.Conn, reader *bufio.Reader) {
+					select {
+					case upgradeSent <- struct{}{}:
+					default:
+					}
+					_, _ = io.Copy(io.Discard, reader)
+				}
+			}
+			serverAddr := startFakeStaticUpgradeServer(t, onUpgrade)
+
+			ctx := service.ContextWith[adapter.NetworkManager](t.Context(), warpTestNetworkManager{})
+			ctx = service.ContextWithPtr(ctx, endpoint.NewStartupGraph())
+			recLog := newRecordingLogger()
+
+			rawEP, err := NewClientEndpoint(ctx, nil, recLog, "mq-cold", option.MASQUEClientEndpointOptions{
+				ServerOptions: option.ServerOptions{
+					Server:     serverAddr.Addr().String(),
+					ServerPort: serverAddr.Port(),
+				},
+				MASQUEEndpointOptions: option.MASQUEEndpointOptions{
+					System: true,
+				},
+				Version:                1,
+				DisableVersionFallback: true,
+				Address:                []netip.Prefix{staticPrefix},
+			})
+			require.NoError(t, err)
+			ep := rawEP.(*ClientEndpoint)
+
+			countingDev := newCountingDevice(ep.deviceOptions.Configuration)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enterOnce, releaseOnce sync.Once
+			if order == "concurrent_overlap" {
+				countingDev.onStart = func() error {
+					enterOnce.Do(func() { close(entered) })
+					<-release
+					return nil
+				}
+				t.Cleanup(func() {
+					releaseOnce.Do(func() { close(release) })
+				})
+			}
+
+			scope := adapter.NewScope(ctx, recLog)
+			t.Cleanup(func() { require.NoError(t, scope.Close()) })
+			ep.device = countingDev
+			ep.deviceOptions = nil
+			scope.Add(countingDev.Close)
+			scope.Add(ep.client.Close)
+			ep.startup.Initialize(scope, recLog, true, nil)
+
+			switch order {
+			case "start_before_callback":
+				require.NoError(t, ep.Start(adapter.StartStateStart, scope))
+				require.Equal(t, int32(1), countingDev.startCount.Load())
+				conn, dialErr := ep.DialContext(t.Context(), "tcp", M.ParseSocksaddr("10.80.2.1:80"))
+				require.NoError(t, dialErr)
+				require.NoError(t, conn.Close())
+			case "callback_before_start":
+				conn, dialErr := ep.DialContext(t.Context(), "tcp", M.ParseSocksaddr("10.80.2.1:80"))
+				require.NoError(t, dialErr)
+				require.NoError(t, conn.Close())
+				require.Equal(t, int32(1), countingDev.startCount.Load())
+				require.NoError(t, ep.Start(adapter.StartStateStart, scope))
+			case "concurrent_overlap":
+				var wg sync.WaitGroup
+				var startErr, dialErr error
+				var conn net.Conn
+				wg.Go(func() {
+					startErr = ep.Start(adapter.StartStateStart, scope)
+				})
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for StartStateStart to enter device.Start")
+				}
+				wg.Go(func() {
+					conn, dialErr = ep.DialContext(t.Context(), "tcp", M.ParseSocksaddr("10.80.2.1:80"))
+				})
+				select {
+				case <-upgradeSent:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for cold-start MASQUE upgrade to reach UpdateConfiguration")
+				}
+				releaseOnce.Do(func() { close(release) })
+				wg.Wait()
+				require.NoError(t, startErr)
+				require.NoError(t, dialErr)
+				require.NoError(t, conn.Close())
+			}
+
+			require.Equal(t, int32(1), countingDev.startCount.Load(), "device.Start must run exactly once")
+			require.True(t, ep.state.Load().configured)
+			v4, _ := ep.PortAddresses()
+			require.Equal(t, staticPrefix.Addr(), v4)
+		})
+	}
+}
+
+func TestClientEndpointStaticDeviceStartFailureSharedAcrossColdStart(t *testing.T) {
+	staticPrefix := netip.MustParsePrefix("10.80.2.9/24")
+
+	for _, first := range []string{"callback_first", "start_first"} {
+		t.Run(first, func(t *testing.T) {
+			ctx := service.ContextWith[adapter.NetworkManager](t.Context(), warpTestNetworkManager{})
+			ctx = service.ContextWithPtr(ctx, endpoint.NewStartupGraph())
+			recLog := newRecordingLogger()
+
+			rawEP, err := NewClientEndpoint(ctx, nil, recLog, "mq-cold-fail", option.MASQUEClientEndpointOptions{
+				ServerOptions: option.ServerOptions{
+					Server:     "127.0.0.1",
+					ServerPort: 443,
+				},
+				MASQUEEndpointOptions: option.MASQUEEndpointOptions{
+					System: true,
+				},
+				Version:                1,
+				DisableVersionFallback: true,
+				Address:                []netip.Prefix{staticPrefix},
+			})
+			require.NoError(t, err)
+			ep := rawEP.(*ClientEndpoint)
+
+			wantErr := errors.New("system TUN start failed after stack start")
+			countingDev := newCountingDevice(ep.deviceOptions.Configuration)
+			countingDev.startErr = wantErr
+
+			scope := adapter.NewScope(ctx, recLog)
+			ep.device = countingDev
+			ep.deviceOptions = nil
+			scope.Add(countingDev.Close)
+			scope.Add(ep.client.Close)
+			ep.startup.Initialize(scope, recLog, true, nil)
+
+			var err1, err2 error
+			if first == "callback_first" {
+				err1 = ep.UpdateConfiguration(masque.Configuration{Address: []netip.Prefix{staticPrefix}})
+				err2 = ep.Start(adapter.StartStateStart, scope)
+			} else {
+				err1 = ep.Start(adapter.StartStateStart, scope)
+				err2 = ep.UpdateConfiguration(masque.Configuration{Address: []netip.Prefix{staticPrefix}})
+			}
+			require.ErrorIs(t, err1, wantErr)
+			require.ErrorIs(t, err2, wantErr)
+			require.Equal(t, int32(1), countingDev.startCount.Load(), "failed static device must not be started a second time")
+			require.False(t, ep.state.Load().configured)
+
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- scope.Close()
+			}()
+			select {
+			case closeErr := <-closeDone:
+				require.NoError(t, closeErr)
+			case <-time.After(3 * time.Second):
+				t.Fatal("scope.Close blocked after static device start failure")
+			}
+		})
+	}
 }
