@@ -48,6 +48,9 @@ func (t *Endpoint) UpstreamPort() any {
 }
 
 func (t *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if !t.startup.InboundReady() {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	inet4Address, inet6Address := t.PortAddresses()
 	if destination.Addr() == inet4Address || destination.Addr() == inet6Address {
 		if t.systemInterface {
@@ -86,6 +89,9 @@ func (t *Endpoint) JudgeFlow(network uint8, source netip.AddrPort, destination n
 }
 
 func (t *Endpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if !t.startup.InboundReady() {
+		return
+	}
 	ctx := log.ContextWithNewID(t.ctx)
 	var metadata adapter.InboundContext
 	metadata.Inbound = t.Tag()
