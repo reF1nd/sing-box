@@ -93,6 +93,9 @@ func (s *session) loopDatagram() {
 	for {
 		datagram, err := s.datagrams.ReceiveDatagram(s.ctx)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return
+			}
 			s.cancel(err)
 			return
 		}
@@ -198,10 +201,15 @@ func (s *session) readControlCapsule(capsuleType uint64, length int) error {
 		if len(addresses) == 0 {
 			return E.New("empty ADDRESS_REQUEST capsule")
 		}
+		seenRequestIDs := make(map[uint64]struct{}, len(addresses))
 		for _, address := range addresses {
 			if address.RequestID == 0 {
 				return E.New("ADDRESS_REQUEST capsule with zero request ID")
 			}
+			if _, duplicate := seenRequestIDs[address.RequestID]; duplicate {
+				return E.New("ADDRESS_REQUEST capsule with duplicate request ID: ", address.RequestID)
+			}
+			seenRequestIDs[address.RequestID] = struct{}{}
 		}
 		return s.handler.handleAddressRequest(addresses)
 	default:
@@ -222,52 +230,85 @@ func (s *session) writeCapsule(capsule *buf.Buffer) error {
 }
 
 func (s *session) writePackets(buffers []*buf.Buffer) error {
+	return s.writePacketsFiltered(buffers, nil)
+}
+
+func (s *session) writePacketsFiltered(buffers []*buf.Buffer, allow func([]byte) bool) error {
 	if len(buffers) == 0 {
 		return nil
 	}
-	if s.datagrams == nil && s.rawDatagramCapsules {
+	if s.datagrams == nil {
 		s.writeAccess.Lock()
 		defer s.writeAccess.Unlock()
-		return transportHTTP.WriteDatagramCapsules(s.stream, buffers)
+		capsules := buffers[:0]
+		for _, buffer := range buffers {
+			if allow != nil && !allow(buffer.Bytes()) {
+				buffer.Release()
+				continue
+			}
+			if !s.rawDatagramCapsules {
+				buffer = transportHTTP.PrependContextID(buffer)
+			}
+			capsules = append(capsules, buffer)
+		}
+		if len(capsules) == 0 {
+			return nil
+		}
+		return transportHTTP.WriteDatagramCapsules(s.stream, capsules)
 	}
 	capsules := buffers[:0]
 	for i, buffer := range buffers {
-		datagram := transportHTTP.PrependContextID(buffer)
-		if s.datagrams != nil {
-			var err error
-			if ipStream, ok := s.datagrams.(transportHTTP.IPDatagramStream); ok {
-				err = ipStream.SendIPDatagram(datagram.Bytes())
-			} else {
-				err = s.datagrams.SendDatagram(datagram.Bytes())
-			}
-			var tooLarge *transportHTTP.DatagramTooLargeError
-			switch {
-			case err == nil:
-				datagram.Release()
-				continue
-			case errors.As(err, &tooLarge):
-				mtu := tooLarge.MaxPayloadSize - 1
-				if mtu >= minimumLinkMTU {
-					datagram.Advance(1)
-					s.handler.handlePacketTooBig(datagram, mtu)
-					continue
-				}
-				err = E.Cause1(transportHTTP.ErrHTTP3Unavailable, E.New("QUIC connection is unable to carry ", minimumLinkMTU, " bytes packets"))
-			case errors.Is(err, transportHTTP.ErrDatagramUnsupported):
-				capsules = append(capsules, datagram)
-				continue
-			}
-			datagram.Release()
-			buf.ReleaseMulti(capsules)
-			buf.ReleaseMulti(buffers[i+1:])
-			return err
+		if allow != nil && !allow(buffer.Bytes()) {
+			buffer.Release()
+			continue
 		}
-		capsules = append(capsules, datagram)
+		datagram := transportHTTP.PrependContextID(buffer)
+		var err error
+		if ipStream, ok := s.datagrams.(transportHTTP.IPDatagramStream); ok {
+			err = ipStream.SendIPDatagram(datagram.Bytes())
+		} else {
+			err = s.datagrams.SendDatagram(datagram.Bytes())
+		}
+		var tooLarge *transportHTTP.DatagramTooLargeError
+		switch {
+		case err == nil:
+			datagram.Release()
+			continue
+		case errors.As(err, &tooLarge):
+			mtu := tooLarge.MaxPayloadSize - 1
+			if mtu >= minimumLinkMTU {
+				datagram.Advance(1)
+				s.handler.handlePacketTooBig(datagram, mtu)
+				continue
+			}
+			err = E.Cause1(transportHTTP.ErrHTTP3Unavailable, E.New("QUIC connection is unable to carry ", minimumLinkMTU, " bytes packets"))
+		case errors.Is(err, transportHTTP.ErrDatagramUnsupported):
+			capsules = append(capsules, datagram)
+			continue
+		}
+		datagram.Release()
+		buf.ReleaseMulti(capsules)
+		buf.ReleaseMulti(buffers[i+1:])
+		return err
 	}
 	if len(capsules) == 0 {
 		return nil
 	}
 	s.writeAccess.Lock()
 	defer s.writeAccess.Unlock()
+	if allow != nil {
+		filtered := capsules[:0]
+		for _, datagram := range capsules {
+			if datagram.Len() <= 1 || !allow(datagram.Bytes()[1:]) {
+				datagram.Release()
+				continue
+			}
+			filtered = append(filtered, datagram)
+		}
+		capsules = filtered
+		if len(capsules) == 0 {
+			return nil
+		}
+	}
 	return transportHTTP.WriteDatagramCapsules(s.stream, capsules)
 }
