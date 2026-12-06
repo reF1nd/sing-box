@@ -14,6 +14,10 @@ Android (via the Remote Control feature), or the
 
 The server also accepts [gRPC-Web](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md) requests.
 
+The bundled `sing-box api` client can query this service. For eBPF runtime
+diagnostics, use `sing-box api ebpf`; add `--deep` for on-demand inspection of
+owned programs and maps. See [eBPF troubleshooting](/manual/misc/ebpf-troubleshooting/).
+
 ### Structure
 
 ```json

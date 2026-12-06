@@ -60,6 +60,7 @@ go build -tags "tag_a tag_b" ./cmd/sing-box
 | `with_clash_api`                   | :material-check:     | Build with Clash API support, see [Clash API](/configuration/experimental/clash-api/).                                                                                                                                                                                                                                         |
 | `with_v2ray_api`                   | :material-close:️    | Build with V2Ray API support, see [V2Ray API](/configuration/experimental/v2ray-api/).                                                                                                                                                                                                                                         |
 | `with_gvisor`                      | :material-close:     | Build with gVisor support, required by the deprecated `gvisor` / `mixed` [Tun stacks](/configuration/inbound/tun#stack).                                                                                                                                                                   |
+| `with_ebpf`                        | :material-close:     | Build the pure-Go runtime for the experimental eBPF inbound on Linux or Android. See [eBPF inbound](/configuration/inbound/ebpf/).                                                                                                                                                                                             |
 | `with_embedded_tor` (CGO required) | :material-close:️    | Build with embedded Tor support, see [Tor outbound](/configuration/outbound/tor/).                                                                                                                                                                                                                                             |
 | `with_tailscale`                   | :material-check:     | Build with Tailscale support, see [Tailscale endpoint](/configuration/endpoint/tailscale).                                                                                                                                                                                                                                     |
 | `with_ccm`                         | :material-check:     | Build with Claude Code Multiplexer service support.                                                                                                                                                                                                                                                                            |
@@ -70,6 +71,16 @@ go build -tags "tag_a tag_b" ./cmd/sing-box
 | `tfogo_checklinkname0`             | :material-check:     | Indicates the build uses the `-checklinkname=0` linker flag. Required together with `badlinkname`.                                                                                                                                                                                                                            |
 
 It is not recommended to change the default build tag list unless you really know what you are adding.
+
+### eBPF
+
+The `with_ebpf` build tag enables the eBPF inbound on Linux and Android.
+Embedded objects are supplied by sing-ebpf; normal builds do not require cgo,
+an Android NDK, clang or libbpf.
+
+Native sources, object generation and ABI maintenance belong to
+[sing-ebpf](https://github.com/CHIZI-0618/sing-ebpf/blob/v0.1.0-beta.4/DEVELOPING.md).
+See [Kernel requirements](/manual/misc/ebpf-kernel-requirements/) for deployment.
 
 ## :material-wrench: Linker Flags
 
