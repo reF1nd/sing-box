@@ -16,6 +16,7 @@ import (
 
 	"github.com/sagernet/cors"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
@@ -214,7 +215,7 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 			}
 		}
-		s.checkAndDownloadExternalUI(forceUpdate)
+		s.checkAndDownloadExternalUIContext(endpoint.ContextWithStartupDial(s.ctx), forceUpdate)
 		if s.externalUI != "" && s.externalUIUpdateInterval > 0 {
 			s.updateDone = make(chan struct{})
 			go s.loopUpdate()

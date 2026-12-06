@@ -216,7 +216,7 @@ func newTestEndpoint(t *testing.T) (*Endpoint, pause.Manager, *testEndpointBind)
 		done:         make(chan struct{}),
 		returnDevice: &returnDeviceWrapper{},
 	}
-	endpoint.device = wgDevice
+	endpoint.device.Store(wgDevice)
 	endpoint.pauseCallback = pauseManager.RegisterCallback(endpoint.onPauseUpdated)
 	t.Cleanup(func() { _ = endpoint.Close() })
 	if err := wgDevice.Up(); err != nil {
