@@ -18,18 +18,28 @@ import (
 type testMASQUEEndpointRegistry struct{}
 
 func (testMASQUEEndpointRegistry) OptionTypes() []string {
-	return []string{"masque-client"}
+	return []string{"masque-client", "masque-server"}
 }
 
 func (testMASQUEEndpointRegistry) CreateOptions(endpointType string) (any, bool) {
-	if endpointType == "masque-client" {
+	switch endpointType {
+	case "masque-client":
 		return new(MASQUEClientEndpointOptions), true
+	case "masque-server":
+		return new(MASQUEServerEndpointOptions), true
+	default:
+		return nil, false
 	}
-	return nil, false
 }
 
+type testEmptyCertProviderRegistry struct{}
+
+func (testEmptyCertProviderRegistry) OptionTypes() []string          { return nil }
+func (testEmptyCertProviderRegistry) CreateOptions(string) (any, bool) { return nil, false }
+
 func newTestMASQUEEndpointContext(ctx context.Context) context.Context {
-	return service.ContextWith[EndpointOptionsRegistry](ctx, testMASQUEEndpointRegistry{})
+	ctx = service.ContextWith[EndpointOptionsRegistry](ctx, testMASQUEEndpointRegistry{})
+	return service.ContextWith[CertificateProviderOptionsRegistry](ctx, testEmptyCertProviderRegistry{})
 }
 
 func TestMASQUEInnerResolverJSON(t *testing.T) {
@@ -105,6 +115,162 @@ func TestMASQUEClientStaticAddressOptions(t *testing.T) {
 		}
 		require.ErrorContains(t, options.Validate(), "invalid address")
 	})
+
+	t.Run("static_mode_default_and_explicit_allows_multiple_prefixes_per_family", func(t *testing.T) {
+		for _, cfg := range []string{
+			`{"address":["10.80.1.8/24","10.80.1.9/24"]}`,
+			`{"address":["fd00::8/64","fd00::9/64"],"address_mode":"static"}`,
+		} {
+			var options MASQUEClientEndpointOptions
+			require.NoError(t, json.UnmarshalContext(t.Context(), []byte(cfg), &options), cfg)
+			require.NoError(t, options.Validate(), cfg)
+		}
+	})
+
+	t.Run("request_mode_rejects_duplicate_family_and_mapped_ipv6", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  string
+			want string
+		}{
+			{"duplicate_ipv4", `{"address":["10.80.1.8/24","10.80.1.9/24"],"address_mode":"request"}`, "multiple IPv4"},
+			{"duplicate_ipv6", `{"address":["fd00::8/64","fd00::9/64"],"address_mode":"request"}`, "multiple IPv6"},
+			{"ipv4_mapped_ipv6", `{"address":"::ffff:10.80.1.8/120","address_mode":"request"}`, "invalid address"},
+			{"unknown_address_mode", `{"address":"10.80.1.8/24","address_mode":"auto"}`, "unknown address_mode"},
+			{"address_mode_without_address", `{"address_mode":"request"}`, "address_mode requires address"},
+			{"address_mode_with_empty_address", `{"address":[],"address_mode":"static"}`, "address_mode requires address"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var options MASQUEClientEndpointOptions
+				err := json.UnmarshalContext(t.Context(), []byte(tc.cfg), &options)
+				require.ErrorContains(t, err, tc.want)
+			})
+		}
+	})
+}
+
+func TestMASQUEServerUserAddressOptions(t *testing.T) {
+	epCtx := newTestMASQUEEndpointContext(t.Context())
+
+	t.Run("legacy_and_reserved_users_roundtrip", func(t *testing.T) {
+		raw := `{
+			"type": "masque-server",
+			"tag": "mq-hub",
+			"address": ["10.80.1.1/24", "fd00::1/64"],
+			"users": [
+				{"username": "b", "password": "pb", "address": "10.80.1.8"},
+				{"username": "c", "password": "pc", "address": ["10.80.1.9", "fd00::9"]},
+				{"username": "d", "password": "pd", "address": []},
+				{"username": "other", "password": "po"}
+			]
+		}`
+		var ep Endpoint
+		require.NoError(t, json.UnmarshalContext(epCtx, []byte(raw), &ep))
+		opts := ep.Options.(*MASQUEServerEndpointOptions)
+		require.Len(t, opts.Users, 4)
+		require.Equal(t, []netip.Addr{netip.MustParseAddr("10.80.1.8")}, []netip.Addr(opts.Users[0].Address))
+		require.Equal(t, []netip.Addr{netip.MustParseAddr("10.80.1.9"), netip.MustParseAddr("fd00::9")}, []netip.Addr(opts.Users[1].Address))
+		require.Empty(t, opts.Users[2].Address)
+		require.Nil(t, opts.Users[3].Address)
+
+		encoded, err := json.Marshal(opts)
+		require.NoError(t, err)
+		var decoded MASQUEServerEndpointOptions
+		require.NoError(t, json.UnmarshalContext(t.Context(), encoded, &decoded))
+		require.Equal(t, opts.Users[0], decoded.Users[0])
+		require.Equal(t, opts.Users[1], decoded.Users[1])
+		require.Empty(t, decoded.Users[2].Address)
+		require.Nil(t, decoded.Users[3].Address)
+	})
+
+	t.Run("anonymous_without_users", func(t *testing.T) {
+		var options MASQUEServerEndpointOptions
+		require.NoError(t, json.UnmarshalContext(t.Context(), []byte(`{"address":"10.80.1.1/24"}`), &options))
+		require.Nil(t, options.Users)
+	})
+
+	t.Run("cidr_in_user_address_rejected", func(t *testing.T) {
+		var options MASQUEServerEndpointOptions
+		err := json.UnmarshalContext(t.Context(), []byte(`{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","address":"10.80.1.8/24"}]}`), &options)
+		require.Error(t, err)
+	})
+
+	t.Run("unknown_user_field_rejected", func(t *testing.T) {
+		for _, cfg := range []string{
+			`{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","addresses":"10.80.1.8"}]}`,
+			`{"version":2,"address":"10.80.1.1/24","users":[{"username":"b","password":"p","addresses":"10.80.1.8"}]}`,
+			`{"version":1,"address":"10.80.1.1/24","users":[{"username":"b","password":"p","addresses":"10.80.1.8"}]}`,
+		} {
+			var options MASQUEServerEndpointOptions
+			err := json.UnmarshalContext(t.Context(), []byte(cfg), &options)
+			require.ErrorContains(t, err, "unknown field", cfg)
+		}
+	})
+
+	t.Run("null_and_object_user_address_rejected", func(t *testing.T) {
+		for _, cfg := range []string{
+			`{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","address":null}]}`,
+			`{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","Address":null}]}`,
+			`{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","address":["10.80.1.8",null]}]}`,
+			`{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","address":{"ip":"10.80.1.8"}}]}`,
+		} {
+			var options MASQUEServerEndpointOptions
+			require.Error(t, json.UnmarshalContext(t.Context(), []byte(cfg), &options), cfg)
+
+			var ep Endpoint
+			epJSON := `{"type":"masque-server","tag":"mq-hub",` + cfg[1:]
+			require.Error(t, json.UnmarshalContext(epCtx, []byte(epJSON), &ep), epJSON)
+		}
+	})
+}
+
+func TestMASQUEServerSchemaParity(t *testing.T) {
+	epCtx := newTestMASQUEEndpointContext(t.Context())
+	rawSchema, err := schema.Generate(epCtx, reflect.TypeFor[MASQUEServerEndpointOptions]())
+	require.NoError(t, err)
+	var root map[string]any
+	require.NoError(t, stdJSON.Unmarshal(rawSchema, &root))
+
+	validCases := []struct {
+		name string
+		cfg  string
+	}{
+		{"anonymous", `{"address":"10.80.1.1/24"}`},
+		{"legacy_user", `{"address":"10.80.1.1/24","users":[{"username":"other","password":"p"}]}`},
+		{"empty_address_list", `{"address":"10.80.1.1/24","users":[{"username":"other","password":"p","address":[]}]}`},
+		{"single_ipv4", `{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","address":"10.80.1.8"}]}`},
+		{"dual_stack_array", `{"address":["10.80.1.1/24","fd00::1/64"],"users":[{"username":"b","password":"p","address":["10.80.1.8","fd00::8"]}]}`},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			var doc any
+			require.NoError(t, stdJSON.Unmarshal([]byte(tc.cfg), &doc))
+			require.True(t, evalTestSchema(root, root, doc), "schema rejected valid config %s", tc.cfg)
+
+			var ep Endpoint
+			epJSON := `{"type":"masque-server","tag":"mq-hub",` + tc.cfg[1:]
+			require.NoError(t, json.UnmarshalContext(epCtx, []byte(epJSON), &ep), "runtime rejected valid config %s", epJSON)
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		cfg  string
+	}{
+		{"unknown_user_field", `{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","addresses":"10.80.1.8"}]}`},
+		{"non_string_address", `{"address":"10.80.1.1/24","users":[{"username":"b","password":"p","address":123}]}`},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			var doc any
+			require.NoError(t, stdJSON.Unmarshal([]byte(tc.cfg), &doc))
+			require.False(t, evalTestSchema(root, root, doc), "schema accepted invalid config %s", tc.cfg)
+
+			var ep Endpoint
+			epJSON := `{"type":"masque-server","tag":"mq-hub",` + tc.cfg[1:]
+			require.Error(t, json.UnmarshalContext(epCtx, []byte(epJSON), &ep), "runtime accepted invalid config %s", epJSON)
+		})
+	}
 }
 
 func TestMASQUEClientWARPOptionsValidation(t *testing.T) {
@@ -161,6 +327,8 @@ func TestMASQUEClientWARPOptionsValidation(t *testing.T) {
 		{"http2_connect_mode_extended", `{"http2_connect_mode":"extended","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "http2_connect_mode"},
 		{"capsule_include_context_id_false", `{"capsule_include_context_id":false,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "capsule_include_context_id"},
 		{"capsule_include_context_id_true", `{"capsule_include_context_id":true,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "capsule_include_context_id"},
+		{"address_mode_static", `{"address_mode":"static","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "address_mode"},
+		{"address_mode_request", `{"address_mode":"request","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "address_mode"},
 		{"h2_advertise_routes", `{"version":2,"address":"172.16.0.2/32","advertise_routes":["10.0.0.0/8"],"warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`, "advertise_routes"},
 		{"apple_engine", `{"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"engine":"apple"}}`, "go TLS engine"},
 		{"windows_engine", `{"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"engine":"windows"}}`, "go TLS engine"},
@@ -202,6 +370,8 @@ func TestMASQUEClientWARPSchemaParity(t *testing.T) {
 		{"rfc_default", `{"server":"127.0.0.1","server_port":443}`},
 		{"rfc_empty_address", `{"server":"127.0.0.1","server_port":443,"address":[]}`},
 		{"rfc_static_address", `{"server":"127.0.0.1","server_port":443,"address":"10.0.0.7/24"}`},
+		{"rfc_static_address_explicit_static", `{"server":"127.0.0.1","server_port":443,"address":"10.0.0.7/24","address_mode":"static"}`},
+		{"rfc_static_address_explicit_request", `{"server":"127.0.0.1","server_port":443,"address":"10.0.0.7/24","address_mode":"request"}`},
 		{"warp_h3_peer_pub", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
 		{"warp_h3_explicit_go_engine", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"engine":"go"}}`},
 		{"warp_h3_routes", `{"server":"162.159.198.1","server_port":443,"version":3,"address":["172.16.0.2/32","2606:4700:110::2/128"],"advertise_routes":["10.0.0.0/8"],"warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
@@ -240,6 +410,10 @@ func TestMASQUEClientWARPSchemaParity(t *testing.T) {
 		{"http2_connect_mode", `{"server":"162.159.198.1","server_port":443,"http2_connect_mode":"plain","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
 		{"capsule_include_context_id_false", `{"server":"162.159.198.1","server_port":443,"capsule_include_context_id":false,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
 		{"capsule_include_context_id_true", `{"server":"162.159.198.1","server_port":443,"capsule_include_context_id":true,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"warp_address_mode_static", `{"server":"162.159.198.1","server_port":443,"address_mode":"static","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"warp_address_mode_request", `{"server":"162.159.198.1","server_port":443,"address_mode":"request","address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
+		{"address_mode_without_address", `{"server":"127.0.0.1","server_port":443,"address_mode":"request"}`},
+		{"address_mode_with_empty_address", `{"server":"127.0.0.1","server_port":443,"address":[],"address_mode":"static"}`},
 		{"h2_advertise_routes", `{"server":"162.159.198.2","server_port":443,"version":2,"address":"172.16.0.2/32","advertise_routes":["10.0.0.0/8"],"warp":{"enabled":true,"private_key":"k","peer_public_key":"p"}}`},
 		{"apple_engine", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"engine":"apple"}}`},
 		{"reality", `{"server":"162.159.198.1","server_port":443,"address":"172.16.0.2/32","warp":{"enabled":true,"private_key":"k","peer_public_key":"p"},"tls":{"reality":{"enabled":true}}}`},

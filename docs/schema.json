@@ -4189,6 +4189,13 @@
                 }
               ]
             },
+            "address_mode": {
+              "type": "string",
+              "enum": [
+                "static",
+                "request"
+              ]
+            },
             "advertise_routes": {
               "type": "array",
               "items": {
@@ -4320,6 +4327,9 @@
                   },
                   "capsule_include_context_id": {
                     "type": "null"
+                  },
+                  "address_mode": {
+                    "const": ""
                   },
                   "warp": {
                     "properties": {
@@ -4683,6 +4693,41 @@
                   }
                 ]
               }
+            },
+            {
+              "if": {
+                "properties": {
+                  "address_mode": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "address_mode"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "address": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "address"
+                ]
+              }
             }
           ]
         },
@@ -4822,7 +4867,7 @@
             "users": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/User"
+                "$ref": "#/$defs/MASQUEServerUser"
               }
             },
             "version": {
@@ -10811,6 +10856,31 @@
         },
         "timestamp": {
           "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MASQUEServerUser": {
+      "type": "object",
+      "properties": {
+        "username": {
+          "type": "string"
+        },
+        "password": {
+          "type": "string"
+        },
+        "address": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IPAddress"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/IPAddress"
+              }
+            }
+          ]
         }
       },
       "additionalProperties": false

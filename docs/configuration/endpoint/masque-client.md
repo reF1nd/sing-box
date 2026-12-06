@@ -25,6 +25,7 @@
   "capsule_include_context_id": true,
   "tls": {},
   "address": [],
+  // "address_mode": "static",
   "advertise_routes": [],
   "warp": {
     "enabled": false,
@@ -142,9 +143,29 @@ Required for HTTP/3.
 
 Static local tunnel addresses in CIDR notation, for example `192.0.2.2/32` and `2001:db8::2/128`.
 
-If empty, the client requests addresses from the server.
-When configured, the local tunnel device is initialized and started with these addresses during endpoint startup (allowing local inbounds to bind the address when `system` is `true` before the tunnel connects). The client uses these addresses on every connection and ignores address assignments from the server.
-The client accepts packets destined for these prefixes in addition to [advertise_routes](#advertise_routes).
+If empty, the client requests addresses from the server via standard wildcard `ADDRESS_REQUEST` negotiation (receiving dynamic or server-reserved host addresses).
+When configured, the local tunnel device is initialized and started with these addresses during endpoint startup (allowing local inbounds to bind the address when `system` is `true` before the tunnel connects).
+
+How configured addresses are used on the tunnel is controlled by [address_mode](#address_mode) (defaulting to `static` when omitted, matching upstream behavior).
+In Cloudflare WARP mode (`warp.enabled` is `true`), `address` is always purely static: once the WARP tunnel is established, the client uses these addresses for tunnel traffic, skips `ADDRESS_REQUEST`, and ignores server address capsules.
+
+### address_mode
+
+Selects how static [address](#address) entries are handled on standard (non-WARP) connections. Requires `address` to be non-empty and cannot be set when `warp.enabled` is `true`.
+
+Available values:
+
+- `static` (default when omitted): uses the configured prefixes directly on every connection, skips `ADDRESS_REQUEST`, ignores server `ADDRESS_ASSIGN`, accepts packets destined for these prefixes in addition to [advertise_routes](#advertise_routes), and allows multiple prefixes per IP family. Matches official sing-box behavior.
+- `request`: strict RFC 9484 negotiation (at most one IPv4 and one IPv6 prefix, no IPv4-mapped IPv6). The client sends explicit host `ADDRESS_REQUEST` entries (for example `10.80.1.8/32` while preserving the local interface prefix `10.80.1.8/24`) and waits for the server to confirm every configured address before marking the session ready, forwarding tunnel traffic, or advertising routes. If the server account has a matching `users[].address` reservation, or has no reservation for that family and the requested IP is assignable and currently unoccupied in the server's pool (not reserved for another user), the server adopts the requested IP. If any requested address is rejected, occupied, reserved for another user, out of range, or assigned a different IP (such as by an official server that ignores explicit requests), the client fails without falling back to another IP or downgrading HTTP versions, and retries with reconnect backoff. Configuring only one IP family enables only that family locally even when the server is dual-stack; configuring both IPv4 and IPv6 requires both families to be confirmed.
+
+Example for strict fixed-address negotiation (previous fork configs that configured `address` without `address_mode` must add `"address_mode": "request"` to retain strict negotiation):
+
+```json
+{
+  "address": ["10.80.1.8/24"],
+  "address_mode": "request"
+}
+```
 
 ### advertise_routes
 
@@ -165,7 +186,7 @@ When `warp.enabled` is `true`:
 - When `version` is omitted/`0` or `3` and `disable_version_fallback` is `false` (default), HTTP/3 unavailability falls back to same-endpoint WARP HTTP/2 (`server`/`server_port` must accept both QUIC/UDP and WARP HTTP/2/TCP, such as Cloudflare's `.2:443` dual-protocol endpoints). Active HTTP/2 sessions stay established and probe HTTP/3 again on the next reconnect after backoff expires or upon network change. Set `disable_version_fallback` to `true` to lock to HTTP/3 only; explicit `version: 2` is locked to WARP HTTP/2 only.
 - In builds without QUIC support (`!with_quic`), omitting `version` (or setting `0`) automatically uses WARP HTTP/2 regardless of `disable_version_fallback`, while explicit `version: 3` fails with QUIC-not-included.
 - TLS is enabled automatically with default SNI `consumer-masque.cloudflareclient.com` (override via `tls.server_name`, for example `zt-masque.cloudflareclient.com` for Zero Trust). Default HTTP authority is `cloudflareaccess.com` (`cloudflareaccess.com:443` for HTTP/2) and default HTTP/3 path is `/`.
-- `username`, `password`, `protocol`, `http2_connect_mode`, `capsule_include_context_id`, system TLS engines (`apple` / `windows`), `tls.reality`, `tls.utls` when `version` is omitted/`0` or `3`, and `advertise_routes` with explicit `version: 2` are not supported.
+- `username`, `password`, `protocol`, `http2_connect_mode`, `capsule_include_context_id`, `address_mode`, system TLS engines (`apple` / `windows`), `tls.reality`, `tls.utls` when `version` is omitted/`0` or `3`, and `advertise_routes` with explicit `version: 2` are not supported.
 
 #### warp.enabled
 

@@ -25,6 +25,7 @@
   "capsule_include_context_id": true,
   "tls": {},
   "address": [],
+  // "address_mode": "static",
   "advertise_routes": [],
   "warp": {
     "enabled": false,
@@ -142,9 +143,29 @@ HTTP/3 需要 TLS。
 
 以 CIDR 格式指定的本地静态隧道地址，例如 `192.0.2.2/32` 和 `2001:db8::2/128`。
 
-留空时，客户端向服务器请求分配地址。
-配置后，本地隧道设备会在 endpoint 启动阶段即使用这些地址创建并启动（`system` 为 `true` 时允许本机入站在隧道建连前直接监听该地址）；客户端在每次连接时使用这些地址，并忽略服务器下发的地址。
-客户端接收目标地址属于这些前缀或 [advertise_routes](#advertise_routes) 中所列前缀的数据包。
+留空或设为 `[]` 时，客户端发送标准通配 `ADDRESS_REQUEST` 协商，自动接收动态或服务端通过 `users[].address` 保留的主机地址（`/32` 或 `/128`）。
+显式配置时，本地隧道设备会在 endpoint 启动阶段即使用这些地址创建并启动（`system` 为 `true` 时允许本机入站在隧道建连前直接监听该地址）。
+
+普通连接下静态地址的协商方式由 [address_mode](#address_mode) 控制（省略时默认为 `static`，与官方 sing-box 行为一致）。
+在 Cloudflare WARP 模式（`warp.enabled` 为 `true`）下，`address` 始终保持纯静态行为：WARP 隧道建立后直接使用这些地址转发流量、跳过 `ADDRESS_REQUEST` 并忽略服务端地址 capsule。
+
+### address_mode
+
+选择普通（非 WARP）连接下静态 [address](#address) 的处理模式。要求 `address` 非空，且在 `warp.enabled` 为 `true` 时不可设置。
+
+可用值：
+
+- `static`（省略时的默认值）：每次连接直接使用配置的前缀，跳过 `ADDRESS_REQUEST`，忽略服务器下发的 `ADDRESS_ASSIGN`，接收目标地址属于这些前缀或 [advertise_routes](#advertise_routes) 的数据包，并允许同一地址族配置多个前缀。与官方 sing-box 行为一致。
+- `request`：严格 RFC 9484 显式地址协商（每个地址族最多一个前缀，且不支持 IPv4 映射的 IPv6）。客户端会发送显式 `ADDRESS_REQUEST` 主机请求（例如本机配置 `10.80.1.8/24` 保留网段前缀和直连路由，线上请求 `10.80.1.8/32`）；全部请求地址获得服务端精确确认后，会话才就绪并开始转发隧道流量、通告路由。若服务端该账号配置了匹配的 `users[].address`，或未配置该族保留项且请求的 IP 在服务端同族池内可分配、当前未被占用、且不属于其他用户的保留地址，服务端会采用该 IP。若任一请求地址被拒绝、已占用、属于他人保留、越界或被服务端分配了其他 IP（例如连接不接受显式请求的官方服务端），客户端将直接报错并断开、不做退让且不触发 HTTP 版本回退，按重连退避重试。仅配置单栈地址时本地仅启用该地址族（即使服务端为双栈）；同时配置 IPv4 与 IPv6 时须双栈全部获批，不会降级为单栈。
+
+严格固定地址协商示例（旧 fork 配置若原先仅填写 `address` 并依赖显式地址协商，升级后请补充 `"address_mode": "request"`）：
+
+```json
+{
+  "address": ["10.80.1.8/24"],
+  "address_mode": "request"
+}
+```
 
 ### advertise_routes
 
@@ -165,7 +186,7 @@ Cloudflare WARP MASQUE 兼容模式（基于 HTTP/3 或 HTTP/2 的 `cf-connect-i
 - 当 `version` 省略/`0` 或设为 `3` 且 `disable_version_fallback` 为 `false`（默认）时，HTTP/3 不可用会自动回退到**同端点**的 WARP HTTP/2（要求 `server`/`server_port` 同时支持 QUIC/UDP 与 WARP HTTP/2/TCP，例如 Cloudflare 的 `.2:443` 双协议端点）。已建连的 HTTP/2 会话保持稳定，待下次重连且退避到期或网络切换后重新探测 HTTP/3。设为 `disable_version_fallback: true` 可锁定纯 HTTP/3；显式 `version: 2` 始终锁定纯 WARP HTTP/2。
 - 在不包含 QUIC 的构建（`!with_quic`）中，省略 `version`（或设为 `0`）会无视 `disable_version_fallback` 自动落到 WARP HTTP/2；显式 `version: 3` 仍会报不支持 QUIC 错误。
 - 自动启用 TLS，默认 SNI 为 `consumer-masque.cloudflareclient.com`（Zero Trust 可通过 `tls.server_name` 覆写为 `zt-masque.cloudflareclient.com`）；默认 HTTP authority 为 `cloudflareaccess.com`（HTTP/2 为 `cloudflareaccess.com:443`），HTTP/3 默认路径为 `/`。
-- 不支持 `username`、`password`、`protocol`、`http2_connect_mode`、`capsule_include_context_id`、系统 TLS 引擎（`apple` / `windows`）、`tls.reality`、`version` 省略/`0`/`3` 下的 `tls.utls` 以及显式 `version: 2` 下的 `advertise_routes`。
+- 不支持 `username`、`password`、`protocol`、`http2_connect_mode`、`capsule_include_context_id`、`address_mode`、系统 TLS 引擎（`apple` / `windows`）、`tls.reality`、`version` 省略/`0`/`3` 下的 `tls.utls` 以及显式 `version: 2` 下的 `advertise_routes`。
 
 #### warp.enabled
 
