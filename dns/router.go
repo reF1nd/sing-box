@@ -44,6 +44,7 @@ type Router struct {
 	outbound               adapter.OutboundManager
 	powerManager           *powerreport.Manager
 	client                 adapter.DNSClient
+	clientStartOnce        sync.Once
 	rawRules               []option.DNSRule
 	rules                  []adapter.DNSRule
 	defaultDomainStrategy  C.DomainStrategy
@@ -149,6 +150,10 @@ func (r *Router) Initialize(rules []option.DNSRule) error {
 func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
 	switch stage {
+	case adapter.StartStateInitialize:
+		monitor.Start("initialize DNS client")
+		r.clientStartOnce.Do(r.client.Start)
+		monitor.Finish()
 	case adapter.StartStateStart:
 		scope.Add(func() error {
 			r.rulesAccess.Lock()
@@ -161,7 +166,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return nil
 		})
 		monitor.Start("initialize DNS client")
-		r.client.Start()
+		r.clientStartOnce.Do(r.client.Start)
 		monitor.Finish()
 
 		monitor.Start("initialize DNS rules")

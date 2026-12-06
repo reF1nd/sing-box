@@ -37,7 +37,11 @@ func (c *HTTPStartContext) Register(transport HTTPTransport) {
 }
 
 func (c *HTTPStartContext) Close() {
-	for _, transport := range c.transports {
+	c.access.Lock()
+	transports := c.transports
+	c.transports = nil
+	c.access.Unlock()
+	for _, transport := range transports {
 		transport.CloseIdleConnections()
 	}
 }
