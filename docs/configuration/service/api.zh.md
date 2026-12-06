@@ -12,6 +12,10 @@ sing-box API 服务是用于观察与控制正在运行的 sing-box 实例的 gR
 
 服务器同时接受 [gRPC-Web](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md) 请求。
 
+可使用内置的 `sing-box api` 客户端查询该服务。
+使用 `sing-box api ebpf` 查看 eBPF 运行诊断，添加 `--deep` 按需检查所属程序和 map。
+参阅 [eBPF 问题排查](/zh/manual/misc/ebpf-troubleshooting/)。
+
 ### 结构
 
 ```json

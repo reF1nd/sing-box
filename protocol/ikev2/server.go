@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -277,8 +278,64 @@ func (s *ServerEndpoint) listenUDP(scope *adapter.Scope, port uint16) (net.Packe
 	if err != nil {
 		return nil, err
 	}
-	scope.Add(udpListener.Close)
+	var selfBypassTarget net.PacketConn = packetConn
+	if rawUDPConn := udpListener.UDPConn(); rawUDPConn != nil {
+		selfBypassTarget = rawUDPConn
+	}
+	if err = dialer.RegisterEBPFSelfBypassPacketConn(s.network, selfBypassTarget); err != nil {
+		_ = udpListener.Close()
+		return nil, err
+	}
+	var selfBypassCleanup func()
+	if syscallConn, ok := selfBypassTarget.(syscall.Conn); ok {
+		if rawConn, rawErr := syscallConn.SyscallConn(); rawErr == nil {
+			selfBypassCleanup = dialer.EBPFSelfBypassCleanup(s.network, rawConn)
+		}
+	}
+	scope.Add(func() error {
+		if selfBypassCleanup != nil {
+			selfBypassCleanup()
+		}
+		return udpListener.Close()
+	})
+	if selfBypassCleanup != nil {
+		packetConn = &ikev2SelfBypassPacketConn{
+			NetPacketConn: bufio.NewPacketConn(packetConn),
+			cleanup:       selfBypassCleanup,
+		}
+	}
 	return packetConn, nil
+}
+
+type ikev2SelfBypassPacketConn struct {
+	N.NetPacketConn
+	cleanup func()
+}
+
+func (c *ikev2SelfBypassPacketConn) Close() error {
+	if c.cleanup != nil {
+		c.cleanup()
+	}
+	return c.NetPacketConn.Close()
+}
+
+func (c *ikev2SelfBypassPacketConn) SyscallConn() (syscall.RawConn, error) {
+	if syscallConn, ok := c.NetPacketConn.(syscall.Conn); ok {
+		return syscallConn.SyscallConn()
+	}
+	return nil, E.New("underlying packet connection does not implement syscall.Conn")
+}
+
+func (c *ikev2SelfBypassPacketConn) Upstream() any {
+	return c.NetPacketConn
+}
+
+func (c *ikev2SelfBypassPacketConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *ikev2SelfBypassPacketConn) WriterReplaceable() bool {
+	return true
 }
 
 func (s *ServerEndpoint) readLoop(ctx context.Context) {

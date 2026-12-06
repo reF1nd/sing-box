@@ -69,6 +69,7 @@ go build -tags "tag_a tag_b" ./cmd/sing-box
 | `with_clash_api`                   | :material-check:  | Build with Clash API support, see [Clash API](/zh/configuration/experimental/clash-api/).                                                                                                                                                                                                                                         |
 | `with_v2ray_api`                   | :material-close:️ | Build with V2Ray API support, see [V2Ray API](/zh/configuration/experimental/v2ray-api/).                                                                                                                                                                                                                                         |
 | `with_gvisor`                      | :material-close:  | 构建 gVisor 支持，已弃用的 `gvisor` / `mixed` [Tun 栈](/zh/configuration/inbound/tun#stack) 需要。                                                                                                                                                                   |
+| `with_ebpf`                        | :material-close:  | 在 Linux 或 Android 上构建纯 Go 运行时的实验性 eBPF 入站，参阅 [eBPF 入站](/zh/configuration/inbound/ebpf/)。                                                                                                                                                                                                                              |
 | `with_embedded_tor` (CGO required) | :material-close:️ | Build with embedded Tor support, see [Tor outbound](/zh/configuration/outbound/tor/).                                                                                                                                                                                                                                             |
 | `with_tailscale`                   | :material-check:  | 构建 Tailscale 支持，参阅 [Tailscale 端点](/zh/configuration/endpoint/tailscale)。                                                                                                                                                                                                                                                         |
 | `with_ccm`                         | :material-check:  | 构建 Claude Code Multiplexer 服务支持。                                                                                                                                                                                                                                                                                              |
@@ -79,6 +80,15 @@ go build -tags "tag_a tag_b" ./cmd/sing-box
 | `tfogo_checklinkname0`             | :material-check:  | 表示构建使用 `-checklinkname=0` 链接器标志，需要与 `badlinkname` 一起使用。                                                                                                                                                                                                                                                          |
 
 除非您确实知道您正在启用什么，否则不建议更改默认构建标签列表。
+
+### eBPF
+
+`with_ebpf` 编译标签在 Linux 和 Android 上启用 eBPF 入站。
+嵌入对象由 sing-ebpf 提供，普通构建不需要 cgo、Android NDK、clang 或 libbpf。
+
+原生源码、对象生成和 ABI 维护说明集中在
+[sing-ebpf](https://github.com/CHIZI-0618/sing-ebpf/blob/v0.1.0-beta.4/DEVELOPING.md)。
+部署要求参阅[内核要求](/zh/manual/misc/ebpf-kernel-requirements/)。
 
 ## :material-wrench: 链接器标志
 
