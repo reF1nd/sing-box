@@ -33,6 +33,7 @@ func RegisterEndpoint(registry *endpoint.Registry) {
 }
 
 type endpointHandler interface {
+	inboundReady() bool
 	inboundContext(source netip.Addr) adapter.InboundContext
 	outboundDialer(ctx context.Context) (N.Dialer, error)
 }
@@ -166,6 +167,9 @@ func (e *endpointBase) DetachReturn(returnPath tun.Return) error {
 }
 
 func (e *endpointBase) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if !e.handler.inboundReady() {
+		return tun.FlowVerdict{Action: tun.ActionAccept}
+	}
 	if e.device.IsLocalAddress(destination.Addr()) {
 		if e.system {
 			return tun.FlowVerdict{Action: tun.ActionAccept}
@@ -176,6 +180,9 @@ func (e *endpointBase) JudgeFlow(network uint8, source netip.AddrPort, destinati
 }
 
 func (e *endpointBase) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	if !e.handler.inboundReady() {
+		return
+	}
 	ctx := log.ContextWithNewID(e.ctx)
 	metadata := e.handler.inboundContext(source.Addr)
 	metadata.Network = N.NetworkUDP
@@ -202,6 +209,10 @@ func (e *endpointBase) connectionContext(source, destination M.Socksaddr) adapte
 }
 
 func (e *endpointBase) NewConnectionEx(ctx context.Context, conn net.Conn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !e.handler.inboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("SSTP inbound is not ready yet"))
+		return
+	}
 	metadata := e.connectionContext(source, destination)
 	e.logger.InfoContext(ctx, "inbound connection from ", source)
 	e.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
@@ -209,6 +220,10 @@ func (e *endpointBase) NewConnectionEx(ctx context.Context, conn net.Conn, sourc
 }
 
 func (e *endpointBase) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !e.handler.inboundReady() {
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("SSTP inbound is not ready yet"))
+		return
+	}
 	metadata := e.connectionContext(source, destination)
 	if metadata.OriginDestination.IsValid() {
 		conn = bufio.NewNATPacketConn(bufio.NewNetPacketConn(conn), destination, metadata.Destination)

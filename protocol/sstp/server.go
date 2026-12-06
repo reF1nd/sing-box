@@ -142,6 +142,10 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	return nil
 }
 
+func (s *ServerEndpoint) inboundReady() bool {
+	return true
+}
+
 func (s *ServerEndpoint) inboundContext(source netip.Addr) adapter.InboundContext {
 	return adapter.InboundContext{Inbound: s.Tag(), InboundType: s.Type(), User: s.server.AuthenticatedUsername(source)}
 }
