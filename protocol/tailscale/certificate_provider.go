@@ -74,18 +74,22 @@ func (p *CertificateProvider) Start(stage adapter.StartStage, scope *adapter.Sco
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	if err := p.endpoint.ensureStarted(scope.Context()); err != nil {
+		return E.Cause(err, "start tailscale endpoint ", p.endpointTag)
+	}
 	localClient, err := p.endpoint.Server().LocalClient()
 	if err != nil {
 		return E.Cause(err, "initialize tailscale local client for endpoint ", p.endpointTag)
 	}
 	originalDial := localClient.Dial
-	localClient.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if originalDial != nil && addr == "local-tailscaled.sock:80" {
-			return originalDial(ctx, network, addr)
-		}
-		return p.dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
+	p.localClient = &local.Client{
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if originalDial != nil && addr == "local-tailscaled.sock:80" {
+				return originalDial(ctx, network, addr)
+			}
+			return p.dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
+		},
 	}
-	p.localClient = localClient
 	return nil
 }
 

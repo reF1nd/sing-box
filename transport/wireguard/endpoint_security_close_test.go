@@ -82,12 +82,13 @@ func TestEndpointStartIpcSetFailureDoesNotLeakSecrets(t *testing.T) {
 		},
 		tunDevice:    tunDev,
 		returnDevice: &returnDeviceWrapper{Device: tunDev},
+		resolveCtx:   t.Context(),
 		pauseUpdated: make(chan struct{}),
 		done:         make(chan struct{}),
 	}
 	defer endpoint.Close()
 
-	err := endpoint.Start(true)
+	err := endpoint.StartDevice()
 	require.Error(t, err)
 	errText := err.Error()
 	require.NotContains(t, errText, privateHex)
@@ -180,11 +181,11 @@ func TestEndpointCloseDrainsEgressPoolCallbacksDuringConcurrentUp(t *testing.T) 
 		options:      EndpointOptions{Context: ctx, Logger: logger.NOP()},
 		done:         make(chan struct{}),
 		pauseUpdated: make(chan struct{}),
-		device:       wgDevice,
 		pause:        pauseManager,
 		egressPool:   pool,
 		returnDevice: &returnDeviceWrapper{},
 	}
+	endpoint.device.Store(wgDevice)
 	endpoint.pauseCallback = pauseManager.RegisterCallback(endpoint.onPauseUpdated)
 
 	// Start paused so wake triggers updateNetworkPause(false) -> wgDevice.Up() -> blockingOpenEgressBind.Open().

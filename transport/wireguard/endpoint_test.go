@@ -221,7 +221,7 @@ func newTestEndpoint(t *testing.T) (*Endpoint, pause.Manager, *testEndpointBind)
 		done:         make(chan struct{}),
 		returnDevice: &returnDeviceWrapper{},
 	}
-	endpoint.device = wgDevice
+	endpoint.device.Store(wgDevice)
 	endpoint.pauseCallback = pauseManager.RegisterCallback(endpoint.onPauseUpdated)
 	t.Cleanup(func() { _ = endpoint.Close() })
 	if err := wgDevice.Up(); err != nil {
@@ -490,4 +490,58 @@ func TestSystemDeviceReadRecoversAfterBindUpdateFailure(t *testing.T) {
 			return !endpoint.NeedsWake()
 		}, time.Second, 5*time.Millisecond)
 	})
+}
+
+func TestEndpointStartStage(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name          string
+		system        bool
+		peer          M.Socksaddr
+		wantPostStart bool
+	}{
+		{
+			name:          "non_system_ip_peer",
+			system:        false,
+			peer:          M.ParseSocksaddrHostPort("198.51.100.1", 51820),
+			wantPostStart: true,
+		},
+		{
+			name:          "non_system_domain_peer",
+			system:        false,
+			peer:          M.ParseSocksaddrHostPort("peer.example.com", 51820),
+			wantPostStart: true,
+		},
+		{
+			name:          "system_ip_peer",
+			system:        true,
+			peer:          M.ParseSocksaddrHostPort("198.51.100.1", 51820),
+			wantPostStart: false,
+		},
+		{
+			name:          "system_domain_peer",
+			system:        true,
+			peer:          M.ParseSocksaddrHostPort("peer.example.com", 51820),
+			wantPostStart: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			done := make(chan struct{})
+			close(done)
+			endpoint := &Endpoint{
+				options: EndpointOptions{System: tc.system},
+				peers:   []peerConfig{{destination: tc.peer}},
+				done:    done,
+			}
+			if tc.wantPostStart {
+				require.NoError(t, endpoint.Start(false))
+				require.ErrorIs(t, endpoint.Start(true), net.ErrClosed)
+			} else {
+				require.ErrorIs(t, endpoint.Start(false), net.ErrClosed)
+				require.NoError(t, endpoint.Start(true))
+			}
+		})
+	}
 }
