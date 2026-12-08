@@ -134,7 +134,11 @@ func (t *Endpoint) WritePackets(packets [][]byte) error {
 	if !t.started.Load() {
 		return E.New("Tailscale is not ready yet")
 	}
-	t.requestResume()
+	if t.onDemand {
+		t.onDemandCtrl.TouchPacket(t.suspended.Load())
+	} else {
+		t.requestResume()
+	}
 	unmatched, err := t.wgEngine.InputPackets(packets)
 	if err != nil || len(unmatched) == 0 {
 		return err

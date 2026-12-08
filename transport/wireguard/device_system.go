@@ -143,6 +143,9 @@ func (w *systemDevice) Read(slab []byte, packets []wgTun.ReadPacket) (int, error
 		if n < tun.PacketOffset {
 			return 0, io.ErrUnexpectedEOF
 		}
+		if w.options.OnSystemPacket != nil {
+			w.options.OnSystemPacket()
+		}
 		packets[0] = wgTun.ReadPacket{Offset: wgTun.ReadPacketSpacing, Size: n - tun.PacketOffset}
 		return 1, nil
 	}
@@ -157,6 +160,9 @@ func (w *systemDevice) Read(slab []byte, packets []wgTun.ReadPacket) (int, error
 		buffers[i] = slab[i*stride : (i+1)*stride]
 	}
 	count, err := w.batchDevice.BatchRead(buffers, wgTun.ReadPacketSpacing, w.readSizes[:batchSize])
+	if count > 0 && w.options.OnSystemPacket != nil {
+		w.options.OnSystemPacket()
+	}
 	for i := range count {
 		packets[i] = wgTun.ReadPacket{Offset: i*stride + wgTun.ReadPacketSpacing, Size: w.readSizes[i]}
 	}
