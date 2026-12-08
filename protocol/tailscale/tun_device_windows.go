@@ -19,14 +19,15 @@ import (
 type tunDeviceAdapter struct {
 	tun       singTun.WinTun
 	nativeTun *singTun.NativeTun
-	events    chan wgTun.Event
-	mtu       atomic.Int64
-	closeOnce sync.Once
+	events           chan wgTun.Event
+	mtu              atomic.Int64
+	onOutboundPacket func()
+	closeOnce        sync.Once
 }
 
 var comRuntimeOnce sync.Once
 
-func newTunDeviceAdapter(tun singTun.Tun, mtu int, contextLogger logger.ContextLogger) (wgTun.Device, error) {
+func newTunDeviceAdapter(tun singTun.Tun, mtu int, contextLogger logger.ContextLogger, onOutboundPacket func()) (wgTun.Device, error) {
 	// wgengine/router/osrouter/ifconfig_windows.go setPrivateNetwork assumes COM
 	// is initialized process-wide, which upstream performs only in tailscaled's
 	// main package; library consumers must do it themselves.
@@ -53,9 +54,10 @@ func newTunDeviceAdapter(tun singTun.Tun, mtu int, contextLogger logger.ContextL
 		mtu = 1500
 	}
 	adapter := &tunDeviceAdapter{
-		tun:       winTun,
-		nativeTun: nativeTun,
-		events:    make(chan wgTun.Event, 1),
+		tun:              winTun,
+		nativeTun:        nativeTun,
+		events:           make(chan wgTun.Event, 1),
+		onOutboundPacket: onOutboundPacket,
 	}
 	adapter.mtu.Store(int64(mtu))
 	adapter.events <- wgTun.EventUp
@@ -72,6 +74,9 @@ func (a *tunDeviceAdapter) Read(slab []byte, packets []wgTun.ReadPacket) (int, e
 		return 0, err
 	}
 	defer release()
+	if a.onOutboundPacket != nil {
+		a.onOutboundPacket()
+	}
 	packets[0] = wgTun.ReadPacket{Offset: wgTun.ReadPacketSpacing, Size: copy(slab[wgTun.ReadPacketSpacing:len(slab)-wgTun.ReadPacketSpacing], packet)}
 	return 1, nil
 }

@@ -167,8 +167,9 @@ func (e *Endpoint) Initialize(memoryPressure func() tun.MemoryPressure) error {
 		CreateDialer:         options.CreateDialer,
 		Name:                 options.Name,
 		MTU:                  options.MTU,
-		Address:              options.Address,
-		AllowedAddress:       e.allowedAddress,
+		Address:        options.Address,
+		AllowedAddress: e.allowedAddress,
+		OnSystemPacket: options.OnSystemPacket,
 	}
 	tunDevice, err := NewDevice(deviceOptions)
 	if err != nil {
@@ -562,10 +563,12 @@ func (e *Endpoint) resumeLocked(wgDevice *device.Device) {
 	if !e.suspended.Load() {
 		return
 	}
-	e.suspended.Store(false)
 	if !e.networkPaused {
-		wgDevice.Up()
+		if err := wgDevice.Up(); err != nil {
+			return
+		}
 	}
+	e.suspended.Store(false)
 }
 
 func (e *Endpoint) ensureDeviceStarted(ctx context.Context) error {
@@ -573,6 +576,19 @@ func (e *Endpoint) ensureDeviceStarted(ctx context.Context) error {
 		return err
 	}
 	return e.startDevice()
+}
+
+func (e *Endpoint) Suspended() bool {
+	return e.suspended.Load()
+}
+
+// WakeForPacket wakes a suspended WireGuard device for a system TUN outbound
+// packet without clearing suspended while the network is paused.
+func (e *Endpoint) WakeForPacket() {
+	if e.isNetworkPaused() {
+		return
+	}
+	_ = e.startDevice()
 }
 
 func (e *Endpoint) startDevice() error {
@@ -596,8 +612,12 @@ func (e *Endpoint) startDevice() error {
 	if e.isNetworkPaused() {
 		return errNetworkPaused
 	}
+	err := wgDevice.Up()
+	if err != nil {
+		return err
+	}
 	e.suspended.Store(false)
-	return wgDevice.Up()
+	return nil
 }
 
 func (e *Endpoint) waitNetworkActive(ctx context.Context) error {
