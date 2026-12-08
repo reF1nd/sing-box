@@ -41,6 +41,7 @@ type DNSTransport struct {
 	acceptDefaultResolvers bool
 	acceptSearchDomain     bool
 	endpoint               *ClientEndpoint
+	policyAccess           sync.Mutex
 	access                 sync.Mutex
 	resolvers              []adapter.DNSTransport
 	servers                []netip.Addr
@@ -77,6 +78,11 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	}
 	t.endpoint = client
 	t.ctx = scope.Context()
+	client.registerDNSTransport(t)
+	scope.Add(func() error {
+		client.unregisterDNSTransport(t)
+		return nil
+	})
 	scope.Add(func() error {
 		t.access.Lock()
 		current := t.resolverScope
@@ -97,10 +103,27 @@ func (t *DNSTransport) References() ([]string, []string) {
 
 func (t *DNSTransport) Reset() {
 	t.access.Lock()
-	resolvers := t.resolvers
+	resolvers := slices.Clone(t.resolvers)
 	t.access.Unlock()
 	for _, resolver := range resolvers {
 		resolver.Reset()
+	}
+}
+
+func (t *DNSTransport) syncKeepIdleConnections() {
+	t.policyAccess.Lock()
+	defer t.policyAccess.Unlock()
+	if t.endpoint == nil || !t.endpoint.onDemand {
+		return
+	}
+	keep := t.endpoint.onDemandCtrl.KeepIdle()
+	t.access.Lock()
+	resolvers := slices.Clone(t.resolvers)
+	t.access.Unlock()
+	for _, resolver := range resolvers {
+		if keeper, ok := resolver.(adapter.IdleConnectionKeeper); ok {
+			keeper.SetKeepIdleConnections(keep)
+		}
 	}
 }
 
@@ -154,6 +177,7 @@ func (t *DNSTransport) currentResolvers() ([]adapter.DNSTransport, []string, err
 	t.servers = configuration.dns
 	t.resolvers = resolvers
 	t.access.Unlock()
+	t.syncKeepIdleConnections()
 	if previous != nil {
 		previous.Close()
 	}
@@ -169,11 +193,45 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
-	if err := endpoint.CheckDirectSelf(ctx, t.endpoint.startup.Node()); err != nil {
-		callback(nil, err)
+	if t.endpoint != nil && t.endpoint.startup != nil {
+		if err := endpoint.CheckDirectSelf(ctx, t.endpoint.startup.Node()); err != nil {
+			callback(nil, err)
+			return
+		}
+	}
+	if t.endpoint != nil && t.endpoint.onDemand {
+		release, ok := t.endpoint.onDemandCtrl.TryAcquire()
+		if !ok || !t.endpoint.tunnelReady() || t.pending(message) {
+			go func() {
+				if !ok {
+					var acquireErr error
+					release, acquireErr = t.endpoint.onDemandCtrl.Acquire(ctx)
+					if acquireErr != nil {
+						callback(nil, acquireErr)
+						return
+					}
+				}
+				if !t.endpoint.tunnelReady() || t.pending(message) {
+					if err := t.waitConfiguration(ctx, message); err != nil {
+						release()
+						callback(nil, err)
+						return
+					}
+				}
+				t.exchange(ctx, message, func(response *mDNS.Msg, err error) {
+					release()
+					callback(response, err)
+				})
+			}()
+			return
+		}
+		t.exchange(ctx, message, func(response *mDNS.Msg, err error) {
+			release()
+			callback(response, err)
+		})
 		return
 	}
-	if t.endpoint.client.Ready() && !t.pending(message) {
+	if t.endpoint.tunnelReady() && !t.pending(message) {
 		t.exchange(ctx, message, callback)
 		return
 	}
@@ -209,7 +267,7 @@ func (t *DNSTransport) waitConfiguration(ctx context.Context, message *mDNS.Msg)
 	}
 	for {
 		updated := t.endpoint.client.StatusUpdated()
-		if !t.endpoint.client.Ready() {
+		if !t.endpoint.tunnelReady() {
 			return sstp.ErrClientNotReady
 		}
 		if !t.pending(message) {

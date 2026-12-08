@@ -52,6 +52,7 @@ var (
 	_ adapter.Referrer                    = (*Endpoint)(nil)
 	_ adapter.OutboundWithMultiplex       = (*Endpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*Endpoint)(nil)
+	_ adapter.OnDemandActivityHolder      = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*Endpoint)(nil)
 	_ tun.Port                            = (*Endpoint)(nil)
 )
@@ -63,6 +64,8 @@ func RegisterEndpoint(registry *endpoint.Registry) {
 type Endpoint struct {
 	endpoint.Adapter
 	ctx                  context.Context
+	closeCtx             context.Context
+	cancelClose          context.CancelFunc
 	router               adapter.Router
 	logger               logger.ContextLogger
 	dnsRouter            adapter.DNSRouter
@@ -76,6 +79,7 @@ type Endpoint struct {
 	systemInterface      bool
 	keyAuth              bool
 	onDemand             bool
+	onDemandCtrl         *endpoint.OnDemandController
 	exitNode             string
 	sshOptions           *option.TailscaleSSHServerOptions
 	client               *tailscale.Client
@@ -85,12 +89,19 @@ type Endpoint struct {
 	taildrop             *taildropManager
 	certificates         *certificate.Manager
 	magicDNS             *DNSTransport
+	resolverPolicyAccess sync.Mutex
 	resolverAccess       sync.Mutex
 	resolverDNS          *tailscale.DNS
 	resolvers            map[*tailscale.Resolver]*resolverTransport
 	viaPingAccess        sync.Mutex
 	viaPingPorts         map[tun.Port]*tailscale.ViaPingPort
+	suspendAccess        sync.Mutex
+	resumeGen            uint64
+	resumeAttempt        *tailscaleResumeAttempt
+	resumePending        atomic.Bool
 	suspended            atomic.Bool
+	testSnapshot         func() *tailscale.Snapshot
+	testSetSuspended     func(bool)
 	started              atomic.Bool
 	startup              *endpoint.StartupCoordinator
 	startupGraph         *endpoint.StartupGraph
@@ -98,6 +109,11 @@ type Endpoint struct {
 	readyUpdated         chan struct{}
 	cycleError           error
 	innerDNSQueryOptions adapter.DNSQueryOptions
+}
+
+type tailscaleResumeAttempt struct {
+	done chan struct{}
+	err  error
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
@@ -210,9 +226,12 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		MTU:                        mtu,
 	})
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
+	closeCtx, cancelClose := context.WithCancel(ctx)
 	tailscaleEndpoint := &Endpoint{
 		Adapter:           endpoint.NewAdapter(C.TypeTailscale, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, nil),
 		ctx:               ctx,
+		closeCtx:          closeCtx,
+		cancelClose:       cancelClose,
 		router:            router,
 		logger:            logger,
 		dnsRouter:         service.FromContext[adapter.DNSRouter](ctx),
@@ -236,6 +255,15 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		startupGraph:      endpoint.StartupGraphFromContext(ctx),
 		readyUpdated:      make(chan struct{}),
 	}
+	tailscaleEndpoint.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        options.OnDemand,
+		ResumeOnPacket: true,
+		Suspend:        tailscaleEndpoint.suspendPhysical,
+		Resume:         tailscaleEndpoint.requestResume,
+		OnPolicy: func(bool) {
+			tailscaleEndpoint.syncResolverKeepIdleConnections()
+		},
+	})
 	tailscaleEndpoint.magicDNS = &DNSTransport{
 		TransportAdapter:       dns.NewTransportAdapter(C.DNSTypeTailscale, tag, nil),
 		logger:                 logger,
@@ -269,6 +297,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.InnerDomainResolver != nil {
 		innerDNSOpts, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
 		if err != nil {
+			cancelClose()
 			return nil, E.Cause(err, "inner domain resolver")
 		}
 		tailscaleEndpoint.innerDNSQueryOptions = innerDNSOpts
@@ -313,11 +342,14 @@ func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		scope.Add(tunnelDevice.Close)
 		tunnelDevice.SetPacketWriter(func(packetBuffers []*buf.Buffer) error {
+			t.onOutboundPacket()
 			t.client.WriteBuffers(packetBuffers)
 			return nil
 		})
 		t.device = tunnelDevice
+		scope.Add(t.onDemandCtrl.Close)
 		t.startup.Initialize(scope, t.logger, false, func() {
+			t.cancelClose()
 			t.notifyReadyUpdated()
 		})
 	case adapter.StartStateStart:
@@ -437,7 +469,12 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 		OnBrowseURL:      t.notifyAuthentication,
 		Configure:        t.configure,
 		WriteInbound:     t.device.WriteInboundBuffers,
-		NewOutboundQueue: t.device.NewOutboundQueue,
+		NewOutboundQueue: func(handler func(packetBuffers []*buf.Buffer)) *tun.OutboundQueue {
+			return t.device.NewOutboundQueue(func(packetBuffers []*buf.Buffer) {
+				t.onOutboundPacket()
+				handler(packetBuffers)
+			})
+		},
 		NewExitNodeStack: t.newExitNodeStack,
 	})
 	if err != nil {
@@ -470,6 +507,7 @@ func (t *Endpoint) watchReady(ctx context.Context) {
 		if snapshot.Online {
 			t.setCycleError(nil)
 			t.maybeMarkReady(snapshot)
+			t.onDemandCtrl.NotifySuspendable()
 		}
 		select {
 		case <-ctx.Done():
@@ -571,7 +609,7 @@ func (t *Endpoint) maybeMarkReady(snapshot *tailscale.Snapshot) {
 }
 
 func (t *Endpoint) isReadyForDestination(snapshot *tailscale.Snapshot, destination M.Socksaddr, requireExitNode bool) bool {
-	if !t.isStarted() || snapshot == nil || !snapshot.Online {
+	if !t.isStarted() || t.suspended.Load() || snapshot == nil || !snapshot.Online {
 		return false
 	}
 	if requireExitNode && t.configuredExitNode() != "" && !isDirectTailnetDestination(snapshot, destination) {
@@ -609,8 +647,8 @@ func (t *Endpoint) waitReady(ctx context.Context, destination M.Socksaddr, requi
 	if err := t.ensureStarted(waitCtx); err != nil {
 		return err
 	}
-	if t.suspended.Swap(false) {
-		t.client.SetSuspended(false)
+	if err := t.resume(waitCtx); err != nil {
+		return err
 	}
 	snapshot := t.client.Snapshot()
 	if authErr := t.startupPendingAuthError(ctx, snapshot); authErr != nil {
@@ -723,6 +761,7 @@ func (t *Endpoint) SetTailscaleExitNode(ctx context.Context, stableID string) er
 }
 
 func (t *Endpoint) Logout(ctx context.Context) error {
+	t.invalidateResumeState()
 	err := t.client.Logout(ctx)
 	if err != nil {
 		return E.Cause(err, "tailscale logout")
@@ -735,11 +774,19 @@ func (t *Endpoint) Reauthenticate(ctx context.Context) error {
 	if !t.isStarted() {
 		return tailscale.ErrNotReady
 	}
+	t.invalidateResumeState()
 	err := t.client.Reauthenticate(ctx)
 	if err != nil {
 		return E.Cause(err, "start interactive login")
 	}
 	return nil
+}
+
+func (t *Endpoint) invalidateResumeState() {
+	t.suspendAccess.Lock()
+	t.resumeGen++
+	t.resumeAttempt = nil
+	t.suspendAccess.Unlock()
 }
 
 func (t *Endpoint) HasNodeKey(publicKey key.NodePublic) bool {
@@ -762,8 +809,203 @@ func (t *Endpoint) OnDemand() bool {
 }
 
 func (t *Endpoint) SetKeepIdleConnections(keep bool) {
-	t.suspended.Store(!keep)
-	t.client.SetSuspended(!keep)
+	if t.onDemandCtrl != nil && t.onDemandCtrl.Enabled() {
+		t.onDemandCtrl.SetKeepIdleConnections(keep)
+		return
+	}
+	if keep {
+		t.requestResume()
+	} else {
+		t.suspendPhysical()
+	}
+}
+
+func (t *Endpoint) AcquireOnDemandActivity(ctx context.Context) (func(), error) {
+	return t.onDemandCtrl.Acquire(ctx)
+}
+
+func (t *Endpoint) HoldOnDemandActivity() func() {
+	return t.onDemandCtrl.Hold()
+}
+
+func (t *Endpoint) onOutboundPacket() {
+	if t.onDemand && t.onDemandCtrl != nil {
+		t.onDemandCtrl.TouchPacket(t.suspended.Load())
+	} else if t.suspended.Load() {
+		t.requestResume()
+	}
+}
+
+func (t *Endpoint) requestResume() {
+	if !t.suspended.Load() || t.resumePending.Swap(true) {
+		return
+	}
+	go func() {
+		defer func() {
+			t.resumePending.Store(false)
+			t.onDemandCtrl.NotifySuspendable()
+		}()
+		err := t.resume(t.closeCtx)
+		if err != nil && t.closeCtx.Err() == nil {
+			t.logger.Error(E.Cause(err, "resume"))
+		}
+	}()
+}
+
+func (t *Endpoint) setClientSuspended(suspended bool) {
+	if t.testSetSuspended != nil {
+		t.testSetSuspended(suspended)
+		return
+	}
+	if t.client != nil {
+		t.client.SetSuspended(suspended)
+	}
+}
+
+func (t *Endpoint) hasSuspendableBackend() bool {
+	return t.client != nil || t.testSetSuspended != nil
+}
+
+func (t *Endpoint) suspendPhysical() bool {
+	t.suspendAccess.Lock()
+	// Check in-flight or queued async resume before t.suspended because
+	// t.suspended stays true until awaitRunning observes Online.
+	if t.resumeAttempt != nil || t.resumePending.Load() {
+		t.suspendAccess.Unlock()
+		return false
+	}
+	snapshot := t.currentSnapshot()
+	if !t.hasSuspendableBackend() || !t.isStarted() || snapshot == nil || !snapshot.Online {
+		suspended := t.suspended.Load()
+		t.suspendAccess.Unlock()
+		return suspended
+	}
+	t.setClientSuspended(true)
+	t.suspended.Store(true)
+	t.suspendAccess.Unlock()
+	var closeDone <-chan struct{}
+	if t.closeCtx != nil {
+		closeDone = t.closeCtx.Done()
+	}
+	for {
+		snapshot = t.currentSnapshot()
+		if snapshot == nil || !snapshot.Online || snapshot.Changed == nil {
+			return true
+		}
+		select {
+		case <-snapshot.Changed:
+		case <-closeDone:
+			return true
+		}
+	}
+}
+
+func (t *Endpoint) resume(ctx context.Context) error {
+	if !t.suspended.Load() {
+		return nil
+	}
+	t.suspendAccess.Lock()
+	if !t.suspended.Load() {
+		t.suspendAccess.Unlock()
+		return nil
+	}
+	attempt := t.resumeAttempt
+	if attempt == nil {
+		if !t.hasSuspendableBackend() || !t.isStarted() {
+			t.suspendAccess.Unlock()
+			return tailscale.ErrNotReady
+		}
+		t.setClientSuspended(false)
+		t.resumeGen++
+		gen := t.resumeGen
+		attempt = &tailscaleResumeAttempt{done: make(chan struct{})}
+		t.resumeAttempt = attempt
+		go t.awaitRunning(attempt, gen)
+	}
+	t.suspendAccess.Unlock()
+	var closeDone <-chan struct{}
+	if t.closeCtx != nil {
+		closeDone = t.closeCtx.Done()
+	}
+	select {
+	case <-attempt.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-closeDone:
+		return net.ErrClosed
+	}
+	if attempt.err != nil {
+		return attempt.err
+	}
+	if t.suspended.Load() {
+		return tailscale.ErrNotReady
+	}
+	return nil
+}
+
+func (t *Endpoint) awaitRunning(attempt *tailscaleResumeAttempt, gen uint64) {
+	baseCtx := t.closeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	watchCtx, cancel := context.WithTimeout(baseCtx, C.TCPTimeout)
+	var running bool
+	for {
+		snapshot := t.currentSnapshot()
+		if snapshot == nil {
+			break
+		}
+		if snapshot.Online {
+			running = true
+			break
+		}
+		if t.startupPendingAuthError(watchCtx, snapshot) != nil {
+			break
+		}
+		if snapshot.Changed == nil {
+			break
+		}
+		select {
+		case <-watchCtx.Done():
+			goto doneWait
+		case <-snapshot.Changed:
+		}
+	}
+doneWait:
+	cancel()
+	t.suspendAccess.Lock()
+	if t.resumeAttempt == attempt {
+		t.resumeAttempt = nil
+	}
+	if t.resumeGen != gen {
+		attempt.err = E.New("Tailscale backend resume superseded")
+		t.suspendAccess.Unlock()
+		close(attempt.done)
+		return
+	}
+	if running {
+		t.suspended.Store(false)
+	} else {
+		attempt.err = tailscale.ErrNotReady
+		if baseCtx.Err() == nil && t.hasSuspendableBackend() {
+			t.setClientSuspended(true)
+		}
+	}
+	t.suspendAccess.Unlock()
+	close(attempt.done)
+	if running && t.onDemandCtrl != nil {
+		t.onDemandCtrl.NotifySuspendable()
+	}
+}
+
+func (t *Endpoint) currentSnapshot() *tailscale.Snapshot {
+	if t.testSnapshot != nil {
+		return t.testSnapshot()
+	}
+	if t.client != nil {
+		return t.client.Snapshot()
+	}
+	return nil
 }
 
 func (t *Endpoint) dialIP(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -809,6 +1051,19 @@ func (t *Endpoint) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkUDP:
 		t.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	release, err := t.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := t.dialContext(ctx, network, destination)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return t.onDemandCtrl.WrapConn(conn, release), nil
+}
+
+func (t *Endpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if destination.IsDomain() {
 		// Wait for backend readiness without requiring exit node yet so
 		// MagicDNS/direct tailnet names can resolve and dial directly.
@@ -826,6 +1081,19 @@ func (t *Endpoint) DialContext(ctx context.Context, network string, destination 
 
 func (t *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	t.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	release, err := t.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	packetConn, destinationAddress, err := t.listenPacketWithDestination(ctx, destination)
+	if err != nil {
+		release()
+		return nil, netip.Addr{}, err
+	}
+	return t.onDemandCtrl.WrapPacketConn(packetConn, release), destinationAddress, nil
+}
+
+func (t *Endpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	if destination.IsDomain() {
 		if err := t.waitReady(ctx, M.Socksaddr{}, false); err != nil {
 			return nil, netip.Addr{}, err

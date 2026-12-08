@@ -6,6 +6,7 @@ import (
 	"net/netip"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/iponly"
 	"github.com/sagernet/sing-box/log"
@@ -16,8 +17,11 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+var _ adapter.OnDemandActivityHolder = (*peerOutbound)(nil)
+
 type peerOutbound struct {
 	outbound.Adapter
+	base         adapter.Outbound
 	logger       log.ContextLogger
 	dnsRouter    adapter.DNSRouter
 	queryOptions adapter.DNSQueryOptions
@@ -27,6 +31,7 @@ type peerOutbound struct {
 func NewPeerOutbound(ctx context.Context, base adapter.Outbound, tag string, queryOptions adapter.DNSQueryOptions, prepare func(context.Context) (N.Dialer, error)) adapter.Outbound {
 	return &peerOutbound{
 		Adapter:      outbound.NewAdapter(base.Type(), tag, []string{N.NetworkTCP, N.NetworkUDP}, []string{base.Tag()}),
+		base:         base,
 		logger:       service.FromContext[log.Factory](ctx).NewLogger("outbound/" + base.Type() + "[" + tag + "]"),
 		dnsRouter:    service.FromContext[adapter.DNSRouter](ctx),
 		queryOptions: queryOptions,
@@ -38,6 +43,25 @@ func (o *peerOutbound) MultiplexEnabled() bool {
 	return true
 }
 
+func (o *peerOutbound) AcquireOnDemandActivity(ctx context.Context) (func(), error) {
+	if holder, ok := o.base.(adapter.OnDemandActivityHolder); ok {
+		return holder.AcquireOnDemandActivity(ctx)
+	}
+	return func() {}, nil
+}
+
+func (o *peerOutbound) HoldOnDemandActivity() func() {
+	if holder, ok := o.base.(adapter.OnDemandActivityHolder); ok {
+		return holder.HoldOnDemandActivity()
+	}
+	return nil
+}
+
+func (o *peerOutbound) onDemandEnabled() bool {
+	od, ok := o.base.(adapter.OnDemandEndpoint)
+	return ok && od.OnDemand()
+}
+
 func (o *peerOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch network {
 	case N.NetworkTCP:
@@ -45,27 +69,63 @@ func (o *peerOutbound) DialContext(ctx context.Context, network string, destinat
 	case N.NetworkUDP:
 		o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
-	dialer, err := o.prepare(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if destination.IsDomain() {
-		addresses, err := o.dnsRouter.Lookup(ctx, destination.Fqdn, o.queryOptions)
+	var release func()
+	if o.onDemandEnabled() {
+		var err error
+		release, err = o.AcquireOnDemandActivity(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return N.DialSerial(ctx, dialer, network, destination, addresses)
 	}
-	if !destination.IsIP() {
-		return nil, E.New("invalid destination: ", destination)
+	dialer, err := o.prepare(ctx)
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, err
 	}
-	return dialer.DialContext(ctx, network, destination)
+	var conn net.Conn
+	if destination.IsDomain() {
+		addresses, lookupErr := o.dnsRouter.Lookup(ctx, destination.Fqdn, o.queryOptions)
+		if lookupErr != nil {
+			if release != nil {
+				release()
+			}
+			return nil, lookupErr
+		}
+		conn, err = N.DialSerial(ctx, dialer, network, destination, addresses)
+	} else if !destination.IsIP() {
+		err = E.New("invalid destination: ", destination)
+	} else {
+		conn, err = dialer.DialContext(ctx, network, destination)
+	}
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, err
+	}
+	if release != nil {
+		return endpoint.WrapConn(conn, release), nil
+	}
+	return conn, nil
 }
 
 func (o *peerOutbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	var release func()
+	if o.onDemandEnabled() {
+		var err error
+		release, err = o.AcquireOnDemandActivity(ctx)
+		if err != nil {
+			return nil, netip.Addr{}, err
+		}
+	}
 	dialer, err := o.prepare(ctx)
 	if err != nil {
+		if release != nil {
+			release()
+		}
 		return nil, netip.Addr{}, err
 	}
 	var conn net.PacketConn
@@ -74,6 +134,9 @@ func (o *peerOutbound) ListenPacketWithDestination(ctx context.Context, destinat
 		var addresses []netip.Addr
 		addresses, err = o.dnsRouter.Lookup(ctx, destination.Fqdn, o.queryOptions)
 		if err != nil {
+			if release != nil {
+				release()
+			}
 			return nil, netip.Addr{}, err
 		}
 		conn, address, err = N.ListenSerial(ctx, dialer, destination, addresses)
@@ -81,9 +144,16 @@ func (o *peerOutbound) ListenPacketWithDestination(ctx context.Context, destinat
 		conn, err = dialer.ListenPacket(ctx, destination)
 	}
 	if err != nil {
+		if release != nil {
+			release()
+		}
 		return nil, netip.Addr{}, err
 	}
-	return iponly.NewPacketConn(o.logger, conn), address, nil
+	wrapped := iponly.NewPacketConn(o.logger, conn)
+	if release != nil {
+		return endpoint.WrapPacketConn(wrapped, release), address, nil
+	}
+	return wrapped, address, nil
 }
 
 func (o *peerOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

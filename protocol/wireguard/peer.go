@@ -138,6 +138,10 @@ func (s *peerStack) load() (device.Device, error) {
 		return nil, err
 	}
 	stack.SetPacketWriter(func(packets []*buf.Buffer) error {
+		if w.enqueuePendingWakeBuffersForPeer(s.peer, packets) {
+			return nil
+		}
+		w.onOutboundPacket()
 		buf.ReleaseMulti(s.peer.WriteBuffers(packets))
 		return nil
 	})

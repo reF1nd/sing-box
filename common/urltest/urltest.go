@@ -107,6 +107,13 @@ func (s *HistoryStorage) Close() error {
 }
 
 func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) {
+	if holder, ok := common.Cast[adapter.OnDemandActivityHolder](detour); ok {
+		release, err := holder.AcquireOnDemandActivity(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer release()
+	}
 	multiplexOutbound, isMultiplexOutbound := common.Cast[adapter.OutboundWithMultiplex](detour)
 	if isMultiplexOutbound && multiplexOutbound.MultiplexEnabled() {
 		warmContext := adapter.ContextWithKeepSession(ctx)

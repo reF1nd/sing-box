@@ -126,6 +126,38 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
+	if t.endpoint != nil && t.endpoint.onDemand {
+		release, ok := t.endpoint.onDemandCtrl.TryAcquire()
+		if !ok || !t.endpoint.isReadyForDestination(t.endpoint.currentSnapshot(), M.Socksaddr{}, false) {
+			go func() {
+				if !ok {
+					var acquireErr error
+					release, acquireErr = t.endpoint.onDemandCtrl.Acquire(ctx)
+					if acquireErr != nil {
+						callback(nil, acquireErr)
+						return
+					}
+				}
+				if !t.endpoint.isReadyForDestination(t.endpoint.currentSnapshot(), M.Socksaddr{}, false) {
+					if err := t.endpoint.waitReady(ctx, M.Socksaddr{}, false); err != nil {
+						release()
+						callback(nil, err)
+						return
+					}
+				}
+				t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+					release()
+					callback(response, err)
+				})
+			}()
+			return
+		}
+		t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+			release()
+			callback(response, err)
+		})
+		return
+	}
 	if t.endpoint != nil && !t.endpoint.isReadyForDestination(t.endpoint.client.Snapshot(), M.Socksaddr{}, false) {
 		go func() {
 			if err := t.endpoint.waitReady(ctx, M.Socksaddr{}, false); err != nil {
@@ -259,7 +291,32 @@ func (t *Endpoint) newResolverTransport(resolver *tailscale.Resolver) (*resolver
 	if err != nil {
 		return nil, E.Errors(err, scope.Close())
 	}
+	if t.onDemand && t.onDemandCtrl != nil {
+		if keeper, ok := dnsTransport.(adapter.IdleConnectionKeeper); ok {
+			keeper.SetKeepIdleConnections(t.onDemandCtrl.KeepIdle())
+		}
+	}
 	return &resolverTransport{transport: dnsTransport, scope: scope}, nil
+}
+
+func (t *Endpoint) syncResolverKeepIdleConnections() {
+	t.resolverPolicyAccess.Lock()
+	defer t.resolverPolicyAccess.Unlock()
+	if !t.onDemand || t.onDemandCtrl == nil {
+		return
+	}
+	keep := t.onDemandCtrl.KeepIdle()
+	t.resolverAccess.Lock()
+	transports := make([]adapter.DNSTransport, 0, len(t.resolvers))
+	for _, entry := range t.resolvers {
+		transports = append(transports, entry.transport)
+	}
+	t.resolverAccess.Unlock()
+	for _, resolver := range transports {
+		if keeper, ok := resolver.(adapter.IdleConnectionKeeper); ok {
+			keeper.SetKeepIdleConnections(keep)
+		}
+	}
 }
 
 func (t *Endpoint) resetResolvers() {

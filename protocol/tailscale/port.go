@@ -68,9 +68,7 @@ func (t *Endpoint) WritePackets(packets [][]byte) error {
 	if !t.isStarted() {
 		return tailscale.ErrNotReady
 	}
-	if t.suspended.Swap(false) {
-		t.client.SetSuspended(false)
-	}
+	t.onOutboundPacket()
 	t.client.WritePackets(packets)
 	return nil
 }
