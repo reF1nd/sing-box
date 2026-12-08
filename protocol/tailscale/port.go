@@ -8,6 +8,7 @@ import (
 	"net/netip"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-tailscale"
@@ -65,7 +66,14 @@ func (t *Endpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (t *Endpoint) WritePackets(packets [][]byte) error {
-	if !t.isStarted() || t.suspended.Load() {
+	if !t.isStarted() {
+		return tailscale.ErrNotReady
+	}
+	if t.suspended.Load() && t.isDevicePaused() {
+		return endpoint.ErrSuspended
+	}
+	t.onOutboundPacket()
+	if t.suspended.Load() {
 		return tailscale.ErrNotReady
 	}
 	t.client.WritePackets(packets)

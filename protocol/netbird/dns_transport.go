@@ -41,6 +41,7 @@ type DNSTransport struct {
 	acceptSearchDomain     bool
 	endpointManager        adapter.EndpointManager
 	endpoint               *Endpoint
+	testExchangeDNS        func(ctx context.Context, message *mDNS.Msg, acceptDefault bool) (*mDNS.Msg, error)
 }
 
 func NewDNSTransport(ctx context.Context, logger log.ContextLogger, tag string, options option.NetBirdDNSServerOptions) (adapter.DNSTransport, error) {
@@ -119,6 +120,38 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
+	if t.endpoint != nil && t.endpoint.onDemand {
+		release, ok := t.endpoint.onDemandCtrl.TryAcquire()
+		if !ok || !t.endpoint.isReadyForDNS() {
+			go func() {
+				if !ok {
+					var acquireErr error
+					release, acquireErr = t.endpoint.onDemandCtrl.Acquire(ctx)
+					if acquireErr != nil {
+						callback(nil, acquireErr)
+						return
+					}
+				}
+				if !t.endpoint.isReadyForDNS() {
+					if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
+						release()
+						callback(nil, err)
+						return
+					}
+				}
+				t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+					release()
+					callback(response, err)
+				})
+			}()
+			return
+		}
+		t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+			release()
+			callback(response, err)
+		})
+		return
+	}
 	if t.endpoint != nil && !t.endpoint.isReadyForDNS() {
 		go func() {
 			if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
@@ -132,18 +165,26 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 	t.exchangeReadyAsync(ctx, message, callback)
 }
 
+func (t *DNSTransport) exchangeDNS(ctx context.Context, message *mDNS.Msg, acceptDefault bool) (*mDNS.Msg, error) {
+	if t.testExchangeDNS != nil {
+		return t.testExchangeDNS(ctx, message, acceptDefault)
+	}
+	return t.endpoint.client.ExchangeDNS(ctx, message, acceptDefault)
+}
+
 func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-	config := t.endpoint.client.Snapshot().DNS
-	if config == nil {
+	snapshot := t.endpoint.currentSnapshot()
+	if snapshot == nil || snapshot.DNS == nil {
 		callback(nil, netbird.ErrNotReady)
 		return
 	}
+	config := snapshot.DNS
 	if t.acceptSearchDomain && mDNS.CountLabel(message.Question[0].Name) == 1 {
 		t.exchangeWithSearchDomains(ctx, config, message, callback)
 		return
 	}
 	go func() {
-		callback(t.endpoint.client.ExchangeDNS(ctx, message, t.acceptDefaultResolvers))
+		callback(t.exchangeDNS(ctx, message, t.acceptDefaultResolvers))
 	}()
 }
 
@@ -161,7 +202,7 @@ func (t *DNSTransport) exchangeWithSearchDomains(ctx context.Context, config *ne
 			rewritten := *message
 			rewritten.Question = []mDNS.Question{question}
 			go func() {
-				response, err := t.endpoint.client.ExchangeDNS(exchangeCtx, &rewritten, false)
+				response, err := t.exchangeDNS(exchangeCtx, &rewritten, false)
 				if err == nil {
 					restoreOriginalQuestion(response, expandedName, originalQuestion)
 				}

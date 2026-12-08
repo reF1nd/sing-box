@@ -74,6 +74,13 @@ func (p *CertificateProvider) GetCertificate(clientHello *tls.ClientHelloInfo) (
 	}
 	ctx, cancel := context.WithTimeout(clientHello.Context(), time.Minute)
 	defer cancel()
+	if p.endpoint != nil {
+		release, err := p.endpoint.AcquireOnDemandActivity(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	if err := p.endpoint.waitReady(ctx, M.Socksaddr{}, false); err != nil {
 		return nil, err
 	}
