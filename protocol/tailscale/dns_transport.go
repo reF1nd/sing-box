@@ -53,6 +53,7 @@ type DNSTransport struct {
 	dnsRouter              adapter.DNSRouter
 	endpointManager        adapter.EndpointManager
 	endpoint               *Endpoint
+	policyAccess           sync.Mutex
 	access                 sync.RWMutex
 	routePrefixes          []netip.Prefix
 	routes                 map[string][]adapter.DNSTransport
@@ -60,6 +61,7 @@ type DNSTransport struct {
 	domains                tailnetDomains
 	serverAddresses        []netip.Addr
 	defaultResolvers       []adapter.DNSTransport
+	bootstrapResolvers     []adapter.DNSTransport
 	resolverScope          *adapter.Scope
 }
 
@@ -95,8 +97,10 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 		return E.New("only one Tailscale DNS server is allowed for single endpoint")
 	}
 	ep.onReconfigHook = t.onReconfig
+	ep.setDNSTransport(t)
 	t.endpoint = ep
 	scope.Add(func() error {
+		ep.clearDNSTransport(t)
 		t.access.Lock()
 		resolverScope := t.resolverScope
 		t.routePrefixes = nil
@@ -105,6 +109,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 		t.domains = tailnetDomains{}
 		t.serverAddresses = nil
 		t.defaultResolvers = nil
+		t.bootstrapResolvers = nil
 		t.resolverScope = nil
 		t.access.Unlock()
 		if resolverScope != nil {
@@ -128,6 +133,23 @@ func (t *DNSTransport) Reset() {
 	}
 }
 
+func (t *DNSTransport) syncKeepIdleConnections() {
+	t.policyAccess.Lock()
+	defer t.policyAccess.Unlock()
+	if t.endpoint == nil || !t.endpoint.onDemand {
+		return
+	}
+	keep := t.endpoint.onDemandCtrl.KeepIdle()
+	t.access.RLock()
+	transports := t.collectResolversLocked()
+	t.access.RUnlock()
+	for _, resolver := range transports {
+		if keeper, ok := resolver.(adapter.IdleConnectionKeeper); ok {
+			keeper.SetKeepIdleConnections(keep)
+		}
+	}
+}
+
 func (t *DNSTransport) onReconfig(cfg *wgcfg.Config, routerCfg *router.Config, dnsCfg *nDNS.Config) {
 	err := t.updateDNSServers(routerCfg, dnsCfg)
 	if err != nil {
@@ -144,14 +166,18 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
 	resolverScope := adapter.NewScope(t.ctx, t.logger)
 	routes := make(map[string][]adapter.DNSTransport)
 	var serverAddresses []netip.Addr
+	var bootstrapResolvers []adapter.DNSTransport
 	for domain, resolvers := range dnsConfig.Routes {
 		var myResolvers []adapter.DNSTransport
 		for _, resolver := range resolvers {
-			myResolver, err := t.createResolver(resolverScope, directDialerOnce, resolver)
+			myResolver, bootstrapResolver, err := t.createResolver(resolverScope, directDialerOnce, resolver)
 			if err != nil {
 				return E.Errors(err, resolverScope.Close())
 			}
 			myResolvers = append(myResolvers, myResolver)
+			if bootstrapResolver != nil {
+				bootstrapResolvers = append(bootstrapResolvers, bootstrapResolver)
+			}
 			serverAddrPort, isIPResolver := resolver.IPPort()
 			if isIPResolver {
 				serverAddresses = append(serverAddresses, serverAddrPort.Addr())
@@ -162,11 +188,14 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
 	domains := newTailnetDomains(dnsConfig)
 	var defaultResolvers []adapter.DNSTransport
 	for _, resolver := range dnsConfig.DefaultResolvers {
-		myResolver, err := t.createResolver(resolverScope, directDialerOnce, resolver)
+		myResolver, bootstrapResolver, err := t.createResolver(resolverScope, directDialerOnce, resolver)
 		if err != nil {
 			return E.Errors(err, resolverScope.Close())
 		}
 		defaultResolvers = append(defaultResolvers, myResolver)
+		if bootstrapResolver != nil {
+			bootstrapResolvers = append(bootstrapResolvers, bootstrapResolver)
+		}
 		serverAddrPort, isIPResolver := resolver.IPPort()
 		if isIPResolver {
 			serverAddresses = append(serverAddresses, serverAddrPort.Addr())
@@ -181,8 +210,11 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
 	t.domains = domains
 	t.serverAddresses = common.Uniq(serverAddresses)
 	t.defaultResolvers = defaultResolvers
+	t.bootstrapResolvers = bootstrapResolvers
 	t.resolverScope = resolverScope
 	t.access.Unlock()
+
+	t.syncKeepIdleConnections()
 
 	if oldResolverScope != nil {
 		oldResolverScope.Close()
@@ -197,7 +229,7 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
 	return nil
 }
 
-func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer func() N.Dialer, resolver *dnstype.Resolver) (adapter.DNSTransport, error) {
+func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer func() N.Dialer, resolver *dnstype.Resolver) (adapter.DNSTransport, adapter.DNSTransport, error) {
 	serverURL, parseURLErr := url.Parse(resolver.Addr)
 	isHTTPScheme := parseURLErr == nil && (serverURL.Scheme == "http" || serverURL.Scheme == "https")
 	var myDialer N.Dialer
@@ -206,11 +238,12 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer
 	} else {
 		myDialer = directDialer()
 	}
+	var bootstrapTransport adapter.DNSTransport
 	if len(resolver.BootstrapResolution) > 0 {
-		bootstrapTransport := transport.NewUDPRaw(t.logger, t.TransportAdapter, myDialer, M.SocksaddrFrom(resolver.BootstrapResolution[0], 53))
+		bootstrapTransport = transport.NewUDPRaw(t.logger, t.TransportAdapter, myDialer, M.SocksaddrFrom(resolver.BootstrapResolution[0], 53))
 		err := bootstrapTransport.Start(adapter.StartStateStart, resolverScope)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		myDialer = dialer.NewResolveDialer(t.ctx, myDialer, false, "", adapter.DNSQueryOptions{Transport: bootstrapTransport}, 0)
 	} else {
@@ -218,7 +251,7 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer
 	}
 	if isHTTPScheme {
 		if serverURL.Hostname() == "" {
-			return nil, E.New("missing host in resolver address: ", resolver.Addr)
+			return nil, nil, E.New("missing host in resolver address: ", resolver.Addr)
 		}
 		serverAddr := M.ParseSocksaddrHostPortStr(serverURL.Hostname(), serverURL.Port())
 		switch serverURL.Scheme {
@@ -231,14 +264,14 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer
 				ALPN:    []string{"h2", "http/1.1"},
 			})
 			if err != nil {
-				return nil, E.Cause(err, "create TLS config for resolver ", resolver.Addr)
+				return nil, nil, E.Cause(err, "create TLS config for resolver ", resolver.Addr)
 			}
 			httpsTransport := transport.NewHTTPSRaw(t.TransportAdapter, t.logger, myDialer, serverURL, http.MethodPost, http.Header{}, serverAddr, tlsConfig)
 			err = httpsTransport.Start(adapter.StartStateStart, resolverScope)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return httpsTransport, nil
+			return httpsTransport, bootstrapTransport, nil
 		case "http":
 			if serverAddr.Port == 0 {
 				serverAddr.Port = 80
@@ -246,17 +279,17 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer
 			httpTransport := transport.NewHTTPSRaw(t.TransportAdapter, t.logger, myDialer, serverURL, http.MethodPost, http.Header{}, serverAddr, nil)
 			err := httpTransport.Start(adapter.StartStateStart, resolverScope)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return httpTransport, nil
+			return httpTransport, bootstrapTransport, nil
 		}
 	}
 	serverAddr := M.ParseSocksaddr(resolver.Addr)
 	if !serverAddr.IsValid() {
 		if parseURLErr != nil {
-			return nil, E.Cause(parseURLErr, "parse resolver address")
+			return nil, nil, E.Cause(parseURLErr, "parse resolver address")
 		}
-		return nil, E.New("invalid resolver address: ", resolver.Addr)
+		return nil, nil, E.New("invalid resolver address: ", resolver.Addr)
 	}
 	if serverAddr.Port == 0 {
 		serverAddr.Port = 53
@@ -264,9 +297,9 @@ func (t *DNSTransport) createResolver(resolverScope *adapter.Scope, directDialer
 	udpTransport := transport.NewUDPRaw(t.logger, t.TransportAdapter, myDialer, serverAddr)
 	err := udpTransport.Start(adapter.StartStateStart, resolverScope)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return udpTransport, nil
+	return udpTransport, bootstrapTransport, nil
 }
 
 func buildRoutePrefixes(routeConfig *router.Config) []netip.Prefix {
@@ -416,6 +449,38 @@ func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	if len(message.Question) != 1 {
 		callback(nil, os.ErrInvalid)
+		return
+	}
+	if t.endpoint != nil && t.endpoint.onDemand {
+		release, ok := t.endpoint.onDemandCtrl.TryAcquire()
+		if !ok || !t.endpoint.isReadyForDestination(M.Socksaddr{}, false) {
+			go func() {
+				if !ok {
+					var acquireErr error
+					release, acquireErr = t.endpoint.onDemandCtrl.Acquire(ctx)
+					if acquireErr != nil {
+						callback(nil, acquireErr)
+						return
+					}
+				}
+				if !t.endpoint.isReadyForDestination(M.Socksaddr{}, false) {
+					if err := t.endpoint.waitReady(ctx, M.Socksaddr{}, false); err != nil {
+						release()
+						callback(nil, err)
+						return
+					}
+				}
+				t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+					release()
+					callback(response, err)
+				})
+			}()
+			return
+		}
+		t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+			release()
+			callback(response, err)
+		})
 		return
 	}
 	if t.endpoint != nil && !t.endpoint.isReadyForDestination(M.Socksaddr{}, false) {
@@ -594,6 +659,7 @@ func (t *DNSTransport) collectResolversLocked() []adapter.DNSTransport {
 		transports = append(transports, resolvers...)
 	}
 	transports = append(transports, t.defaultResolvers...)
+	transports = append(transports, t.bootstrapResolvers...)
 	return transports
 }
 

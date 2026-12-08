@@ -20,15 +20,16 @@ type tunDeviceAdapter struct {
 	readBuffers [][]byte
 	readSizes   []int
 	events      chan wgTun.Event
-	mtu         int
-	logger      logger.ContextLogger
-	debugTun    bool
+	mtu              int
+	logger           logger.ContextLogger
+	onOutboundPacket func()
+	debugTun         bool
 	readCount   atomic.Uint32
 	writeCount  atomic.Uint32
 	closeOnce   sync.Once
 }
 
-func newTunDeviceAdapter(tun singTun.Tun, mtu int, logger logger.ContextLogger) (wgTun.Device, error) {
+func newTunDeviceAdapter(tun singTun.Tun, mtu int, logger logger.ContextLogger, onOutboundPacket func()) (wgTun.Device, error) {
 	if tun == nil {
 		return nil, os.ErrInvalid
 	}
@@ -36,11 +37,12 @@ func newTunDeviceAdapter(tun singTun.Tun, mtu int, logger logger.ContextLogger) 
 		mtu = 1500
 	}
 	adapter := &tunDeviceAdapter{
-		tun:      tun,
-		events:   make(chan wgTun.Event, 1),
-		mtu:      mtu,
-		logger:   logger,
-		debugTun: os.Getenv("SINGBOX_TS_TUN_DEBUG") != "",
+		tun:              tun,
+		events:           make(chan wgTun.Event, 1),
+		mtu:              mtu,
+		logger:           logger,
+		onOutboundPacket: onOutboundPacket,
+		debugTun:         os.Getenv("SINGBOX_TS_TUN_DEBUG") != "",
 	}
 	if linuxTUN, ok := tun.(singTun.LinuxTUN); ok {
 		adapter.linuxTUN = linuxTUN
@@ -67,6 +69,9 @@ func (a *tunDeviceAdapter) Read(slab []byte, packets []wgTun.ReadPacket) (int, e
 			buffers[i] = slab[i*stride : (i+1)*stride]
 		}
 		count, err := a.linuxTUN.BatchRead(buffers, wgTun.ReadPacketSpacing-singTun.PacketOffset, a.readSizes[:batchSize])
+		if count > 0 && a.onOutboundPacket != nil {
+			a.onOutboundPacket()
+		}
 		for i := range count {
 			offset := i*stride + wgTun.ReadPacketSpacing
 			packets[i] = wgTun.ReadPacket{Offset: offset, Size: a.readSizes[i]}
@@ -81,6 +86,9 @@ func (a *tunDeviceAdapter) Read(slab []byte, packets []wgTun.ReadPacket) (int, e
 	}
 	if n < singTun.PacketOffset {
 		return 0, io.ErrUnexpectedEOF
+	}
+	if a.onOutboundPacket != nil {
+		a.onOutboundPacket()
 	}
 	packets[0] = wgTun.ReadPacket{Offset: wgTun.ReadPacketSpacing, Size: n - singTun.PacketOffset}
 	a.debugPacket("read", readBuf[singTun.PacketOffset:n])

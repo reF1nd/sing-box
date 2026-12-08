@@ -36,36 +36,38 @@ const networkPauseGracePeriod = time.Second
 var errNetworkPaused = E.New("network is paused")
 
 type Endpoint struct {
-	options          EndpointOptions
-	peers            []peerConfig
-	ipcConf          string
-	allowedAddress   []netip.Prefix
-	tunDevice        Device
-	returnDevice     *returnDeviceWrapper
-	device           atomic.Pointer[device.Device]
-	clientBind       atomic.Pointer[ClientBind]
-	allowedIPs       *device.AllowedIPs
-	egressPool       *tun.UDPEgressPool
-	pause            pause.Manager
-	pauseCallback    *list.Element[pause.Callback]
-	stateAccess      sync.Mutex
-	idle             atomic.Bool
-	bindUpdateFailed bool
-	pauseAccess      sync.Mutex
-	pauseUpdated     chan struct{}
-	startAccess      sync.Mutex
-	deviceStarted    bool
-	cycleAccess      sync.Mutex
-	cycleErrors      map[device.NoisePublicKey]cycleErrorEntry
-	peerResolved     map[device.NoisePublicKey]bool
-	bindConnected    bool
-	bindStartupError cycleErrorEntry
-	cycleUpdated     chan struct{}
-	resolveCtx       context.Context
-	resolveCancel    context.CancelFunc
-	done             chan struct{}
-	closeOnce        sync.Once
-	closeErr         error
+	options                EndpointOptions
+	peers                  []peerConfig
+	ipcConf                string
+	allowedAddress         []netip.Prefix
+	tunDevice              Device
+	returnDevice           *returnDeviceWrapper
+	device                 atomic.Pointer[device.Device]
+	clientBind             atomic.Pointer[ClientBind]
+	allowedIPs             *device.AllowedIPs
+	egressPool             *tun.UDPEgressPool
+	pause                  pause.Manager
+	pauseCallback          *list.Element[pause.Callback]
+	stateAccess            sync.Mutex
+	idle                   atomic.Bool
+	bindUpdateFailed       bool
+	bindUpdateFailedAtomic atomic.Bool
+	wakeInFlight           atomic.Bool
+	pauseAccess            sync.Mutex
+	pauseUpdated           chan struct{}
+	startAccess            sync.Mutex
+	deviceStarted          bool
+	cycleAccess            sync.Mutex
+	cycleErrors            map[device.NoisePublicKey]cycleErrorEntry
+	peerResolved           map[device.NoisePublicKey]bool
+	bindConnected          bool
+	bindStartupError       cycleErrorEntry
+	cycleUpdated           chan struct{}
+	resolveCtx             context.Context
+	resolveCancel          context.CancelFunc
+	done                   chan struct{}
+	closeOnce              sync.Once
+	closeErr               error
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
@@ -169,6 +171,7 @@ func (e *Endpoint) Initialize(memoryPressure func() tun.MemoryPressure) error {
 		MTU:                  options.MTU,
 		Address:              options.Address,
 		AllowedAddress:       e.allowedAddress,
+		OnSystemPacket:       options.OnSystemPacket,
 	}
 	tunDevice, err := NewDevice(deviceOptions)
 	if err != nil {
@@ -545,7 +548,7 @@ func (e *Endpoint) SetIdle(idle bool) {
 	}
 	if idle {
 		if !e.idle.Swap(true) {
-			e.bindUpdateFailed = false
+			e.setBindUpdateFailedLocked(false)
 			if clientBind := e.clientBind.Load(); clientBind != nil {
 				e.resetBindConnected()
 				_ = clientBind.Close()
@@ -557,17 +560,21 @@ func (e *Endpoint) SetIdle(idle bool) {
 	}
 }
 
+func (e *Endpoint) setBindUpdateFailedLocked(failed bool) {
+	e.bindUpdateFailed = failed
+	e.bindUpdateFailedAtomic.Store(failed)
+}
+
 func (e *Endpoint) resumeLocked(wgDevice *device.Device) {
-	if !e.idle.Load() {
+	if !e.idle.Load() && !e.bindUpdateFailed {
 		return
 	}
 	if !e.isNetworkPaused() {
-		err := wgDevice.Up()
-		if err == nil {
-			e.bindUpdateFailed = false
-		} else {
+		if err := wgDevice.Up(); err != nil {
 			e.options.Logger.Warn(E.Cause(err, "resume WireGuard device"))
+			return
 		}
+		e.setBindUpdateFailedLocked(false)
 	}
 	e.idle.Store(false)
 }
@@ -577,6 +584,38 @@ func (e *Endpoint) ensureDeviceStarted(ctx context.Context) error {
 		return err
 	}
 	return e.startDevice()
+}
+
+func (e *Endpoint) Suspended() bool {
+	return e.idle.Load()
+}
+
+func (e *Endpoint) NeedsWake() bool {
+	return e.idle.Load() || e.bindUpdateFailedAtomic.Load()
+}
+
+// WakeForPacket wakes a suspended or bind-failed WireGuard device for a system
+// TUN outbound packet without clearing recovery state while the network is paused.
+func (e *Endpoint) WakeForPacket() {
+	if e.isNetworkPaused() {
+		return
+	}
+	_ = e.startDevice()
+}
+
+// WakeForPacketAsync schedules a coalesced non-blocking WakeForPacket call for
+// system TUN packet paths that are not managed by an OnDemandController.
+func (e *Endpoint) WakeForPacketAsync() {
+	if e.isNetworkPaused() || isDone(e.done) {
+		return
+	}
+	if !e.wakeInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer e.wakeInFlight.Store(false)
+		e.WakeForPacket()
+	}()
 }
 
 func (e *Endpoint) startDevice() error {
@@ -601,11 +640,12 @@ func (e *Endpoint) startDevice() error {
 		return errNetworkPaused
 	}
 	err := wgDevice.Up()
-	if err == nil {
-		e.bindUpdateFailed = false
-		e.idle.Store(false)
+	if err != nil {
+		return err
 	}
-	return err
+	e.setBindUpdateFailedLocked(false)
+	e.idle.Store(false)
+	return nil
 }
 
 func (e *Endpoint) waitNetworkActive(ctx context.Context) error {
@@ -710,7 +750,7 @@ func (e *Endpoint) BindUpdate() error {
 	if e.bindUpdateFailed {
 		err := wgDevice.Up()
 		if err == nil {
-			e.bindUpdateFailed = false
+			e.setBindUpdateFailedLocked(false)
 		}
 		return err
 	}
@@ -720,7 +760,7 @@ func (e *Endpoint) BindUpdate() error {
 	}
 	err := wgDevice.BindUpdate()
 	if err != nil {
-		e.bindUpdateFailed = true
+		e.setBindUpdateFailedLocked(true)
 		_ = wgDevice.Down()
 	}
 	return err
@@ -743,7 +783,7 @@ func (e *Endpoint) updateNetworkPause(paused bool) {
 	}
 	var err error
 	if paused {
-		e.bindUpdateFailed = false
+		e.setBindUpdateFailedLocked(false)
 		if clientBind := e.clientBind.Load(); clientBind != nil {
 			e.resetBindConnected()
 			_ = clientBind.Close()
@@ -751,9 +791,7 @@ func (e *Endpoint) updateNetworkPause(paused bool) {
 		err = wgDevice.Down()
 	} else if !e.idle.Load() {
 		err = wgDevice.Up()
-		if err == nil {
-			e.bindUpdateFailed = false
-		}
+		e.setBindUpdateFailedLocked(err != nil)
 	}
 	if err != nil {
 		e.options.Logger.Warn(E.Cause(err, "update WireGuard device state"))
@@ -761,11 +799,11 @@ func (e *Endpoint) updateNetworkPause(paused bool) {
 }
 
 type peerConfig struct {
-	destination         M.Socksaddr
-	endpoint            netip.AddrPort
-	publicKey           device.NoisePublicKey
-	preSharedKeyHex     string
-	allowedIPs          []netip.Prefix
+	destination     M.Socksaddr
+	endpoint        netip.AddrPort
+	publicKey       device.NoisePublicKey
+	preSharedKeyHex string
+	allowedIPs      []netip.Prefix
 	keepalive       uint16
 	reserved        [3]uint8
 }

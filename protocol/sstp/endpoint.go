@@ -55,6 +55,7 @@ type endpointBase struct {
 	deviceOptions        *device.Options
 	device               device.Device
 	handler              endpointHandler
+	onDemandCtrl         *endpoint.OnDemandController
 }
 
 func newEndpointBase(ctx context.Context, router adapter.Router, logger log.ContextLogger, identity endpoint.Adapter, handler endpointHandler, options option.SSTPEndpointOptions, udpTimeout time.Duration) (*endpointBase, error) {
@@ -256,6 +257,19 @@ func (e *endpointBase) DialContext(ctx context.Context, network string, destinat
 	case N.NetworkUDP:
 		e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	release, err := e.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := e.dialContext(ctx, network, destination)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return e.onDemandCtrl.WrapConn(conn, release), nil
+}
+
+func (e *endpointBase) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	dialer, addresses, err := e.prepareDestination(ctx, destination)
 	if err != nil {
 		return nil, err
@@ -268,6 +282,19 @@ func (e *endpointBase) DialContext(ctx context.Context, network string, destinat
 
 func (e *endpointBase) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	release, err := e.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	packetConn, address, err := e.listenPacketWithDestination(ctx, destination)
+	if err != nil {
+		release()
+		return nil, netip.Addr{}, err
+	}
+	return e.onDemandCtrl.WrapPacketConn(packetConn, release), address, nil
+}
+
+func (e *endpointBase) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	dialer, addresses, err := e.prepareDestination(ctx, destination)
 	if err != nil {
 		return nil, netip.Addr{}, err
