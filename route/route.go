@@ -613,11 +613,16 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 	metadataCopy := *metadata
 	result.NewTracker = func() tun.FlowTracker {
 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source, " to ", metadataCopy.Destination, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
-		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+3)
+		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+4)
 		flowTrackers = append(flowTrackers, adapter.NewFlowLogger(ctx, r.logger))
 		flowInterrupter := newFlowInterrupter(chain)
 		if flowInterrupter != nil {
 			flowTrackers = append(flowTrackers, flowInterrupter)
+		}
+		if holder, ok := outbound.(adapter.OnDemandActivityHolder); ok {
+			if release := holder.HoldOnDemandActivity(); release != nil {
+				flowTrackers = append(flowTrackers, &flowCloseCallback{onClose: func(error) { release() }})
+			}
 		}
 		if onClose := r.wrapQUICSniffIdleCache(metadataCopy, nil); onClose != nil {
 			flowTrackers = append(flowTrackers, &flowCloseCallback{onClose: N.OnceClose(onClose)})

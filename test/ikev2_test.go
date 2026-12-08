@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"io"
+	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +25,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
+	mDNS "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
 
@@ -460,6 +466,429 @@ func TestIKEv2BackgroundInitialReadyThenDisconnectFastFails(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, elapsed, 2*time.Second, "post-ready disconnect should fail fast, took %v", elapsed)
+}
+
+func TestIKEv2OnDemandMultiAddressProbeFailover(t *testing.T) {
+	t.Run("udp_blackhole", func(t *testing.T) {
+		t.Parallel()
+		// Bind silent UDP blackhole sockets on [::1] and run the real IKEv2 server
+		// on 127.0.0.1 using the exact same ports, so IP #1 (::1) silently drops UDP
+		// packets while IP #2 (127.0.0.1) succeeds.
+		var (
+			blackholeIKE  net.PacketConn
+			blackholeNATT net.PacketConn
+			ikePort       uint16
+			nattPort      uint16
+			err           error
+		)
+		for range 10 {
+			blackholeIKE, err = net.ListenPacket("udp6", "[::1]:0")
+			if err != nil {
+				continue
+			}
+			ikePort = uint16(blackholeIKE.LocalAddr().(*net.UDPAddr).Port)
+			probeV4, probeErr := net.ListenPacket("udp4", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), ikePort).String())
+			if probeErr != nil {
+				_ = blackholeIKE.Close()
+				blackholeIKE = nil
+				continue
+			}
+			_ = probeV4.Close()
+			break
+		}
+		require.NotNil(t, blackholeIKE)
+		defer blackholeIKE.Close()
+		for range 10 {
+			blackholeNATT, err = net.ListenPacket("udp6", "[::1]:0")
+			if err != nil {
+				continue
+			}
+			nattPort = uint16(blackholeNATT.LocalAddr().(*net.UDPAddr).Port)
+			if nattPort == ikePort {
+				_ = blackholeNATT.Close()
+				blackholeNATT = nil
+				continue
+			}
+			probeV4, probeErr := net.ListenPacket("udp4", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), nattPort).String())
+			if probeErr != nil {
+				_ = blackholeNATT.Close()
+				blackholeNATT = nil
+				continue
+			}
+			_ = probeV4.Close()
+			break
+		}
+		require.NotNil(t, blackholeNATT)
+		defer blackholeNATT.Close()
+
+		serverOptions := option.IKEv2ServerEndpointOptions{
+			ListenOptions: option.ListenOptions{
+				Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+				ListenPort: ikePort,
+			},
+			NATTraversalPort: nattPort,
+			Address:          ikev2ServerPrefix,
+			LocalID:          ikev2ServerID,
+			PreSharedKey:     ikev2PreSharedKey,
+		}
+		clientOptions := option.IKEv2ClientEndpointOptions{
+			ServerOptions: option.ServerOptions{
+				Server:     "ikev2-failover.test",
+				ServerPort: ikePort,
+			},
+			NATTraversalPort: nattPort,
+			PreSharedKey:     ikev2PreSharedKey,
+			OnDemand:         true,
+		}
+
+		hosts := new(badjson.TypedMap[string, option.HostsDNSPredefinedValue])
+		hosts.Put("ikev2-failover.test", option.HostsDNSPredefinedValue{
+			Addresses: []netip.Addr{netip.IPv6Loopback(), netip.MustParseAddr("127.0.0.1")},
+		})
+		clientInstanceOptions := ikev2UnreferencedClientInstanceOptions(&clientOptions, reserveOpenVPNTCPPort(t))
+		clientInstanceOptions.DNS = &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
+			Servers: []option.DNSServerOptions{{Type: C.DNSTypeHosts, Tag: "hosts", Options: &option.HostsDNSServerOptions{Predefined: hosts}}},
+			DNSClientOptions: option.DNSClientOptions{
+				Strategy: option.DomainStrategy(C.DomainStrategyPreferIPv6),
+			},
+		}}
+
+		startInstance(t, ikev2InstanceOptions(C.TypeIKEv2Server, &serverOptions, reserveOpenVPNTCPPort(t)))
+		clientInstance := startInstance(t, clientInstanceOptions)
+		clientEndpoint := requireIKEv2Endpoint(t, clientInstance, "ikev2")
+		time.Sleep(50 * time.Millisecond)
+
+		echoPort := reserveOpenVPNEchoPort(t)
+		closeEcho := startOpenVPNReadinessEcho(t, echoPort)
+		defer closeEcho()
+
+		// 1. Explicit caller cancellation must NOT exclude the preferred first address.
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(150*time.Millisecond, cancel)
+		_, err = clientEndpoint.DialContext(cancelCtx, N.NetworkTCP, M.ParseSocksaddrHostPort(ikev2ServerAddress, echoPort))
+		require.ErrorIs(t, err, context.Canceled)
+		time.Sleep(50 * time.Millisecond)
+
+		// 2. First timed-out probe still hits [::1] (blackhole) and suspends on final lease release.
+		probe1Ctx, cancelProbe1 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancelProbe1()
+		_, err = clientEndpoint.DialContext(probe1Ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(ikev2ServerAddress, echoPort))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		time.Sleep(50 * time.Millisecond)
+
+		// 3. Next independent probe must exclude [::1], connect via 127.0.0.1, and keep working on subsequent probes.
+		for range 2 {
+			probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+			conn, dialErr := clientEndpoint.DialContext(probeCtx, N.NetworkTCP, M.ParseSocksaddrHostPort(ikev2ServerAddress, echoPort))
+			cancelProbe()
+			require.NoError(t, dialErr)
+			status := clientEndpoint.IKEv2Status()
+			require.Equal(t, adapter.IKEv2StateConnected, status.State)
+			require.NotNil(t, status.TunnelInfo)
+			require.Equal(t, netip.MustParseAddr("127.0.0.1"), status.TunnelInfo.RemoteAddress.Addr())
+			require.NoError(t, conn.Close())
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+
+	t.Run("round_robin_cache", func(t *testing.T) {
+		t.Parallel()
+		// Scenario A: dns.round_robin_cache right-shifts same-family A records [A, B] <-> [B, A].
+		// A (198.51.100.1) is blackholed via a local HTTP CONNECT underlay proxy, B (127.0.0.1)
+		// forwards to the real TCP IKEv2 server. Filtering failed addresses must not cancel out
+		// with round_robin_cache.
+		tcpPort := reserveOpenVPNTCPPort(t)
+		serverOptions := option.IKEv2ServerEndpointOptions{
+			ListenOptions: option.ListenOptions{
+				Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+				ListenPort: reserveOpenVPNUDPPort(t),
+			},
+			NATTraversalPort: reserveOpenVPNUDPPort(t),
+			TCPEncapsulation: true,
+			TCPPort:          tcpPort,
+			Address:          ikev2ServerPrefix,
+			LocalID:          ikev2ServerID,
+			PreSharedKey:     ikev2PreSharedKey,
+		}
+		startInstance(t, ikev2InstanceOptions(C.TypeIKEv2Server, &serverOptions, reserveOpenVPNTCPPort(t)))
+
+		// Local UDP DNS server returning two IPv4 A records: [198.51.100.1, 127.0.0.1].
+		// Ignore queries until startup suspension settles so Probe 1 is the first cached lookup.
+		var dnsReady atomic.Bool
+		var dnsQueries atomic.Int32
+		dnsConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		dnsServer := &mDNS.Server{
+			PacketConn: dnsConn,
+			Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, r *mDNS.Msg) {
+				if !dnsReady.Load() {
+					return
+				}
+				dnsQueries.Add(1)
+				reply := new(mDNS.Msg)
+				reply.SetReply(r)
+				for _, q := range r.Question {
+					if q.Qtype == mDNS.TypeA && strings.EqualFold(q.Name, "ikev2-rr.test.") {
+						reply.Answer = append(reply.Answer,
+							&mDNS.A{Hdr: mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60}, A: net.IPv4(198, 51, 100, 1)},
+							&mDNS.A{Hdr: mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60}, A: net.IPv4(127, 0, 0, 1)},
+						)
+					}
+				}
+				_ = w.WriteMsg(reply)
+			}),
+		}
+		go func() { _ = dnsServer.ActivateAndServe() }()
+		defer dnsServer.Shutdown()
+		dnsPort := uint16(dnsConn.LocalAddr().(*net.UDPAddr).Port)
+
+		// Local HTTP CONNECT proxy: silently blackholes 198.51.100.1, forwards 127.0.0.1.
+		proxyListener, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer proxyListener.Close()
+		go func() {
+			for {
+				conn, acceptErr := proxyListener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					br := bufio.NewReader(c)
+					req, readErr := http.ReadRequest(br)
+					if readErr != nil || req.Method != http.MethodConnect {
+						return
+					}
+					host, _, _ := net.SplitHostPort(req.Host)
+					if host == "198.51.100.1" {
+						_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+						_, _ = io.Copy(io.Discard, br)
+						return
+					}
+					upstream, dialErr := net.Dial("tcp4", req.Host)
+					if dialErr != nil {
+						_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+						return
+					}
+					defer upstream.Close()
+					_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+					go func() {
+						_, _ = io.Copy(upstream, br)
+						_ = upstream.Close()
+					}()
+					_, _ = io.Copy(c, upstream)
+				}(conn)
+			}
+		}()
+		proxyAddr := proxyListener.Addr().(*net.TCPAddr)
+
+		clientOptions := option.IKEv2ClientEndpointOptions{
+			ServerOptions: option.ServerOptions{
+				Server:     "ikev2-rr.test",
+				ServerPort: tcpPort,
+			},
+			Transport:    string(ikev2.TransportTCP),
+			PreSharedKey: ikev2PreSharedKey,
+			OnDemand:     true,
+			DialerOptions: option.DialerOptions{
+				Detour: "http-underlay",
+			},
+		}
+		clientInstanceOptions := ikev2UnreferencedClientInstanceOptions(&clientOptions, reserveOpenVPNTCPPort(t))
+		clientInstanceOptions.Outbounds = append(clientInstanceOptions.Outbounds, option.Outbound{
+			Type: C.TypeHTTP,
+			Tag:  "http-underlay",
+			Options: &option.HTTPOutboundOptions{
+				ServerOptions: option.ServerOptions{
+					Server:     "127.0.0.1",
+					ServerPort: uint16(proxyAddr.Port),
+				},
+			},
+		})
+		clientInstanceOptions.DNS = &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
+			Servers: []option.DNSServerOptions{{
+				Type: C.DNSTypeUDP,
+				Tag:  "local-dns",
+				Options: &option.RemoteDNSServerOptions{
+					DNSServerAddressOptions: option.DNSServerAddressOptions{
+						Server:     "127.0.0.1",
+						ServerPort: dnsPort,
+					},
+				},
+			}},
+			DNSClientOptions: option.DNSClientOptions{
+				Strategy:        option.DomainStrategy(C.DomainStrategyIPv4Only),
+				RoundRobinCache: true,
+			},
+		}}
+
+		clientInstance := startInstance(t, clientInstanceOptions)
+		clientEndpoint := requireIKEv2Endpoint(t, clientInstance, "ikev2")
+		time.Sleep(50 * time.Millisecond)
+		dnsReady.Store(true)
+
+		echoPort := reserveOpenVPNEchoPort(t)
+		closeEcho := startOpenVPNReadinessEcho(t, echoPort)
+		defer closeEcho()
+
+		// Probe 1 hits cached [198.51.100.1, 127.0.0.1] -> 198.51.100.1 blackholes and times out.
+		probe1Ctx, cancelProbe1 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancelProbe1()
+		_, err = clientEndpoint.DialContext(probe1Ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(ikev2ServerAddress, echoPort))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		time.Sleep(50 * time.Millisecond)
+
+		// Probe 2 & 3 hit round-robin-rotated cached entries ([127.0.0.1, 198.51.100.1], then
+		// [198.51.100.1, 127.0.0.1]); filtering 198.51.100.1 must yield 127.0.0.1 on every probe.
+		for range 2 {
+			probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+			conn, dialErr := clientEndpoint.DialContext(probeCtx, N.NetworkTCP, M.ParseSocksaddrHostPort(ikev2ServerAddress, echoPort))
+			cancelProbe()
+			require.NoError(t, dialErr)
+			require.NoError(t, conn.Close())
+			time.Sleep(50 * time.Millisecond)
+		}
+		// Verify subsequent lookups were served from DNS round-robin cache (single upstream query).
+		require.Equal(t, int32(1), dnsQueries.Load())
+	})
+
+	t.Run("tcp_fast_fail_short_probe", func(t *testing.T) {
+		t.Parallel()
+		// Scenario B: [::1] refuses TCP immediately (sing-ikev2 finishSession increments
+		// addressOffset and enters 1s backoff), 300ms probe times out and suspends.
+		// Next probe must still select 127.0.0.1 rather than canceling out addressOffset.
+		var tcpPort uint16
+		for range 10 {
+			l6, err := net.Listen("tcp6", "[::1]:0")
+			if err != nil {
+				continue
+			}
+			port := uint16(l6.Addr().(*net.TCPAddr).Port)
+			l4, err4 := net.Listen("tcp4", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port).String())
+			_ = l6.Close()
+			if err4 != nil {
+				continue
+			}
+			_ = l4.Close()
+			tcpPort = port
+			break
+		}
+		require.NotZero(t, tcpPort)
+
+		serverOptions := option.IKEv2ServerEndpointOptions{
+			ListenOptions: option.ListenOptions{
+				Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),
+				ListenPort: reserveOpenVPNUDPPort(t),
+			},
+			NATTraversalPort: reserveOpenVPNUDPPort(t),
+			TCPEncapsulation: true,
+			TCPPort:          tcpPort,
+			Address:          ikev2ServerPrefix,
+			LocalID:          ikev2ServerID,
+			PreSharedKey:     ikev2PreSharedKey,
+		}
+		clientOptions := option.IKEv2ClientEndpointOptions{
+			ServerOptions: option.ServerOptions{
+				Server:     "ikev2-tcp-failover.test",
+				ServerPort: tcpPort,
+			},
+			Transport:    string(ikev2.TransportTCP),
+			PreSharedKey: ikev2PreSharedKey,
+			OnDemand:     true,
+		}
+		var dnsReady atomic.Bool
+		dnsConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		dnsServer := &mDNS.Server{
+			PacketConn: dnsConn,
+			Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, r *mDNS.Msg) {
+				if !dnsReady.Load() {
+					return
+				}
+				reply := new(mDNS.Msg)
+				reply.SetReply(r)
+				for _, q := range r.Question {
+					if strings.EqualFold(q.Name, "ikev2-tcp-failover.test.") {
+						switch q.Qtype {
+						case mDNS.TypeAAAA:
+							reply.Answer = append(reply.Answer,
+								&mDNS.AAAA{Hdr: mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeAAAA, Class: mDNS.ClassINET, Ttl: 60}, AAAA: net.IPv6loopback},
+							)
+						case mDNS.TypeA:
+							reply.Answer = append(reply.Answer,
+								&mDNS.A{Hdr: mDNS.RR_Header{Name: q.Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60}, A: net.IPv4(127, 0, 0, 1)},
+							)
+						}
+					}
+				}
+				_ = w.WriteMsg(reply)
+			}),
+		}
+		go func() { _ = dnsServer.ActivateAndServe() }()
+		defer dnsServer.Shutdown()
+		dnsPort := uint16(dnsConn.LocalAddr().(*net.UDPAddr).Port)
+
+		clientInstanceOptions := ikev2UnreferencedClientInstanceOptions(&clientOptions, reserveOpenVPNTCPPort(t))
+		clientInstanceOptions.DNS = &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{
+			Servers: []option.DNSServerOptions{{
+				Type: C.DNSTypeUDP,
+				Tag:  "local-dns",
+				Options: &option.RemoteDNSServerOptions{
+					DNSServerAddressOptions: option.DNSServerAddressOptions{
+						Server:     "127.0.0.1",
+						ServerPort: dnsPort,
+					},
+				},
+			}},
+			DNSClientOptions: option.DNSClientOptions{
+				Strategy: option.DomainStrategy(C.DomainStrategyPreferIPv6),
+			},
+		}}
+
+		startInstance(t, ikev2InstanceOptions(C.TypeIKEv2Server, &serverOptions, reserveOpenVPNTCPPort(t)))
+		clientInstance := startInstance(t, clientInstanceOptions)
+		clientEndpoint := requireIKEv2Endpoint(t, clientInstance, "ikev2")
+		time.Sleep(50 * time.Millisecond)
+		dnsReady.Store(true)
+
+		echoPort := reserveOpenVPNEchoPort(t)
+		closeEcho := startOpenVPNReadinessEcho(t, echoPort)
+		defer closeEcho()
+
+		// Probe 1: [::1] refuses immediately -> sing-ikev2 addressOffset++ + 1s backoff -> 300ms timeout.
+		probe1Ctx, cancelProbe1 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancelProbe1()
+		_, err = clientEndpoint.DialContext(probe1Ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(ikev2ServerAddress, echoPort))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		time.Sleep(50 * time.Millisecond)
+
+		// Probe 2 must exclude [::1] and connect to 127.0.0.1 immediately.
+		probe2Ctx, cancelProbe2 := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelProbe2()
+		conn, err := clientEndpoint.DialContext(probe2Ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(ikev2ServerAddress, echoPort))
+		require.NoError(t, err)
+		status := clientEndpoint.IKEv2Status()
+		require.Equal(t, adapter.IKEv2StateConnected, status.State)
+		require.NotNil(t, status.TunnelInfo)
+		require.Equal(t, netip.MustParseAddr("127.0.0.1"), status.TunnelInfo.RemoteAddress.Addr())
+		require.NoError(t, conn.Close())
+	})
+}
+
+func ikev2UnreferencedClientInstanceOptions(clientOptions *option.IKEv2ClientEndpointOptions, proxyPort uint16) option.Options {
+	options := ikev2InstanceOptions(C.TypeIKEv2Client, clientOptions, proxyPort)
+	options.Outbounds = append(options.Outbounds, option.Outbound{
+		Type: C.TypeSelector,
+		Tag:  "select",
+		Options: &option.SelectorOutboundOptions{
+			GroupCommonOption: option.GroupCommonOption{
+				Outbounds: []string{"direct", "ikev2"},
+			},
+			Default: "direct",
+		},
+	})
+	options.Route.Rules[0].DefaultOptions.RouteOptions.Outbound = "select"
+	return options
 }
 
 func setIKEv2Transport(t *testing.T, serverOptions *option.IKEv2ServerEndpointOptions, clientOptions *option.IKEv2ClientEndpointOptions, listenAddress netip.Addr, server string) {
