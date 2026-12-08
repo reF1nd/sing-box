@@ -54,6 +54,7 @@ var (
 	_ adapter.Referrer                            = (*Endpoint)(nil)
 	_ adapter.OutboundWithMultiplex               = (*Endpoint)(nil)
 	_ adapter.OnDemandEndpoint                    = (*Endpoint)(nil)
+	_ adapter.OnDemandActivityHolder              = (*Endpoint)(nil)
 	_ adapter.FlowOutboundDomainLookup            = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination          = (*Endpoint)(nil)
 	_ tun.Port                                    = (*Endpoint)(nil)
@@ -80,6 +81,7 @@ type Endpoint struct {
 	stateDirectory       string
 	systemInterface      bool
 	onDemand             bool
+	onDemandCtrl         *endpoint.OnDemandController
 	exitNode             string
 	client               *netbird.Client
 	deviceOptions        device.Options
@@ -88,6 +90,8 @@ type Endpoint struct {
 	startup              *endpoint.StartupCoordinator
 	startupGraph         *endpoint.StartupGraph
 	testStartClient      func(*adapter.Scope) error
+	testSetSuspended     func(bool)
+	testSnapshot         func() *netbird.Snapshot
 	readyAccess          sync.Mutex
 	readyUpdated         chan struct{}
 	cycleError           error
@@ -225,6 +229,12 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		startupGraph:         endpoint.StartupGraphFromContext(ctx),
 		readyUpdated:         make(chan struct{}),
 	}
+	netbirdEndpoint.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        options.OnDemand,
+		ResumeOnPacket: true,
+		Suspend:        netbirdEndpoint.suspendPhysical,
+		Resume:         netbirdEndpoint.resumePhysical,
+	})
 	netbirdEndpoint.deviceOptions = newDeviceOptions(ctx, logger, netbirdEndpoint, client, networkManager, options, mtu)
 	return netbirdEndpoint, nil
 }
@@ -319,7 +329,13 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return E.Cause(err, "create tunnel device")
 		}
 		scope.Add(tunnelDevice.Close)
+		scope.Add(e.onDemandCtrl.Close)
 		tunnelDevice.SetPacketWriter(func(packetBuffers []*buf.Buffer) error {
+			if e.onDemand && e.isDevicePaused() && e.isSuspended() {
+				buf.ReleaseMulti(packetBuffers)
+				return nil
+			}
+			e.onOutboundPacket()
 			e.client.WriteBuffers(packetBuffers)
 			return nil
 		})
@@ -382,7 +398,7 @@ func (e *Endpoint) start(scope *adapter.Scope) error {
 		return err
 	}
 	if e.onDemand {
-		e.SetKeepIdleConnections(false)
+		e.client.SetSuspended(true)
 	}
 	err = e.client.Start(scope.Context(), netbird.StartOptions{
 		Environment:      environment,
@@ -392,7 +408,16 @@ func (e *Endpoint) start(scope *adapter.Scope) error {
 		Lookup:           e.lookup,
 		Configure:        e.configure,
 		WriteInbound:     e.device.WriteInboundBuffers,
-		NewOutboundQueue: e.device.NewOutboundQueue,
+		NewOutboundQueue: func(handler func(packetBuffers []*buf.Buffer)) *tun.OutboundQueue {
+			return e.device.NewOutboundQueue(func(packetBuffers []*buf.Buffer) {
+				if e.onDemand && e.isDevicePaused() && e.isSuspended() {
+					buf.ReleaseMulti(packetBuffers)
+					return
+				}
+				e.onOutboundPacket()
+				handler(packetBuffers)
+			})
+		},
 		NewExitNodeStack: e.newExitNodeStack,
 	})
 	if err != nil {
@@ -466,8 +491,26 @@ func (e *Endpoint) setCycleError(err error) {
 }
 
 func (e *Endpoint) isDevicePaused() bool {
+	if e.ctx == nil {
+		return false
+	}
 	pauseManager := service.FromContext[pause.Manager](e.ctx)
 	return pauseManager != nil && pauseManager.IsDevicePaused()
+}
+
+func (e *Endpoint) currentSnapshot() *netbird.Snapshot {
+	if e.testSnapshot != nil {
+		return e.testSnapshot()
+	}
+	if e.client != nil {
+		return e.client.Snapshot()
+	}
+	return nil
+}
+
+func (e *Endpoint) isSuspended() bool {
+	snapshot := e.currentSnapshot()
+	return snapshot != nil && snapshot.Suspended
 }
 
 func (e *Endpoint) pendingAuthError(ctx context.Context, snapshot *netbird.Snapshot) error {
@@ -490,8 +533,8 @@ func (e *Endpoint) isReadyForDNS() bool {
 	if !e.isStarted() {
 		return false
 	}
-	snapshot := e.client.Snapshot()
-	return !snapshot.Suspended && snapshot.Online && snapshot.DNS != nil
+	snapshot := e.currentSnapshot()
+	return snapshot != nil && !snapshot.Suspended && snapshot.Online && snapshot.DNS != nil
 }
 
 func (e *Endpoint) configure(config netbird.InterfaceConfig) error {
@@ -533,8 +576,65 @@ func (e *Endpoint) OnDemand() bool {
 }
 
 func (e *Endpoint) SetKeepIdleConnections(keep bool) {
-	e.client.SetSuspended(!keep)
+	if e.onDemandCtrl != nil && e.onDemandCtrl.Enabled() {
+		e.onDemandCtrl.SetKeepIdleConnections(keep)
+		return
+	}
+	if keep {
+		e.resumePhysical()
+	} else {
+		e.suspendPhysical()
+	}
+}
+
+func (e *Endpoint) AcquireOnDemandActivity(ctx context.Context) (func(), error) {
+	return e.onDemandCtrl.Acquire(ctx)
+}
+
+func (e *Endpoint) HoldOnDemandActivity() func() {
+	return e.onDemandCtrl.Hold()
+}
+
+func (e *Endpoint) suspendPhysical() bool {
+	if e.testSetSuspended != nil {
+		e.testSetSuspended(true)
+		e.notifyReadyUpdated()
+		return true
+	}
+	if e.client == nil {
+		return true
+	}
+	e.client.SetSuspended(true)
 	e.notifyReadyUpdated()
+	return true
+}
+
+func (e *Endpoint) resumePhysical() {
+	if e.onDemand && e.isDevicePaused() {
+		return
+	}
+	if e.testSetSuspended != nil {
+		e.testSetSuspended(false)
+		e.notifyReadyUpdated()
+		return
+	}
+	if e.client == nil {
+		return
+	}
+	e.client.SetSuspended(false)
+	e.notifyReadyUpdated()
+}
+
+func (e *Endpoint) onOutboundPacket() {
+	if e.onDemand && e.isDevicePaused() {
+		return
+	}
+	suspended := e.isSuspended()
+	if e.onDemand && e.onDemandCtrl != nil {
+		e.onDemandCtrl.TouchPacket(suspended)
+	} else if suspended {
+		e.resumePhysical()
+	}
 }
 
 func (e *Endpoint) prepareDial(ctx context.Context) error {
@@ -551,11 +651,17 @@ func (e *Endpoint) waitReadyMode(ctx context.Context, requireDNS bool) error {
 	if err := e.ensureStarted(waitCtx); err != nil {
 		return err
 	}
-	snapshot := e.client.Snapshot()
+	snapshot := e.currentSnapshot()
+	if snapshot == nil {
+		return netbird.ErrNotReady
+	}
 	if snapshot.Suspended {
 		if e.onDemand && !e.isDevicePaused() && e.startup != nil {
-			e.client.SetSuspended(false)
-			snapshot = e.client.Snapshot()
+			e.resumePhysical()
+			snapshot = e.currentSnapshot()
+			if snapshot == nil {
+				return netbird.ErrNotReady
+			}
 		} else {
 			return endpoint.ErrSuspended
 		}
@@ -583,13 +689,16 @@ func (e *Endpoint) waitReadyMode(ctx context.Context, requireDNS bool) error {
 
 	startupDial := e.startup == nil || !e.startup.InboundReady() || endpoint.IsStartupDialFromContext(ctx)
 	for {
-		snapshot = e.client.Snapshot()
+		snapshot = e.currentSnapshot()
 		e.readyAccess.Lock()
 		readyUpdated := e.readyUpdated
 		cycleError := e.cycleError
 		e.readyAccess.Unlock()
 		if !e.isStarted() {
 			return net.ErrClosed
+		}
+		if snapshot == nil {
+			return netbird.ErrNotReady
 		}
 		if cycleError != nil && (startupDial || !errors.Is(cycleError, endpoint.ErrInteractiveAuthRequired)) {
 			return cycleError
@@ -598,7 +707,7 @@ func (e *Endpoint) waitReadyMode(ctx context.Context, requireDNS bool) error {
 			if e.isDevicePaused() || !e.onDemand {
 				return endpoint.ErrSuspended
 			}
-			e.client.SetSuspended(false)
+			e.resumePhysical()
 			continue
 		}
 		if snapshot.Online && (!requireDNS || snapshot.DNS != nil) {
@@ -632,6 +741,19 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkUDP:
 		e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	release, err := e.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := e.dialContext(ctx, network, destination)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return e.onDemandCtrl.WrapConn(conn, release), nil
+}
+
+func (e *Endpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	err := e.prepareDial(ctx)
 	if err != nil {
 		return nil, err
@@ -653,6 +775,19 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 
 func (e *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	release, err := e.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	packetConn, destinationAddress, err := e.listenPacketWithDestination(ctx, destination)
+	if err != nil {
+		release()
+		return nil, netip.Addr{}, err
+	}
+	return e.onDemandCtrl.WrapPacketConn(packetConn, release), destinationAddress, nil
+}
+
+func (e *Endpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	err := e.prepareDial(ctx)
 	if err != nil {
 		return nil, netip.Addr{}, err
@@ -745,7 +880,12 @@ func (e *Endpoint) PreMatchFlow(network string, destination netip.Addr) adapter.
 }
 
 func (e *Endpoint) LookupFlowDomain(ctx context.Context, domain string) ([]netip.Addr, error) {
-	err := e.prepareDial(ctx)
+	release, err := e.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	err = e.prepareDial(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -773,7 +913,14 @@ func (e *Endpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (e *Endpoint) WritePackets(packets [][]byte) error {
-	if !e.isStarted() || e.client.Snapshot().Suspended {
+	if !e.isStarted() {
+		return netbird.ErrNotReady
+	}
+	if e.onDemand && e.isDevicePaused() && e.isSuspended() {
+		return endpoint.ErrSuspended
+	}
+	e.onOutboundPacket()
+	if e.isSuspended() {
 		return netbird.ErrNotReady
 	}
 	e.client.WritePackets(packets)

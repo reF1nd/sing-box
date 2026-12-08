@@ -65,6 +65,7 @@ var (
 	_ adapter.InterfaceUpdateListener     = (*Endpoint)(nil)
 	_ adapter.OutboundWithMultiplex       = (*Endpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*Endpoint)(nil)
+	_ adapter.OnDemandActivityHolder      = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*Endpoint)(nil)
 )
 
@@ -98,7 +99,9 @@ type Endpoint struct {
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
 	stateAccess    sync.Mutex
-	active         bool
+	active               bool
+	onDemandCtrl         *endpoint.OnDemandController
+	wakeNeeded           atomic.Bool
 	bindAccess           sync.Mutex
 	started              atomic.Bool
 	startup              *endpoint.StartupCoordinator
@@ -287,6 +290,18 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 			Routes:  allowedIPSet.Prefixes(),
 		},
 	}
+	ep.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        options.OnDemand,
+		ResumeOnPacket: true,
+		Suspend: func() bool {
+			ep.setIdle(true)
+			return true
+		},
+		Resume: func() {
+			ep.setIdle(false)
+		},
+		ResumePacket: ep.wakeForPacket,
+	})
 	if options.InnerDomainResolver != nil {
 		innerDNSOpts, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
 		if err != nil {
@@ -311,6 +326,7 @@ func (w *Endpoint) initialize() error {
 				if w.enqueuePendingWakeBuffers(packetBuffers) {
 					return
 				}
+				w.onOutboundPacket()
 				write(packetBuffers)
 			})
 		},
@@ -409,6 +425,7 @@ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		scope.Add(w.device.Close)
 		scope.Add(w.close)
+		scope.Add(w.onDemandCtrl.Close)
 		w.startup.Initialize(scope, w.logger, false, func() {
 			w.bindAccess.Lock()
 			w.started.Store(false)
@@ -695,6 +712,7 @@ func (w *Endpoint) start(scope *adapter.Scope) error {
 			})
 		}
 	}
+	w.pause = service.FromContext[pause.Manager](w.ctx)
 	w.suspended.Store(w.onDemand)
 	err := w.device.Start()
 	if err != nil {
@@ -707,7 +725,6 @@ func (w *Endpoint) start(scope *adapter.Scope) error {
 		return net.ErrClosed
 	default:
 	}
-	w.pause = service.FromContext[pause.Manager](w.ctx)
 	if w.pause != nil {
 		w.pauseCallback = w.pause.RegisterCallback(w.onPauseUpdated)
 	}
@@ -720,6 +737,9 @@ func (w *Endpoint) start(scope *adapter.Scope) error {
 			}
 			return err
 		}
+		w.wakeNeeded.Store(false)
+	} else {
+		w.wakeNeeded.Store(true)
 	}
 	w.active = true
 	return nil
@@ -773,42 +793,89 @@ func (w *Endpoint) OnDemand() bool {
 }
 
 func (w *Endpoint) SetKeepIdleConnections(keep bool) {
+	if w.onDemandCtrl != nil && w.onDemandCtrl.Enabled() {
+		w.onDemandCtrl.SetKeepIdleConnections(keep)
+		return
+	}
+	w.setIdle(!keep)
+}
+
+func (w *Endpoint) AcquireOnDemandActivity(ctx context.Context) (func(), error) {
+	return w.onDemandCtrl.Acquire(ctx)
+}
+
+func (w *Endpoint) HoldOnDemandActivity() func() {
+	return w.onDemandCtrl.Hold()
+}
+
+func (w *Endpoint) setIdle(idle bool) {
 	var pending []pendingWakePacket
 	w.stateAccess.Lock()
-	suspended := !keep
-	if !w.active || w.suspended.Load() == suspended {
+	if !w.active {
 		w.stateAccess.Unlock()
 		return
 	}
-	if suspended {
+	if idle {
 		w.pendingWakeAccess.Lock()
-		w.suspended.Store(true)
+		wasSuspended := w.suspended.Swap(true)
+		w.wakeNeeded.Store(true)
 		pending = w.pendingWakeQueue
 		w.pendingWakeQueue = nil
 		w.pendingWakeActive.Store(false)
 		w.pendingWakeAccess.Unlock()
-		w.link.Suspend()
+		if !wasSuspended {
+			w.link.Suspend()
+		}
 		w.stateAccess.Unlock()
 		releasePendingWake(pending)
 		return
 	}
+	pending = w.resumeLocked()
+	w.stateAccess.Unlock()
+	w.flushPendingWake(pending)
+}
+
+func (w *Endpoint) resumeLocked() []pendingWakePacket {
+	if !w.suspended.Load() && w.link != nil && w.link.Running() {
+		return w.markLinkRunningLocked()
+	}
 	if w.isNetworkPaused() {
+		w.pendingWakeAccess.Lock()
 		w.suspended.Store(false)
-		w.stateAccess.Unlock()
-		return
+		w.wakeNeeded.Store(true)
+		pending := w.pendingWakeQueue
+		w.pendingWakeQueue = nil
+		w.pendingWakeActive.Store(false)
+		w.pendingWakeAccess.Unlock()
+		releasePendingWake(pending)
+		return nil
 	}
 	if err := w.startLink(); err == nil {
-		pending = w.markLinkRunningLocked()
-		w.stateAccess.Unlock()
-		w.flushPendingWake(pending)
-		return
+		return w.markLinkRunningLocked()
 	}
-	w.suspended.Store(false)
-	w.stateAccess.Unlock()
+	w.pendingWakeAccess.Lock()
+	w.wakeNeeded.Store(true)
+	pending := w.pendingWakeQueue
+	w.pendingWakeQueue = nil
+	w.pendingWakeActive.Store(false)
+	w.pendingWakeAccess.Unlock()
+	releasePendingWake(pending)
+	return nil
 }
 
 func (w *Endpoint) isNetworkPaused() bool {
 	return w.pause != nil && w.pause.IsNetworkPaused()
+}
+
+func (w *Endpoint) isDevicePaused() bool {
+	if w.pause != nil {
+		return w.pause.IsDevicePaused()
+	}
+	if w.ctx == nil {
+		return false
+	}
+	pauseManager := service.FromContext[pause.Manager](w.ctx)
+	return pauseManager != nil && pauseManager.IsDevicePaused()
 }
 
 func (w *Endpoint) notifyPauseUpdated() {
@@ -855,7 +922,7 @@ func (w *Endpoint) waitNetworkActive(ctx context.Context) error {
 }
 
 func (w *Endpoint) needsWake() bool {
-	return w.suspended.Load() || (w.link != nil && w.link.Pending())
+	return w.suspended.Load() || w.wakeNeeded.Load() || (w.link != nil && w.link.Pending())
 }
 
 func (w *Endpoint) shouldQueuePacket() bool {
@@ -873,6 +940,7 @@ func releasePendingWake(pending []pendingWakePacket) {
 func (w *Endpoint) markLinkRunningLocked() []pendingWakePacket {
 	w.pendingWakeAccess.Lock()
 	w.suspended.Store(false)
+	w.wakeNeeded.Store(false)
 	pending := w.pendingWakeQueue
 	w.pendingWakeQueue = nil
 	w.pendingWakeActive.Store(false)
@@ -947,6 +1015,11 @@ func (w *Endpoint) enqueuePendingWakeBuffersForPeer(peer *wireguard.Peer[struct{
 		w.pendingWakeAccess.Unlock()
 		return false
 	}
+	if w.isNetworkPaused() || (w.onDemand && w.isDevicePaused() && w.suspended.Load()) {
+		w.pendingWakeAccess.Unlock()
+		buf.ReleaseMulti(packetBuffers)
+		return true
+	}
 	for _, packetBuffer := range packetBuffers {
 		if packetBuffer == nil {
 			continue
@@ -965,13 +1038,26 @@ func (w *Endpoint) enqueuePendingWakeBuffersForPeer(peer *wireguard.Peer[struct{
 	w.pendingWakeActive.Store(len(w.pendingWakeQueue) > 0)
 	w.pendingWakeAccess.Unlock()
 	releasePendingWake(dropped)
-	// Always request async drain after enqueuing so packets cannot be orphaned
-	// if Link.Pending() transitions back to false between unlock and schedule.
-	w.triggerAsyncWake()
+	// Always trigger wake/drain after enqueuing (shouldQueuePacket includes
+	// pendingWakeActive) so packets cannot be orphaned if Link.Pending()
+	// transitions back to false between unlock and schedule.
+	w.onOutboundPacket()
 	return true
 }
 
-func (w *Endpoint) triggerAsyncWake() {
+func (w *Endpoint) onOutboundPacket() {
+	if w.onDemand && w.isDevicePaused() {
+		return
+	}
+	needsWake := w.shouldQueuePacket()
+	if w.onDemand && w.onDemandCtrl != nil {
+		w.onDemandCtrl.TouchPacket(needsWake)
+	} else if needsWake {
+		w.wakeForPacketAsync()
+	}
+}
+
+func (w *Endpoint) wakeForPacketAsync() {
 	if !w.isStarted() {
 		return
 	}
@@ -988,7 +1074,7 @@ func (w *Endpoint) triggerAsyncWake() {
 
 func (w *Endpoint) runAsyncWake() {
 	for {
-		w.recoverAsyncOnce()
+		w.wakeForPacket()
 		w.wakeInFlight.Store(false)
 		select {
 		case <-w.done:
@@ -997,7 +1083,7 @@ func (w *Endpoint) runAsyncWake() {
 		}
 		// Recheck for packets enqueued before wakeInFlight cleared; do not spin
 		// on Pending() alone when no queued packets remain.
-		if !w.pendingWakeActive.Load() || w.isNetworkPaused() {
+		if !w.pendingWakeActive.Load() || w.isNetworkPaused() || (w.onDemand && w.isDevicePaused()) {
 			return
 		}
 		if !w.wakeInFlight.CompareAndSwap(false, true) {
@@ -1006,18 +1092,20 @@ func (w *Endpoint) runAsyncWake() {
 	}
 }
 
-func (w *Endpoint) recoverAsyncOnce() {
+func (w *Endpoint) wakeForPacket() {
 	w.stateAccess.Lock()
 	select {
 	case <-w.done:
+		pending := w.takePendingWake()
 		w.stateAccess.Unlock()
-		releasePendingWake(w.takePendingWake())
+		releasePendingWake(pending)
 		return
 	default:
 	}
-	if !w.active || w.isNetworkPaused() {
+	if !w.active || w.isNetworkPaused() || (w.onDemand && w.isDevicePaused() && w.suspended.Load()) {
+		pending := w.takePendingWake()
 		w.stateAccess.Unlock()
-		releasePendingWake(w.takePendingWake())
+		releasePendingWake(pending)
 		return
 	}
 	if !w.suspended.Load() && w.link != nil && w.link.Running() {
@@ -1026,17 +1114,26 @@ func (w *Endpoint) recoverAsyncOnce() {
 		w.flushPendingWake(pending)
 		return
 	}
-	if err := w.startLink(); err != nil {
+	if err := w.startLink(); err == nil {
+		pending := w.markLinkRunningLocked()
 		w.stateAccess.Unlock()
-		releasePendingWake(w.takePendingWake())
+		w.flushPendingWake(pending)
 		return
 	}
-	pending := w.markLinkRunningLocked()
+	w.pendingWakeAccess.Lock()
+	w.wakeNeeded.Store(true)
+	pending := w.pendingWakeQueue
+	w.pendingWakeQueue = nil
+	w.pendingWakeActive.Store(false)
+	w.pendingWakeAccess.Unlock()
 	w.stateAccess.Unlock()
-	w.flushPendingWake(pending)
+	releasePendingWake(pending)
 }
 
 func (w *Endpoint) ensureLinkStarted(ctx context.Context) error {
+	if w.onDemand && w.isDevicePaused() && w.suspended.Load() {
+		return endpoint.ErrSuspended
+	}
 	if err := w.waitNetworkActive(ctx); err != nil {
 		return err
 	}
@@ -1051,6 +1148,10 @@ func (w *Endpoint) ensureLinkStarted(ctx context.Context) error {
 		w.stateAccess.Unlock()
 		return net.ErrClosed
 	}
+	if w.onDemand && w.isDevicePaused() && w.suspended.Load() {
+		w.stateAccess.Unlock()
+		return endpoint.ErrSuspended
+	}
 	if w.isNetworkPaused() {
 		w.stateAccess.Unlock()
 		return errNetworkPaused
@@ -1063,6 +1164,9 @@ func (w *Endpoint) ensureLinkStarted(ctx context.Context) error {
 	}
 	err := w.startLink()
 	if err != nil {
+		w.pendingWakeAccess.Lock()
+		w.wakeNeeded.Store(true)
+		w.pendingWakeAccess.Unlock()
 		w.stateAccess.Unlock()
 		return err
 	}
@@ -1087,12 +1191,15 @@ func (w *Endpoint) updateBind(ctx context.Context) {
 		return
 	}
 	w.stateAccess.Lock()
-	if !w.active || w.isNetworkPaused() {
+	if !w.active || w.suspended.Load() || w.isNetworkPaused() {
 		w.stateAccess.Unlock()
 		return
 	}
 	err := w.link.Rebind()
 	if err != nil {
+		w.pendingWakeAccess.Lock()
+		w.wakeNeeded.Store(true)
+		w.pendingWakeAccess.Unlock()
 		w.stateAccess.Unlock()
 		w.logger.Error(E.Cause(err, "update bind"))
 		return
@@ -1116,23 +1223,34 @@ func (w *Endpoint) onPauseUpdated(event int) {
 
 func (w *Endpoint) updateNetworkPause(paused bool) {
 	w.stateAccess.Lock()
-	if !w.active || paused != w.pause.IsNetworkPaused() {
+	if !w.active || w.pause == nil || paused != w.pause.IsNetworkPaused() {
 		w.stateAccess.Unlock()
 		return
 	}
 	if paused {
+		w.pendingWakeAccess.Lock()
+		w.wakeNeeded.Store(true)
+		pending := w.pendingWakeQueue
+		w.pendingWakeQueue = nil
+		w.pendingWakeActive.Store(false)
+		w.pendingWakeAccess.Unlock()
 		w.link.Suspend()
 		w.stateAccess.Unlock()
-		releasePendingWake(w.takePendingWake())
+		releasePendingWake(pending)
 		return
 	}
 	if !w.suspended.Load() {
-		if err := w.startLink(); err == nil {
-			pending := w.markLinkRunningLocked()
+		if err := w.startLink(); err != nil {
+			w.pendingWakeAccess.Lock()
+			w.wakeNeeded.Store(true)
+			w.pendingWakeAccess.Unlock()
 			w.stateAccess.Unlock()
-			w.flushPendingWake(pending)
 			return
 		}
+		pending := w.markLinkRunningLocked()
+		w.stateAccess.Unlock()
+		w.flushPendingWake(pending)
+		return
 	}
 	w.stateAccess.Unlock()
 }
@@ -1145,15 +1263,20 @@ func (w *Endpoint) writeMainBuffers(packetBuffers []*buf.Buffer) {
 }
 
 func (w *Endpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
+	if w.onDemand && w.isDevicePaused() && w.suspended.Load() {
+		buf.ReleaseMulti(packetBuffers)
+		return nil
+	}
 	if len(packetBuffers) == 0 {
 		if w.shouldQueuePacket() {
-			w.triggerAsyncWake()
+			w.onOutboundPacket()
 		}
 		return nil
 	}
 	if w.enqueuePendingWakeBuffers(packetBuffers) {
 		return nil
 	}
+	w.onOutboundPacket()
 	w.writeMainBuffers(packetBuffers)
 	return nil
 }
@@ -1257,29 +1380,31 @@ func (w *Endpoint) WritePackets(packets [][]byte) error {
 	if !w.isStarted() {
 		return E.New("WireGuard is not ready yet")
 	}
+	if w.onDemand && w.isDevicePaused() && w.suspended.Load() {
+		return endpoint.ErrSuspended
+	}
 	if w.shouldQueuePacket() {
 		if w.isNetworkPaused() {
 			return errNetworkPaused
 		}
-		front := w.wgDevice.FrontHeadroom()
-		rear := w.wgDevice.RearHeadroom()
-		buffers := make([]*buf.Buffer, 0, len(packets))
-		for _, packet := range packets {
-			b := buf.NewSize(front + len(packet) + rear)
-			b.Advance(front)
-			b.Write(packet)
-			buffers = append(buffers, b)
-		}
-		if len(buffers) == 0 {
-			w.triggerAsyncWake()
+		if len(packets) == 0 {
+			w.onOutboundPacket()
 			return nil
+		}
+		buffers := make([]*buf.Buffer, len(packets))
+		for i, packet := range packets {
+			buffer := w.wgDevice.NewPacket(len(packet))
+			common.Must1(buffer.Write(packet))
+			buffers[i] = buffer
 		}
 		if w.enqueuePendingWakeBuffers(buffers) {
 			return nil
 		}
+		w.onOutboundPacket()
 		w.writeMainBuffers(buffers)
 		return nil
 	}
+	w.onOutboundPacket()
 	unmatched := w.wgDevice.WritePackets(packets)
 	if len(unmatched) > 0 {
 		w.writeUnmatched(unmatched)
@@ -1346,6 +1471,19 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkUDP:
 		w.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	release, err := w.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := w.dialContext(ctx, network, destination)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return w.onDemandCtrl.WrapConn(conn, release), nil
+}
+
+func (w *Endpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if err := w.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
@@ -1404,6 +1542,19 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 
 func (w *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	w.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	release, err := w.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	packetConn, destinationAddress, err := w.listenPacketWithDestination(ctx, destination)
+	if err != nil {
+		release()
+		return nil, netip.Addr{}, err
+	}
+	return w.onDemandCtrl.WrapPacketConn(packetConn, release), destinationAddress, nil
+}
+
+func (w *Endpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	if err := w.ensureStarted(ctx); err != nil {
 		return nil, netip.Addr{}, err
 	}

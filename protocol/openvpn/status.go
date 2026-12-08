@@ -104,8 +104,10 @@ func (c *ClientEndpoint) notifyStatusUpdated() {
 }
 
 func (c *ClientEndpoint) notifyStatusUpdatedLocked() {
-	close(c.statusUpdated)
-	c.statusUpdated = make(chan struct{})
+	if c.statusUpdated != nil {
+		close(c.statusUpdated)
+		c.statusUpdated = make(chan struct{})
+	}
 }
 
 func (c *ClientEndpoint) watchClient(ctx context.Context) {

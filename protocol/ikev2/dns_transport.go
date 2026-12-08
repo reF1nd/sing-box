@@ -44,6 +44,7 @@ type DNSTransport struct {
 	outboundManager        adapter.OutboundManager
 	endpoint               *ClientEndpoint
 	updateAccess           sync.Mutex
+	policyAccess           sync.Mutex
 	access                 sync.RWMutex
 	closed                 bool
 	resolvers              []adapter.DNSTransport
@@ -164,6 +165,7 @@ func (t *DNSTransport) updateConfiguration(configuration ikev2.TunnelConfigurati
 	t.domains = domains
 	t.environment = append(common.Map(configuration.DNS, netip.Addr.String), domains...)
 	t.access.Unlock()
+	t.syncKeepIdleConnections()
 	var closeErr error
 	if oldResolverScope != nil {
 		closeErr = oldResolverScope.Close()
@@ -178,11 +180,35 @@ func (t *DNSTransport) References() ([]string, []string) {
 
 func (t *DNSTransport) Reset() {
 	t.access.RLock()
-	resolvers := t.resolvers
+	resolvers := t.collectResolversLocked()
 	t.access.RUnlock()
 	for _, resolver := range resolvers {
 		resolver.Reset()
 	}
+}
+
+func (t *DNSTransport) syncKeepIdleConnections() {
+	t.policyAccess.Lock()
+	defer t.policyAccess.Unlock()
+	if t.endpoint == nil || !t.endpoint.onDemand {
+		return
+	}
+	keep := t.endpoint.onDemandCtrl.KeepIdle()
+	t.access.RLock()
+	resolvers := t.collectResolversLocked()
+	t.access.RUnlock()
+	for _, resolver := range resolvers {
+		if keeper, ok := resolver.(adapter.IdleConnectionKeeper); ok {
+			keeper.SetKeepIdleConnections(keep)
+		}
+	}
+}
+
+func (t *DNSTransport) collectResolversLocked() []adapter.DNSTransport {
+	resolvers := make([]adapter.DNSTransport, 0, len(t.resolvers)+len(t.defaultResolvers))
+	resolvers = append(resolvers, t.resolvers...)
+	resolvers = append(resolvers, t.defaultResolvers...)
+	return common.Uniq(resolvers)
 }
 
 func (t *DNSTransport) ServerAddresses() []netip.Addr {
@@ -219,6 +245,38 @@ func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	if len(message.Question) != 1 {
 		callback(nil, os.ErrInvalid)
+		return
+	}
+	if t.endpoint != nil && t.endpoint.onDemand {
+		release, ok := t.endpoint.onDemandCtrl.TryAcquire()
+		if !ok || !t.endpoint.readyForDNS() || !t.endpoint.client.Ready() {
+			go func() {
+				if !ok {
+					var acquireErr error
+					release, acquireErr = t.endpoint.onDemandCtrl.Acquire(ctx)
+					if acquireErr != nil {
+						callback(nil, acquireErr)
+						return
+					}
+				}
+				if !t.endpoint.readyForDNS() || !t.endpoint.client.Ready() {
+					if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
+						release()
+						callback(nil, err)
+						return
+					}
+				}
+				t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+					release()
+					callback(response, err)
+				})
+			}()
+			return
+		}
+		t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+			release()
+			callback(response, err)
+		})
 		return
 	}
 	if t.endpoint != nil && (!t.endpoint.readyForDNS() || !t.endpoint.client.Ready()) {
