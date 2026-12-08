@@ -20,7 +20,7 @@ func TestTunDeviceAdapterReadWithoutGSO(t *testing.T) {
 		0x12, 0x34, 0x56, 0x78, 0, 8, 0, 0,
 	}
 	tunDevice := &singleReadTestTUN{t: t, packet: packet}
-	adapter, err := newTunDeviceAdapter(tunDevice, 1500, logger.NOP())
+	adapter, err := newTunDeviceAdapter(tunDevice, 1500, logger.NOP(), nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, adapter.BatchSize())
 	assertAdapterReadPackets(t, adapter, [][]byte{packet})
@@ -30,7 +30,7 @@ func TestTunDeviceAdapterReadWithoutGSO(t *testing.T) {
 func TestTunDeviceAdapterReadBatch(t *testing.T) {
 	packets := [][]byte{{0x45, 1, 2, 3}, {0x60, 4, 5, 6, 7}}
 	tunDevice := &batchReadTestTUN{packets: packets}
-	adapter, err := newTunDeviceAdapter(tunDevice, 1500, logger.NOP())
+	adapter, err := newTunDeviceAdapter(tunDevice, 1500, logger.NOP(), nil)
 	require.NoError(t, err)
 	require.Equal(t, len(packets), adapter.BatchSize())
 	assertAdapterReadPackets(t, adapter, packets)

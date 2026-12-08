@@ -40,6 +40,7 @@ var (
 	_ adapter.FlowOutboundDomainResolver  = (*ClientEndpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*ClientEndpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*ClientEndpoint)(nil)
+	_ adapter.OnDemandActivityHolder      = (*ClientEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ClientEndpoint)(nil)
 	_ tun.Port                            = (*ClientEndpoint)(nil)
 )
@@ -56,6 +57,7 @@ type ClientEndpoint struct {
 	deviceOptions        *device.Options
 	device               device.Device
 	onDemand             bool
+	onDemandCtrl         *endpoint.OnDemandController
 	startup              *endpoint.StartupCoordinator
 	startupGraph         *endpoint.StartupGraph
 	stateAccess          sync.Mutex
@@ -184,6 +186,18 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		return nil, err
 	}
 	clientEndpoint.client = client
+	clientEndpoint.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        options.OnDemand,
+		ResumeOnPacket: true,
+		Suspend: func() bool {
+			clientEndpoint.client.Suspend()
+			return true
+		},
+		Resume: func() {
+			clientEndpoint.client.Resume()
+		},
+		OnPolicy: clientEndpoint.onKeepIdlePolicyChanged,
+	})
 	success = true
 	return clientEndpoint, nil
 }
@@ -675,6 +689,7 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		c.device = tunnelDevice
 		c.deviceOptions = nil
 		c.startup.Initialize(scope, c.logger, true, c.notifyStatusUpdated)
+		scope.Add(c.onDemandCtrl.Close)
 	case adapter.StartStatePostStart:
 		if err := c.ensureStarted(scope.Context()); err != nil {
 			return err
@@ -787,10 +802,23 @@ func (c *ClientEndpoint) OnDemand() bool {
 }
 
 func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
-	if keep {
-		c.client.Resume()
-	} else {
-		c.client.Suspend()
+	c.onDemandCtrl.SetKeepIdleConnections(keep)
+}
+
+func (c *ClientEndpoint) AcquireOnDemandActivity(ctx context.Context) (func(), error) {
+	return c.onDemandCtrl.Acquire(ctx)
+}
+
+func (c *ClientEndpoint) HoldOnDemandActivity() func() {
+	return c.onDemandCtrl.Hold()
+}
+
+func (c *ClientEndpoint) onKeepIdlePolicyChanged(keep bool) {
+	c.stateAccess.Lock()
+	dnsTransport := c.dnsTransport
+	c.stateAccess.Unlock()
+	if dnsTransport != nil {
+		dnsTransport.syncKeepIdleConnections()
 	}
 }
 
@@ -1045,7 +1073,7 @@ func (c *ClientEndpoint) ready() bool {
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
 	if c.onDemand {
-		c.client.Resume()
+		c.onDemandCtrl.TouchPacket(!c.client.Ready())
 	}
 	state := c.state.Load()
 	if !state.started || !state.tunnelConfigured {
@@ -1076,7 +1104,10 @@ func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
 
 func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 	if c.onDemand {
-		c.client.Resume()
+		ready := c.client.Ready()
+		if c.system || !ready {
+			c.onDemandCtrl.TouchPacket(!ready)
+		}
 	}
 	state := c.state.Load()
 	if !state.started || !state.tunnelConfigured {
@@ -1127,6 +1158,19 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 	case N.NetworkUDP:
 		c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	release, err := c.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := c.dialContext(ctx, network, destination)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return c.onDemandCtrl.WrapConn(conn, release), nil
+}
+
+func (c *ClientEndpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	readyErr := c.waitReady(ctx)
 	if readyErr != nil {
 		return nil, readyErr
@@ -1146,6 +1190,19 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 
 func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	release, err := c.onDemandCtrl.Acquire(ctx)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	packetConn, destinationAddress, err := c.listenPacketWithDestination(ctx, destination)
+	if err != nil {
+		release()
+		return nil, netip.Addr{}, err
+	}
+	return c.onDemandCtrl.WrapPacketConn(packetConn, release), destinationAddress, nil
+}
+
+func (c *ClientEndpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	readyErr := c.waitReady(ctx)
 	if readyErr != nil {
 		return nil, netip.Addr{}, readyErr

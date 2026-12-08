@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -33,24 +34,42 @@ var (
 	_ adapter.FlowOutbound                = (*ClientEndpoint)(nil)
 	_ adapter.InterfaceUpdateListener     = (*ClientEndpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*ClientEndpoint)(nil)
+	_ adapter.OnDemandActivityHolder      = (*ClientEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ClientEndpoint)(nil)
 )
 
 type ClientEndpoint struct {
 	*endpointBase
-	client        *sstp.Client
-	server        string
-	onDemand      bool
-	startup       *endpoint.StartupCoordinator
-	startupGraph  *endpoint.StartupGraph
-	statusAccess  sync.Mutex
-	statusUpdated chan struct{}
-	cycleError    error
-	deviceStarted bool
-	configuration common.TypedValue[tunnelConfiguration]
+	client                *sstp.Client
+	server                string
+	onDemand              bool
+	suspended             atomic.Bool
+	suspendDone           chan struct{}
+	suspendDoneOnce       sync.Once
+	startup               *endpoint.StartupCoordinator
+	startupGraph          *endpoint.StartupGraph
+	statusAccess          sync.Mutex
+	statusUpdated         chan struct{}
+	cycleError            error
+	dnsAccess             sync.Mutex
+	dnsTransports         map[*DNSTransport]struct{}
+	configAccess          sync.Mutex
+	configEpoch           atomic.Uint64
+	attemptBound          bool
+	attemptEpoch          uint64
+	attemptCtx            context.Context
+	testClientReady       func() bool
+	testClientStatusReady func() bool
+	testStatusUpdated     func() <-chan struct{}
+	testClientSuspend     func()
+	testClientResume      func()
+	deviceStarted         bool
+	configuration         common.TypedValue[tunnelConfiguration]
 }
 
 type tunnelConfiguration struct {
+	configured     bool
+	configEpoch    uint64
 	ipv4Pending    bool
 	ipv6Pending    bool
 	dnsPending     bool
@@ -99,10 +118,12 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	c := &ClientEndpoint{
 		server:        options.Server,
 		onDemand:      options.OnDemand,
+		suspendDone:   make(chan struct{}),
 		startup:       endpoint.NewStartupCoordinator(tag),
 		startupGraph:  endpoint.StartupGraphFromContext(ctx),
 		statusUpdated: make(chan struct{}),
 	}
+	c.suspended.Store(options.OnDemand)
 	c.endpointBase, err = newEndpointBase(ctx, router, logger, identity, c, options.SSTPEndpointOptions, time.Duration(options.UDPTimeout))
 	if err != nil {
 		return nil, err
@@ -137,6 +158,15 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if options.OnDemand {
 		c.client.Suspend()
 	}
+	c.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        options.OnDemand,
+		ResumeOnPacket: true,
+		Suspend:        c.suspendClient,
+		Resume: func() {
+			_ = c.resumeClient(context.Background())
+		},
+		OnPolicy: c.onKeepIdlePolicyChanged,
+	})
 	c.deviceOptions.MTU = c.client.MTU()
 	return c, nil
 }
@@ -149,6 +179,11 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			return err
 		}
 		c.startup.Initialize(scope, c.logger, true, c.notifyStatusUpdated)
+		scope.Add(c.onDemandCtrl.Close)
+		scope.Add(func() error {
+			c.closeSuspendWait()
+			return nil
+		})
 	case adapter.StartStatePostStart:
 		if err := c.ensureStarted(scope.Context()); err != nil {
 			return err
@@ -186,7 +221,7 @@ func (c *ClientEndpoint) watchInitialReady(ctx context.Context) {
 			return
 		}
 		clientUpdated := c.client.StatusUpdated()
-		if c.client.Ready() {
+		if c.tunnelReady() {
 			c.startup.MarkReady()
 			return
 		}
@@ -203,13 +238,61 @@ type sstpUnderlayDialer struct {
 	endpoint *ClientEndpoint
 }
 
+func (c *ClientEndpoint) beginAttempt(ctx context.Context) (uint64, error) {
+	c.configAccess.Lock()
+	defer c.configAccess.Unlock()
+	if c.suspended.Load() || (ctx != nil && ctx.Err() != nil) {
+		return 0, net.ErrClosed
+	}
+	epoch := c.configEpoch.Load()
+	c.attemptBound = true
+	c.attemptEpoch = epoch
+	c.attemptCtx = ctx
+	return epoch, nil
+}
+
+func (c *ClientEndpoint) endAttempt(ctx context.Context) {
+	c.configAccess.Lock()
+	if c.attemptCtx == ctx {
+		c.attemptCtx = nil
+		c.attemptEpoch = ^uint64(0)
+	}
+	c.configAccess.Unlock()
+}
+
+func (c *ClientEndpoint) attemptValidLocked(epoch uint64) bool {
+	if !c.attemptBound && c.client == nil {
+		return true
+	}
+	if !c.attemptBound || c.attemptEpoch != epoch {
+		return false
+	}
+	if c.attemptCtx != nil && c.attemptCtx.Err() != nil {
+		return false
+	}
+	return true
+}
+
 func (d *sstpUnderlayDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	attemptEpoch, err := d.endpoint.beginAttempt(ctx)
+	if err != nil {
+		return nil, err
+	}
 	conn, err := d.Dialer.DialContext(ctx, network, destination)
 	if err != nil {
+		d.endpoint.endAttempt(ctx)
 		if endpoint.IsStartupFastFailError(err) {
 			d.endpoint.setCycleError(err)
 		}
 		return nil, err
+	}
+	d.endpoint.configAccess.Lock()
+	valid := !d.endpoint.suspended.Load() && d.endpoint.configEpoch.Load() == attemptEpoch && d.endpoint.attemptValidLocked(attemptEpoch)
+	d.endpoint.configAccess.Unlock()
+	if !valid {
+		_ = conn.Close()
+		d.endpoint.endAttempt(ctx)
+		return nil, net.ErrClosed
 	}
 	d.endpoint.setCycleError(nil)
 	return conn, nil
@@ -238,6 +321,13 @@ func (c *ClientEndpoint) setCycleError(err error) {
 }
 
 func (c *ClientEndpoint) configureTunnel(configuration sstp.TunnelConfiguration) error {
+	c.configAccess.Lock()
+	epoch := c.configEpoch.Load()
+	if c.suspended.Load() || !c.attemptValidLocked(epoch) {
+		c.configAccess.Unlock()
+		return net.ErrClosed
+	}
+	c.configAccess.Unlock()
 	var routes netipx.IPSetBuilder
 	for _, route := range configuration.Routes {
 		routes.AddPrefix(route)
@@ -272,7 +362,14 @@ func (c *ClientEndpoint) configureTunnel(configuration sstp.TunnelConfiguration)
 		c.deviceStarted = true
 	}
 	searchDomains := common.Map(configuration.SearchDomains, mDNS.CanonicalName)
+	c.configAccess.Lock()
+	defer c.configAccess.Unlock()
+	if c.suspended.Load() || c.configEpoch.Load() != epoch || !c.attemptValidLocked(epoch) {
+		return net.ErrClosed
+	}
 	c.configuration.Store(tunnelConfiguration{
+		configured:     true,
+		configEpoch:    epoch,
 		ipv4Pending:    configuration.IPv4Pending,
 		ipv6Pending:    configuration.IPv6Pending,
 		dnsPending:     configuration.DNSPending,
@@ -281,6 +378,109 @@ func (c *ClientEndpoint) configureTunnel(configuration sstp.TunnelConfiguration)
 		searchDomains:  searchDomains,
 		routes:         *routeSet,
 	})
+	return nil
+}
+
+func (c *ClientEndpoint) closeSuspendWait() {
+	c.suspendDoneOnce.Do(func() {
+		if c.suspendDone != nil {
+			close(c.suspendDone)
+		}
+	})
+}
+
+func (c *ClientEndpoint) rawClientReady() bool {
+	if c.testClientReady != nil {
+		return c.testClientReady()
+	}
+	return c.client != nil && c.client.Ready()
+}
+
+func (c *ClientEndpoint) rawClientStatusReady() bool {
+	if c.testClientStatusReady != nil {
+		return c.testClientStatusReady()
+	}
+	if c.testClientReady != nil {
+		return c.testClientReady()
+	}
+	return c.client != nil && c.client.Status().Ready
+}
+
+func (c *ClientEndpoint) rawClientActive() bool {
+	return c.rawClientReady() || c.rawClientStatusReady()
+}
+
+func (c *ClientEndpoint) clientReady() bool {
+	return !c.suspended.Load() && c.rawClientReady() && c.rawClientStatusReady()
+}
+
+func (c *ClientEndpoint) hasCurrentConfiguration() bool {
+	cfg := c.configuration.Load()
+	return cfg.configured && cfg.configEpoch == c.configEpoch.Load()
+}
+
+func (c *ClientEndpoint) tunnelReady() bool {
+	return c.clientReady() && c.hasCurrentConfiguration()
+}
+
+func (c *ClientEndpoint) clientStatusUpdated() <-chan struct{} {
+	if c.testStatusUpdated != nil {
+		return c.testStatusUpdated()
+	}
+	return c.client.StatusUpdated()
+}
+
+func (c *ClientEndpoint) suspendClient() bool {
+	c.configAccess.Lock()
+	c.suspended.Store(true)
+	c.configEpoch.Add(1)
+	current := c.configuration.Load()
+	if current.configured {
+		current.configured = false
+		c.configuration.Store(current)
+	}
+	c.configAccess.Unlock()
+	if c.testClientSuspend != nil {
+		c.testClientSuspend()
+	} else if c.client != nil {
+		c.client.Suspend()
+	}
+	for c.rawClientActive() {
+		updated := c.clientStatusUpdated()
+		if !c.rawClientActive() {
+			break
+		}
+		select {
+		case <-c.suspendDone:
+			return true
+		case <-updated:
+		}
+	}
+	return true
+}
+
+func (c *ClientEndpoint) resumeClient(ctx context.Context) error {
+	for c.suspended.Load() && c.rawClientActive() {
+		updated := c.clientStatusUpdated()
+		if !c.suspended.Load() || !c.rawClientActive() {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.suspendDone:
+			return net.ErrClosed
+		case <-updated:
+		}
+	}
+	c.configAccess.Lock()
+	c.suspended.Store(false)
+	c.configAccess.Unlock()
+	if c.testClientResume != nil {
+		c.testClientResume()
+	} else if c.client != nil {
+		c.client.Resume()
+	}
 	return nil
 }
 
@@ -293,10 +493,42 @@ func (c *ClientEndpoint) OnDemand() bool {
 }
 
 func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
-	if keep {
-		c.client.Resume()
-	} else {
-		c.client.Suspend()
+	c.onDemandCtrl.SetKeepIdleConnections(keep)
+}
+
+func (c *ClientEndpoint) AcquireOnDemandActivity(ctx context.Context) (func(), error) {
+	return c.onDemandCtrl.Acquire(ctx)
+}
+
+func (c *ClientEndpoint) HoldOnDemandActivity() func() {
+	return c.onDemandCtrl.Hold()
+}
+
+func (c *ClientEndpoint) registerDNSTransport(transport *DNSTransport) {
+	c.dnsAccess.Lock()
+	if c.dnsTransports == nil {
+		c.dnsTransports = make(map[*DNSTransport]struct{})
+	}
+	c.dnsTransports[transport] = struct{}{}
+	c.dnsAccess.Unlock()
+	transport.syncKeepIdleConnections()
+}
+
+func (c *ClientEndpoint) unregisterDNSTransport(transport *DNSTransport) {
+	c.dnsAccess.Lock()
+	delete(c.dnsTransports, transport)
+	c.dnsAccess.Unlock()
+}
+
+func (c *ClientEndpoint) onKeepIdlePolicyChanged(_ bool) {
+	c.dnsAccess.Lock()
+	transports := make([]*DNSTransport, 0, len(c.dnsTransports))
+	for dnsTransport := range c.dnsTransports {
+		transports = append(transports, dnsTransport)
+	}
+	c.dnsAccess.Unlock()
+	for _, dnsTransport := range transports {
+		dnsTransport.syncKeepIdleConnections()
 	}
 }
 
@@ -315,7 +547,7 @@ func (c *ClientEndpoint) waitForTunnel(ctx context.Context) error {
 	if err := c.ensureStarted(ctx); err != nil {
 		return err
 	}
-	if c.client.Ready() {
+	if c.tunnelReady() {
 		c.startup.MarkReady()
 		return nil
 	}
@@ -338,7 +570,9 @@ func (c *ClientEndpoint) waitForTunnel(ctx context.Context) error {
 	}
 	defer releaseWait()
 	if c.onDemand {
-		c.client.Resume()
+		if err = c.resumeClient(ctx); err != nil {
+			return err
+		}
 	}
 	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, C.TCPTimeout)
 	defer cancelTimeout()
@@ -362,15 +596,15 @@ func (c *ClientEndpoint) waitForTunnel(ctx context.Context) error {
 				cancelWait(net.ErrClosed)
 				return
 			}
-			if !c.onDemand && c.startup.EverReady() && !c.client.Ready() {
+			if !c.onDemand && c.startup.EverReady() && !c.clientReady() {
 				cancelWait(c.notReadyError())
 				return
 			}
-			if cycleErr := applicableCycleError(cycleError); cycleErr != nil && !c.client.Ready() {
+			if cycleErr := applicableCycleError(cycleError); cycleErr != nil && !c.clientReady() {
 				cancelWait(cycleErr)
 				return
 			}
-			if c.client.Ready() {
+			if c.tunnelReady() {
 				return
 			}
 			select {
@@ -390,6 +624,12 @@ func (c *ClientEndpoint) waitForTunnel(ctx context.Context) error {
 
 	err = c.client.WaitReady(waitCtx)
 	if err == nil {
+		if !c.startup.Started() {
+			return net.ErrClosed
+		}
+		if !c.tunnelReady() {
+			return sstp.ErrClientNotReady
+		}
 		c.startup.MarkReady()
 		return nil
 	}
@@ -444,8 +684,11 @@ func (d clientDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 }
 
 func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
-	if c.onDemand && !c.client.Ready() {
-		c.client.Resume()
+	if !destination.IsValid() {
+		return adapter.PreMatchFlow
+	}
+	if c.onDemand && !c.clientReady() {
+		c.onDemandCtrl.TouchPacket(true)
 		if network != N.NetworkICMP {
 			return adapter.PreMatchContinue
 		}
@@ -460,8 +703,8 @@ func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) ad
 }
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
-	if !c.client.Ready() {
-		c.client.Resume()
+	if c.onDemand {
+		c.onDemandCtrl.TouchPacket(!c.clientReady())
 	}
 	rejected, err := c.client.WriteDataPackets(packets)
 	c.writeRejectedPackets(rejected)
@@ -469,8 +712,11 @@ func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
 }
 
 func (c *ClientEndpoint) writePacketBuffers(buffers []*buf.Buffer) error {
-	if c.system && !c.client.Ready() {
-		c.client.Resume()
+	if c.onDemand {
+		ready := c.clientReady()
+		if c.system || !ready {
+			c.onDemandCtrl.TouchPacket(!ready)
+		}
 	}
 	rejected, err := c.client.WriteDataPacketBuffers(buffers)
 	c.writeRejectedPackets(rejected)

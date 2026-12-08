@@ -100,5 +100,10 @@ func (p *CertificateProvider) GetCertificate(clientHello *tls.ClientHelloInfo) (
 	if localClient == nil {
 		return nil, E.New("Tailscale is not ready yet")
 	}
+	if p.endpoint != nil {
+		if release := p.endpoint.HoldOnDemandActivity(); release != nil {
+			defer release()
+		}
+	}
 	return localClient.GetCertificate(clientHello)
 }

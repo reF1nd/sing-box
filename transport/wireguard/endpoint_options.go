@@ -36,9 +36,10 @@ type EndpointOptions struct {
 	Address           []netip.Prefix
 	PrivateKey        string
 	ListenPort        uint16
-	ResolvePeer       func(ctx context.Context, domain string) ([]netip.Addr, error)
-	Peers             []PeerOptions
-	Workers           int
+	ResolvePeer    func(ctx context.Context, domain string) ([]netip.Addr, error)
+	Peers          []PeerOptions
+	Workers        int
+	OnSystemPacket func()
 }
 
 type PeerOptions struct {
