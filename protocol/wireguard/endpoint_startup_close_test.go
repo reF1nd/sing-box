@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
@@ -16,10 +17,11 @@ func TestEndpointCloseDuringColdStartDoesNotLeaveStartedTrue(t *testing.T) {
 	startResume := make(chan struct{})
 
 	ep := &Endpoint{
-		ctx:          t.Context(),
-		logger:       logger.NOP(),
-		startup:      endpoint.NewStartupCoordinator("wg-close-race"),
-		startupGraph: endpoint.NewStartupGraph(),
+		ctx:                  t.Context(),
+		logger:               logger.NOP(),
+		localAddressSnapshot: endpoint.BuildLocalAddresses([]netip.Prefix{netip.MustParsePrefix("172.16.3.2/24")}, false),
+		startup:              endpoint.NewStartupCoordinator("wg-close-race"),
+		startupGraph:         endpoint.NewStartupGraph(),
 		testStartDevice: func() error {
 			close(startEntered)
 			<-startResume
@@ -73,5 +75,6 @@ func TestEndpointCloseDuringColdStartDoesNotLeaveStartedTrue(t *testing.T) {
 
 	require.False(t, ep.started.Load(), "started flag must stay false after close during cold start")
 	require.False(t, ep.isStarted(), "isStarted must be false after close during cold start")
+	require.Empty(t, ep.LocalAddresses().Addresses, "LocalAddresses must be empty after close during cold start")
 	require.ErrorContains(t, ep.WritePackets(nil), "not ready")
 }
