@@ -1,12 +1,15 @@
 [Unit]
 Description=sing-box service
 Documentation=https://sing-box.sagernet.org
+Wants=network-online.target
 After=network.target nss-lookup.target network-online.target
 
 [Service]
 StateDirectory=sing-box
 ExecStart=/usr/bin/sing-box -D /var/lib/sing-box -C /etc/sing-box run
 ExecReload=/bin/kill -HUP $MAINPID
+# Reclaim stale eBPF state after exit; cleanup failures must not block shutdown.
+ExecStopPost=-/usr/bin/sing-box tools ebpf reclaim
 Restart=on-failure
 RestartSec=10s
 LimitNOFILE=infinity
