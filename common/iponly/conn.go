@@ -2,6 +2,7 @@ package iponly
 
 import (
 	"net"
+	"net/netip"
 	"os"
 
 	"github.com/sagernet/sing/common/buf"
@@ -14,6 +15,7 @@ import (
 type PacketConn struct {
 	N.NetPacketConn
 	logger logger.Logger
+	reject func(netip.Addr) bool
 }
 
 func NewPacketConn(logger logger.Logger, conn net.PacketConn) *PacketConn {
@@ -23,10 +25,30 @@ func NewPacketConn(logger logger.Logger, conn net.PacketConn) *PacketConn {
 	}
 }
 
+func NewPacketConnWithFilter(logger logger.Logger, conn net.PacketConn, reject func(netip.Addr) bool) *PacketConn {
+	return &PacketConn{
+		NetPacketConn: bufio.NewPacketConn(conn),
+		logger:        logger,
+		reject:        reject,
+	}
+}
+
+func (c *PacketConn) HasFilter() bool {
+	return c.reject != nil
+}
+
+func (c *PacketConn) Rejects(addr netip.Addr) bool {
+	return c.reject != nil && addr.IsValid() && c.reject(addr)
+}
+
 func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	destination := M.SocksaddrFromNet(addr)
 	if !destination.IsIP() {
 		c.logger.Debug("dropped packet to non-IP destination ", destination)
+		return len(p), nil
+	}
+	if c.Rejects(destination.Addr) {
+		c.logger.Debug("dropped packet to local endpoint destination ", destination)
 		return len(p), nil
 	}
 	return c.NetPacketConn.WriteTo(p, addr)
@@ -36,6 +58,11 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 	if !destination.IsIP() {
 		buffer.Release()
 		c.logger.Debug("dropped packet to non-IP destination ", destination)
+		return nil
+	}
+	if c.Rejects(destination.Addr) {
+		buffer.Release()
+		c.logger.Debug("dropped packet to local endpoint destination ", destination)
 		return nil
 	}
 	return c.NetPacketConn.WritePacket(buffer, destination)
@@ -50,6 +77,9 @@ func (c *PacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
 }
 
 func (c *PacketConn) CreateConnectedPacketBatchWriter() (N.ConnectedPacketBatchWriter, bool) {
+	if c.reject != nil {
+		return nil, false
+	}
 	return bufio.CreateConnectedPacketBatchWriter(c.NetPacketConn)
 }
 
@@ -76,6 +106,11 @@ func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations
 		if !destination.IsIP() {
 			buffers[index].Release()
 			w.logger.Debug("dropped packet to non-IP destination ", destination)
+			continue
+		}
+		if w.Rejects(destination.Addr) {
+			buffers[index].Release()
+			w.logger.Debug("dropped packet to local endpoint destination ", destination)
 			continue
 		}
 		buffers[writeIndex] = buffers[index]
