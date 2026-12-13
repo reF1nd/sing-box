@@ -3,6 +3,7 @@ package masque
 import (
 	"context"
 	stdTLS "crypto/tls"
+	"io"
 	"math"
 	"net"
 	"net/netip"
@@ -15,7 +16,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
-	"github.com/sagernet/sing-box/common/iponly"
+	"github.com/sagernet/sing-box/common/interrupt"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -44,6 +45,7 @@ var (
 	_ adapter.InterfaceUpdateListener     = (*ClientEndpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*ClientEndpoint)(nil)
 	_ adapter.OnDemandActivityHolder      = (*ClientEndpoint)(nil)
+	_ adapter.LocalAddressEndpoint        = (*ClientEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ClientEndpoint)(nil)
 	_ masque.ClientHandler                = (*ClientEndpoint)(nil)
 )
@@ -58,6 +60,7 @@ type ClientEndpoint struct {
 	device               device.Device
 	mtu                  uint32
 	prestartDevice       bool
+	staticLocalAddresses adapter.EndpointLocalAddresses
 	requestMode          bool
 	onDemand             bool
 	onDemandCtrl         *endpoint.OnDemandController
@@ -65,14 +68,18 @@ type ClientEndpoint struct {
 	startupGraph         *endpoint.StartupGraph
 	stateAccess          sync.Mutex
 	deviceStarted        bool
+	deviceStartedAtomic  atomic.Bool
+	closed               atomic.Bool
 	deviceStartErr       error
 	state                atomic.Pointer[clientState]
+	flowGroup            *interrupt.Group
 }
 
 type clientState struct {
-	configured     bool
-	localAddresses []netip.Prefix
-	routes         []masque.AddressRange
+	configured           bool
+	localAddresses       []netip.Prefix
+	localAddressSnapshot adapter.EndpointLocalAddresses
+	routes               []masque.AddressRange
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEClientEndpointOptions) (adapter.Endpoint, error) {
@@ -201,26 +208,29 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		innerDNSQueryOptions: innerDNSQueryOptions,
 		mtu:                  options.MTU,
 		prestartDevice:       prestartDevice,
+		staticLocalAddresses: endpoint.BuildLocalAddresses(initialDeviceAddresses, options.System),
 		requestMode:          requestMode,
 		onDemand:             options.OnDemand,
 		startup:              startup,
 		startupGraph:         endpoint.StartupGraphFromContext(ctx),
+		flowGroup:            interrupt.NewGroup(),
 	}
 	clientEndpoint.state.Store(&clientState{})
 	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), initialDeviceAddresses)
 	clientEndpoint.client, err = masque.NewClient(masque.ClientOptions{
-		Context:              ctx,
-		Logger:               logger,
-		HTTPClient:           httpClient,
-		Mode:                 masqueMode,
-		Protocol:             options.Protocol,
-		Path:                 options.Path,
-		HTTP2ConnectMode:     options.HTTP2ConnectMode,
-		OmitCapsuleContextID: options.CapsuleIncludeContextID != nil && !*options.CapsuleIncludeContextID,
-		Address:              options.Address,
-		AddressMode:          options.AddressMode,
-		AdvertiseRoutes:      options.AdvertiseRoutes,
-		Handler:              clientEndpoint,
+		Context:                ctx,
+		Logger:                 logger,
+		HTTPClient:             httpClient,
+		Mode:                   masqueMode,
+		Protocol:               options.Protocol,
+		Path:                   options.Path,
+		HTTP2ConnectMode:       options.HTTP2ConnectMode,
+		OmitCapsuleContextID:   options.CapsuleIncludeContextID != nil && !*options.CapsuleIncludeContextID,
+		Address:                options.Address,
+		AddressMode:            options.AddressMode,
+		AdvertiseRoutes:        options.AdvertiseRoutes,
+		Handler:                clientEndpoint,
+		OnAddressesInvalidated: func() { clientEndpoint.flowGroup.Interrupt(false) },
 	})
 	if err != nil {
 		httpClient.Close()
@@ -238,6 +248,29 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	return clientEndpoint, nil
 }
 
+func (c *ClientEndpoint) registerCloseHooks(scope *adapter.Scope, closeDevice func() error) {
+	if closeDevice != nil {
+		scope.Add(closeDevice)
+	}
+	if c.client != nil {
+		scope.Add(c.client.Close)
+	}
+	if c.onDemandCtrl != nil {
+		scope.Add(c.onDemandCtrl.Close)
+	}
+	// Scope.Close runs hooks in LIFO order, so registering this last
+	// clears local address ownership and interrupts active flows before
+	// closing client and device.
+	scope.Add(func() error {
+		c.closed.Store(true)
+		c.deviceStartedAtomic.Store(false)
+		if c.flowGroup != nil {
+			c.flowGroup.Interrupt(false)
+		}
+		return nil
+	})
+}
+
 func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
@@ -246,12 +279,10 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		if err != nil {
 			return err
 		}
-		scope.Add(tunnelDevice.Close)
 		tunnelDevice.SetPacketWriter(c.writePacketBuffers)
 		c.device = tunnelDevice
 		c.deviceOptions = nil
-		scope.Add(c.client.Close)
-		scope.Add(c.onDemandCtrl.Close)
+		c.registerCloseHooks(scope, tunnelDevice.Close)
 		c.startup.Initialize(scope, c.logger, true, nil)
 	case adapter.StartStateStart:
 		if c.prestartDevice {
@@ -297,6 +328,7 @@ func (c *ClientEndpoint) startDeviceLocked() error {
 		return err
 	}
 	c.deviceStarted = true
+	c.deviceStartedAtomic.Store(true)
 	return nil
 }
 
@@ -318,9 +350,10 @@ func (c *ClientEndpoint) UpdateConfiguration(configuration masque.Configuration)
 		c.logger.Info("assigned ", strings.Join(common.Map(configuration.Address, netip.Prefix.String), " "))
 	}
 	c.state.Store(&clientState{
-		configured:     true,
-		localAddresses: configuration.Address,
-		routes:         configuration.Routes,
+		configured:           true,
+		localAddresses:       configuration.Address,
+		localAddressSnapshot: endpoint.BuildLocalAddresses(configuration.Address, c.system),
+		routes:               configuration.Routes,
 	})
 	return nil
 }
@@ -403,8 +436,63 @@ func (c *ClientEndpoint) waitReady(ctx context.Context) error {
 	return nil
 }
 
+func (c *ClientEndpoint) AttachFlow(closer io.Closer) func() {
+	if c.flowGroup == nil {
+		return nil
+	}
+	return c.flowGroup.Add(closer, false)
+}
+
+func hasAddressFamily(prefixes []netip.Prefix, wantIPv4 bool) bool {
+	for _, prefix := range prefixes {
+		if prefix.IsValid() && prefix.Addr().Unmap().Is4() == wantIPv4 {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+	// Keep empty destination probes (used by tun/inbound.go for GSO /
+	// multi-pending capability detection) returning PreMatchFlow.
+	if !destination.IsValid() {
+		return adapter.PreMatchFlow
+	}
+	// When a started dynamic (non-prestart) client is not ready or lacks an
+	// active address for destination's family, PortAddresses() cannot forward
+	// this ICMP family; dropping prevents the source TUN stack from falling
+	// back to ActionAccept and forging a fake local Echo Reply.
+	if network == N.NetworkICMP && !c.prestartDevice && c.client != nil && c.client.Started() {
+		if !c.client.Ready() || !hasAddressFamily(c.client.ActiveAddresses(), destination.Unmap().Is4()) {
+			if c.onDemand && c.onDemandCtrl != nil && !c.client.Ready() {
+				c.onDemandCtrl.TouchPacket(true)
+			}
+			return adapter.PreMatchDrop
+		}
+	}
 	return adapter.PreMatchFlow
+}
+
+func (c *ClientEndpoint) LocalAddresses() adapter.EndpointLocalAddresses {
+	if c.closed.Load() {
+		return adapter.EndpointLocalAddresses{}
+	}
+	if c.prestartDevice {
+		if !c.deviceStartedAtomic.Load() {
+			return adapter.EndpointLocalAddresses{}
+		}
+		state := c.state.Load()
+		if state != nil && state.configured && len(state.localAddresses) > 0 {
+			return state.localAddressSnapshot
+		}
+		return c.staticLocalAddresses
+	}
+	if c.client != nil {
+		if active, gen := c.client.ActiveAddressesSnapshot(); len(active) > 0 {
+			return endpoint.BuildLocalAddressesWithGeneration(active, c.system, gen)
+		}
+	}
+	return adapter.EndpointLocalAddresses{}
 }
 
 func (c *ClientEndpoint) FlowDomainResolveOptions() adapter.DNSQueryOptions {
@@ -412,10 +500,19 @@ func (c *ClientEndpoint) FlowDomainResolveOptions() adapter.DNSQueryOptions {
 }
 
 func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
-	if c.prestartDevice && !c.state.Load().configured {
+	if c.closed.Load() {
 		return netip.Addr{}, netip.Addr{}
 	}
+	if c.prestartDevice {
+		if !c.state.Load().configured {
+			return netip.Addr{}, netip.Addr{}
+		}
+		return c.device.PortAddresses()
+	}
 	if c.requestMode && !c.client.Ready() {
+		return netip.Addr{}, netip.Addr{}
+	}
+	if c.client != nil && c.client.Started() && (!c.client.Ready() || len(c.client.ActiveAddresses()) == 0) {
 		return netip.Addr{}, netip.Addr{}
 	}
 	return c.device.PortAddresses()
@@ -499,74 +596,104 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 	case N.NetworkUDP:
 		c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	if err := endpoint.CheckDirectSelf(ctx, c.startup.Node()); err != nil {
+		return nil, err
+	}
+	if conn, handled, err := endpoint.TryLocalDial(ctx, c.ctx, c, network, destination); handled {
+		return conn, err
+	}
 	release, err := c.onDemandCtrl.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := c.dialContext(ctx, network, destination)
+	conn, isLocal, err := c.dialContext(ctx, network, destination)
 	if err != nil {
 		release()
 		return nil, err
+	}
+	if isLocal {
+		release()
+		return conn, nil
 	}
 	return c.onDemandCtrl.WrapConn(conn, release), nil
 }
 
-func (c *ClientEndpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (c *ClientEndpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, bool, error) {
 	err := c.waitReady(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	localDialer := endpoint.NewLocalAwareDialer(c.ctx, c, c.device)
 	if destination.IsDomain() {
 		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, c.innerDNSQueryOptions)
 		if lookupErr != nil {
-			return nil, lookupErr
+			return nil, false, lookupErr
 		}
-		return N.DialSerial(ctx, c.device, network, destination, destinationAddresses)
+		conn, dialErr := N.DialSerial(ctx, localDialer, network, destination, destinationAddresses)
+		return conn, dialErr == nil && localDialer.UsedLocal(), dialErr
 	}
 	if !destination.Addr.IsValid() {
-		return nil, E.New("invalid destination: ", destination)
+		return nil, false, E.New("invalid destination: ", destination)
 	}
-	return c.device.DialContext(ctx, network, destination)
+	conn, dialErr := localDialer.DialContext(ctx, network, destination)
+	return conn, dialErr == nil && localDialer.UsedLocal(), dialErr
 }
 
 func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	if err := endpoint.CheckDirectSelf(ctx, c.startup.Node()); err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if packetConn, destinationAddress, handled, err := endpoint.TryLocalListenPacket(ctx, c.ctx, c, destination); handled {
+		return packetConn, destinationAddress, err
+	}
 	release, err := c.onDemandCtrl.Acquire(ctx)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
-	packetConn, destinationAddress, err := c.listenPacketWithDestination(ctx, destination)
+	packetConn, destinationAddress, isLocal, err := c.listenPacketWithDestination(ctx, destination)
 	if err != nil {
 		release()
 		return nil, netip.Addr{}, err
 	}
+	if isLocal {
+		release()
+		return packetConn, destinationAddress, nil
+	}
 	return c.onDemandCtrl.WrapPacketConn(packetConn, release), destinationAddress, nil
 }
 
-func (c *ClientEndpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+func (c *ClientEndpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, bool, error) {
 	err := c.waitReady(ctx)
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, false, err
 	}
+	localDialer := endpoint.NewLocalAwareDialer(c.ctx, c, c.device)
 	if destination.IsDomain() {
 		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, c.innerDNSQueryOptions)
 		if lookupErr != nil {
-			return nil, netip.Addr{}, lookupErr
+			return nil, netip.Addr{}, false, lookupErr
 		}
-		packetConn, destinationAddress, listenErr := N.ListenSerial(ctx, c.device, destination, destinationAddresses)
+		packetConn, destinationAddress, listenErr := N.ListenSerial(ctx, localDialer, destination, destinationAddresses)
 		if listenErr != nil {
-			return nil, netip.Addr{}, listenErr
+			return nil, netip.Addr{}, false, listenErr
 		}
-		return iponly.NewPacketConn(c.logger, packetConn), destinationAddress, nil
+		if localDialer.UsedLocal() {
+			return packetConn, destinationAddress, true, nil
+		}
+		return endpoint.WrapRemotePacketConn(c.logger, c, packetConn), destinationAddress, false, nil
 	}
-	packetConn, err := c.device.ListenPacket(ctx, destination)
+	packetConn, err := localDialer.ListenPacket(ctx, destination)
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, false, err
+	}
+	if localDialer.UsedLocal() {
+		return packetConn, destination.Addr.Unmap(), true, nil
 	}
 	if destination.IsIP() {
-		return iponly.NewPacketConn(c.logger, packetConn), destination.Addr, nil
+		return endpoint.WrapRemotePacketConn(c.logger, c, packetConn), destination.Addr, false, nil
 	}
-	return iponly.NewPacketConn(c.logger, packetConn), netip.Addr{}, nil
+	return endpoint.WrapRemotePacketConn(c.logger, c, packetConn), netip.Addr{}, false, nil
 }
 
 func (c *ClientEndpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

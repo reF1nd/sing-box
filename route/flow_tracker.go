@@ -1,6 +1,7 @@
 package route
 
 import (
+	"io"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -70,10 +71,15 @@ func (t *multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
 	}
 }
 
+type flowAttacher interface {
+	AttachFlow(closer io.Closer) func()
+}
+
 type flowInterrupter struct {
-	groups   []adapter.OutboundGroup
-	removers []func()
-	closed   bool
+	groups    []adapter.OutboundGroup
+	attachers []flowAttacher
+	removers  []func()
+	closed    bool
 }
 
 func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
@@ -81,10 +87,14 @@ func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
 		group, isGroup := it.(adapter.OutboundGroup)
 		return group, isGroup
 	})
-	if len(groups) == 0 {
+	attachers := common.FilterIsInstance(chain, func(it adapter.Outbound) (flowAttacher, bool) {
+		attacher, isAttacher := it.(flowAttacher)
+		return attacher, isAttacher
+	})
+	if len(groups) == 0 && len(attachers) == 0 {
 		return nil
 	}
-	return &flowInterrupter{groups: groups}
+	return &flowInterrupter{groups: groups, attachers: attachers}
 }
 
 type flowCloser struct {
@@ -103,6 +113,11 @@ func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
 	closer := flowCloser{handle}
 	for _, group := range t.groups {
 		t.removers = append(t.removers, group.AttachConnection(closer))
+	}
+	for _, attacher := range t.attachers {
+		if remove := attacher.AttachFlow(closer); remove != nil {
+			t.removers = append(t.removers, remove)
+		}
 	}
 }
 
