@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -241,6 +242,16 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 		udpDialer6.LocalAddr = &net.UDPAddr{IP: net.IPv6unspecified, Port: int(options.UDPBindPort)}
 		udpAddr6 = M.SocksaddrFrom(netip.IPv6Unspecified(), options.UDPBindPort).String()
 	}
+	if networkManager != nil && !options.BindAddressNoPort && options.NetNs == "" {
+		dialer4.Control = appendEBPFOutboundPortReservation(networkManager, dialer4.Control, options.Inet4BindAddress == nil, false)
+		dialer6.Control = appendEBPFOutboundPortReservation(networkManager, dialer6.Control, false, options.Inet6BindAddress == nil)
+	}
+	if networkManager != nil {
+		appendEBPFSelfBypassDialer(networkManager, &dialer4)
+		appendEBPFSelfBypassDialer(networkManager, &dialer6)
+		appendEBPFSelfBypassDialer(networkManager, &udpDialer4)
+		appendEBPFSelfBypassDialer(networkManager, &udpDialer6)
+	}
 	tcpDialer4 := tfo.Dialer{Dialer: dialer4, DisableTFO: !options.TCPFastOpen}
 	tcpDialer6 := tfo.Dialer{Dialer: dialer6, DisableTFO: !options.TCPFastOpen}
 	defaultDialer := &DefaultDialer{
@@ -310,15 +321,15 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
 			switch N.NetworkName(network) {
 			case N.NetworkUDP:
 				if !address.IsIPv6() {
-					return d.udpDialer4.DialContext(ctx, network, address.String())
+					return d.dialWithSelfBypass(ctx, d.udpDialer4, network, address.String())
 				} else {
-					return d.udpDialer6.DialContext(ctx, network, address.String())
+					return d.dialWithSelfBypass(ctx, d.udpDialer6, network, address.String())
 				}
 			}
 			if !address.IsIPv6() {
-				return DialSlowContext(&d.dialer4, ctx, d.netns, network, address)
+				return d.dialSlowWithSelfBypass(&d.dialer4, ctx, network, address)
 			} else {
-				return DialSlowContext(&d.dialer6, ctx, d.netns, network, address)
+				return d.dialSlowWithSelfBypass(&d.dialer6, ctx, network, address)
 			}
 		})
 		return d.trackConn(ctx, address, conn, err)
@@ -465,13 +476,72 @@ func (d *DefaultDialer) listenSerialInterfacePacket(ctx context.Context, destina
 	return d.trackPacketConn(ctx, destination, packetConn, nil)
 }
 
-func (d *DefaultDialer) UDPListenerControl() (control.Func, bool) {
-	egressEnabled := d.autoDetectBindFunc != nil && d.netns == ""
+func (d *DefaultDialer) UDPListenerBaseControl() (control.Func, bool) {
+	egressEnabled := d.autoDetectBindFunc != nil && d.netns == "" &&
+		d.networkManager != nil &&
+		d.networkManager.InterfaceFinder() != nil &&
+		d.networkManager.InterfaceMonitor() != nil
 	listenerControl := d.udpListener.Control
-	if egressEnabled && d.networkManager.AutoRedirectOutputMark() == 0 {
+	if d.autoDetectBindFunc != nil && d.netns == "" && (d.networkManager == nil || d.networkManager.AutoRedirectOutputMark() == 0) {
 		listenerControl = control.Append(listenerControl, d.autoDetectBindFunc)
 	}
 	return listenerControl, egressEnabled
+}
+
+func (d *DefaultDialer) UDPListenerControl() (control.Func, bool) {
+	listenerControl, egressEnabled := d.UDPListenerBaseControl()
+	// External listeners bypass trackPacketConn and only expose a pre-bind control.
+	return AppendEBPFSelfBypass(d.networkManager, listenerControl), egressEnabled
+}
+
+func (d *DefaultDialer) OnUDPSocketCreated(conn any) (func(), error) {
+	return RegisterEBPFSelfBypassSocket(d.networkManager, conn)
+}
+
+func WrapUDPPacketConnCleanup(conn net.PacketConn, cleanup func()) net.PacketConn {
+	if conn == nil || cleanup == nil {
+		return conn
+	}
+	return &udpCleanupPacketConn{
+		NetPacketConn: bufio.NewPacketConn(conn),
+		cleanup:       cleanup,
+	}
+}
+
+type udpCleanupPacketConn struct {
+	N.NetPacketConn
+	cleanup func()
+	once    sync.Once
+	err     error
+}
+
+func (c *udpCleanupPacketConn) Close() error {
+	c.once.Do(func() {
+		if c.cleanup != nil {
+			c.cleanup()
+		}
+		c.err = c.NetPacketConn.Close()
+	})
+	return c.err
+}
+
+func (c *udpCleanupPacketConn) SyscallConn() (syscall.RawConn, error) {
+	if syscallConn, ok := common.Cast[syscall.Conn](c.NetPacketConn); ok {
+		return syscallConn.SyscallConn()
+	}
+	return nil, E.New("underlying packet connection does not implement syscall.Conn")
+}
+
+func (c *udpCleanupPacketConn) Upstream() any {
+	return c.NetPacketConn
+}
+
+func (c *udpCleanupPacketConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *udpCleanupPacketConn) WriterReplaceable() bool {
+	return true
 }
 
 func (d *DefaultDialer) trackConn(ctx context.Context, destination M.Socksaddr, conn net.Conn, err error) (net.Conn, error) {
@@ -487,6 +557,7 @@ func (d *DefaultDialer) trackConn(ctx context.Context, destination M.Socksaddr, 
 		}
 		conn = &udpConn{Conn: conn, rawConn: rawConn}
 	}
+	conn = bindEBPFSelfBypassConnLifecycle(d.networkManager, conn)
 	if d.connectionManager != nil {
 		conn = d.connectionManager.TrackConn(conn)
 	}
@@ -517,6 +588,11 @@ func (d *DefaultDialer) trackPacketConn(ctx context.Context, destination M.Socks
 	if err != nil {
 		return conn, err
 	}
+	if err = RegisterEBPFSelfBypassPacketConn(d.networkManager, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	conn = bindEBPFSelfBypassPacketConnLifecycle(d.networkManager, conn)
 	if d.connectionManager != nil {
 		conn = d.connectionManager.TrackPacketConn(conn)
 	}

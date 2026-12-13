@@ -193,6 +193,7 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	var (
 		streamListener net.Listener
 		packetConn     net.PacketConn
+		anchorCleanup  func()
 		err            error
 	)
 	if protocol == N.NetworkTCP {
@@ -200,6 +201,7 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	} else {
 		var listenConfig net.ListenConfig
 		var egressEnabled bool
+		var wildcardUDP bool
 		listenAddress := s.options.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1}))
 		if listenAddress.IsUnspecified() && s.options.BindInterface == "" && s.options.RoutingMark == 0 && s.options.NetNs == "" {
 			udpDialer, dialerErr := dialer.NewDefault(s.ctx, option.DialerOptions{
@@ -212,14 +214,23 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			if dialerErr != nil {
 				return dialerErr
 			}
-			listenConfig.Control, egressEnabled = udpDialer.UDPListenerControl()
+			// Register eBPF self-bypass after bind succeeds so bind errors cannot leak cookies.
+			listenConfig.Control, egressEnabled = udpDialer.UDPListenerBaseControl()
+			wildcardUDP = true
 		}
 		packetConn, err = s.listener.ListenUDPWithConfig(listenConfig)
 		if err == nil {
 			tuneOpenVPNUDPSocket(packetConn)
+			networkManager := service.FromContext[adapter.NetworkManager](s.ctx)
+			if wildcardUDP {
+				anchorCleanup, err = dialer.RegisterEBPFSelfBypassSocket(networkManager, packetConn)
+				if err != nil {
+					_ = s.listener.Close()
+					return err
+				}
+			}
 			if egressEnabled {
 				udpConn := packetConn.(*net.UDPConn)
-				networkManager := service.FromContext[adapter.NetworkManager](s.ctx)
 				egressPool := tun.NewUDPEgressPool(tun.UDPEgressPoolOptions{
 					Logger:           s.logger,
 					Network:          M.NetworkFromNetAddr(N.NetworkUDP, listenAddress),
@@ -230,6 +241,9 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 					IsExempt: func() bool {
 						return networkManager.AutoRedirectOutputMark() != 0
 					},
+					OnMemberCreated: func(conn *net.UDPConn) (func(), error) {
+						return dialer.RegisterEBPFSelfBypassSocket(networkManager, conn)
+					},
 				})
 				listenPort := udpConn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
 				if egressPool.SetEgressPort(listenPort) {
@@ -238,12 +252,22 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 					egressPool.Close()
 				}
 			}
+			packetConn = dialer.WrapUDPPacketConnCleanup(packetConn, anchorCleanup)
 		}
 	}
 	if err != nil {
 		return err
 	}
 	scope.Add(s.listener.Close)
+	if packetConn != nil {
+		scope.Add(packetConn.Close)
+	}
+	if anchorCleanup != nil {
+		scope.Add(func() error {
+			anchorCleanup()
+			return nil
+		})
+	}
 	serverOptions := s.serverOptions
 	if streamListener != nil {
 		serverOptions.Transport.ListenAddress = streamListener.Addr().String()
