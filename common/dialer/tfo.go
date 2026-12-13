@@ -17,17 +17,35 @@ import (
 )
 
 type slowOpenConn struct {
-	dialer      *DefaultDialer
-	ctx         context.Context
-	cancel      context.CancelFunc
-	network     string
-	destination M.Socksaddr
-	conn        atomic.Pointer[net.TCPConn]
-	create      chan struct{}
-	done        chan struct{}
-	access      sync.Mutex
-	closeOnce   sync.Once
-	err         error
+	dialer       *DefaultDialer
+	dialFunc     func(ctx context.Context, network string, address string, payload []byte) (net.Conn, error)
+	ctx          context.Context
+	cancel       context.CancelFunc
+	network      string
+	destination  M.Socksaddr
+	conn         atomic.Pointer[net.TCPConn]
+	create       chan struct{}
+	done         chan struct{}
+	access       sync.Mutex
+	closeAccess  sync.Mutex
+	closed       bool
+	closeOnce    sync.Once
+	tcpClosed    atomic.Bool
+	closeHandler atomic.Value // func(*net.TCPConn)
+	err          error
+}
+
+func (c *slowOpenConn) setCloseHandler(handler func(*net.TCPConn)) {
+	c.closeHandler.Store(handler)
+}
+
+func (c *slowOpenConn) closeTCP(conn *net.TCPConn) {
+	if !c.tcpClosed.Swap(true) {
+		if handler, loaded := c.closeHandler.Load().(func(*net.TCPConn)); loaded {
+			handler(conn)
+		}
+		_ = conn.Close()
+	}
 }
 
 func (d *DefaultDialer) newSlowOpenConn(ctx context.Context, network string, destination M.Socksaddr) *slowOpenConn {
@@ -76,37 +94,51 @@ func (c *slowOpenConn) Write(b []byte) (n int, err error) {
 		return 0, os.ErrClosed
 	default:
 	}
-	conn, err := listener.ListenNetworkNamespace[net.Conn](c.ctx, c.dialer.netns, func() (net.Conn, error) {
+	var netns string
+	if c.dialer != nil {
+		netns = c.dialer.netns
+	}
+	conn, err := listener.ListenNetworkNamespace[net.Conn](c.ctx, netns, func() (net.Conn, error) {
+		if c.dialFunc != nil {
+			return c.dialFunc(c.ctx, c.network, c.destination.String(), b)
+		}
 		dialer, err := c.dialer.dialerFor(N.NetworkTCP, c.destination.IsIPv6())
 		if err != nil {
 			return nil, err
 		}
-		return dialer.DialContext(c.ctx, c.network, c.destination.String(), b)
+		return c.dialer.dialTFOWithSelfBypass(c.ctx, dialer, c.network, c.destination.String(), b)
 	})
 	if err != nil {
 		c.err = err
 	} else {
-		select {
-		case <-c.done:
-			conn.Close()
+		n = len(b)
+		tcpConn := conn.(*net.TCPConn)
+		c.closeAccess.Lock()
+		closed := c.closed
+		if !closed {
+			c.conn.Store(tcpConn)
+		}
+		c.closeAccess.Unlock()
+		if closed {
+			c.closeTCP(tcpConn)
 			err = os.ErrClosed
 			c.err = err
-		default:
-			c.conn.Store(conn.(*net.TCPConn))
 		}
 	}
-	n = len(b)
 	close(c.create)
 	return
 }
 
 func (c *slowOpenConn) Close() error {
 	c.closeOnce.Do(func() {
+		c.closeAccess.Lock()
+		c.closed = true
+		conn := c.conn.Load()
+		c.closeAccess.Unlock()
 		close(c.done)
 		c.cancel()
-		conn := c.conn.Load()
 		if conn != nil {
-			conn.Close()
+			c.closeTCP(conn)
 		}
 	})
 	return nil
@@ -176,9 +208,10 @@ func (c *slowOpenConn) WriteTo(w io.Writer) (n int64, err error) {
 			if c.err != nil {
 				return 0, c.err
 			}
+			conn = c.conn.Load()
 		case <-c.done:
-			return 0, c.err
+			return 0, os.ErrClosed
 		}
 	}
-	return bufio.Copy(w, c.conn.Load())
+	return bufio.Copy(w, conn)
 }

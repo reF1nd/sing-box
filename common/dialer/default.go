@@ -231,6 +231,9 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 			sourceAddresses = new(sourceaddr.Table)
 		}
 	}
+	if networkManager != nil {
+		appendEBPFSelfBypassDialer(networkManager, &dialer)
+	}
 	defaultDialer := &DefaultDialer{
 		dialer:                 tfo.Dialer{Dialer: dialer, DisableTFO: !options.TCPFastOpen},
 		udpListener:            listenConfig,
@@ -302,9 +305,9 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
 				return d.newSlowOpenConn(ctx, network, address), nil
 			}
 			if networkName == N.NetworkTCP || networkName == N.NetworkUDP {
-				return dialer.Dialer.DialContext(ctx, network, address.String())
+				return d.dialWithSelfBypass(ctx, dialer.Dialer, network, address.String())
 			}
-			return dialer.Dialer.DialContext(ctx, network, address.AddrString())
+			return d.dialWithSelfBypass(ctx, dialer.Dialer, network, address.AddrString())
 		})
 		return d.trackConn(ctx, address, conn, err)
 	} else {
@@ -391,9 +394,9 @@ func (d *DefaultDialer) DialParallelNetwork(ctx context.Context, network string,
 		err       error
 	)
 	if !fastFallback {
-		conn, isPrimary, err = d.dialParallelInterface(ctx, dialer, network, destination, destinationAddresses, *strategy, fallbackDelay)
+		conn, isPrimary, err = d.dialParallelInterface(ctx, dialer, network, destination, destinationAddresses, *strategy, d.networkType, d.fallbackNetworkType, fallbackDelay)
 	} else {
-		conn, isPrimary, err = d.dialParallelInterfaceFastFallback(ctx, dialer, network, destination, destinationAddresses, *strategy, fallbackDelay, d.networkLastFallback.Store)
+		conn, isPrimary, err = d.dialParallelInterfaceFastFallback(ctx, dialer, network, destination, destinationAddresses, *strategy, d.networkType, d.fallbackNetworkType, fallbackDelay, d.networkLastFallback.Store)
 	}
 	if err != nil {
 		// bind interface failed on legacy xiaomi systems
@@ -446,7 +449,7 @@ func (d *DefaultDialer) ICMPControl() control.Func {
 	if d.networkStrategy == nil || d.defaultNetworkStrategy && len(d.networkType) == 0 {
 		return d.dialer.Control
 	}
-	interfaceControl := d.serialInterfaceControl(*d.networkStrategy)
+	interfaceControl := d.serialInterfaceControl(*d.networkStrategy, d.networkType, d.fallbackNetworkType)
 	return control.Append(d.dialer.Control, func(network, address string, conn syscall.RawConn) error {
 		err := interfaceControl(network, address, conn)
 		// bind interface failed on legacy xiaomi systems
@@ -486,7 +489,7 @@ func (d *DefaultDialer) listenSerialInterfacePacket(ctx context.Context, destina
 		network += "4"
 	}
 	listenConfig := d.udpListener
-	listenConfig.Control = control.Append(listenConfig.Control, d.serialInterfaceControl(*strategy))
+	listenConfig.Control = control.Append(listenConfig.Control, d.serialInterfaceControl(*strategy, d.networkType, d.fallbackNetworkType))
 	packetConn, err := listenConfig.ListenPacket(ctx, network, "")
 	if err != nil {
 		// bind interface failed on legacy xiaomi systems
@@ -500,13 +503,19 @@ func (d *DefaultDialer) listenSerialInterfacePacket(ctx context.Context, destina
 	return d.trackPacketConn(ctx, destination, packetConn, nil)
 }
 
-func (d *DefaultDialer) UDPListenerControl() (control.Func, bool) {
+func (d *DefaultDialer) UDPListenerBaseControl() (control.Func, bool) {
 	egressEnabled := d.autoDetectBindFunc != nil && d.netns == ""
 	listenerControl := d.udpListener.Control
 	if egressEnabled && d.networkManager.AutoRedirectOutputMark() == 0 {
 		listenerControl = control.Append(listenerControl, d.autoDetectBindFunc)
 	}
 	return listenerControl, egressEnabled
+}
+
+func (d *DefaultDialer) UDPListenerControl() (control.Func, bool) {
+	listenerControl, egressEnabled := d.UDPListenerBaseControl()
+	// External listeners bypass trackPacketConn and only expose a pre-bind control.
+	return AppendEBPFSelfBypass(d.networkManager, listenerControl), egressEnabled
 }
 
 func (d *DefaultDialer) trackConn(ctx context.Context, destination M.Socksaddr, conn net.Conn, err error) (net.Conn, error) {
@@ -522,6 +531,7 @@ func (d *DefaultDialer) trackConn(ctx context.Context, destination M.Socksaddr, 
 		}
 		conn = &udpConn{Conn: conn, rawConn: rawConn}
 	}
+	conn = bindEBPFSelfBypassConnLifecycle(d.networkManager, conn)
 	if d.connectionManager != nil {
 		conn = d.connectionManager.TrackConn(conn)
 	}
@@ -552,6 +562,11 @@ func (d *DefaultDialer) trackPacketConn(ctx context.Context, destination M.Socks
 	if err != nil {
 		return conn, err
 	}
+	if err = RegisterEBPFSelfBypassPacketConn(d.networkManager, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	conn = bindEBPFSelfBypassPacketConnLifecycle(d.networkManager, conn)
 	if d.connectionManager != nil {
 		conn = d.connectionManager.TrackPacketConn(conn)
 	}
