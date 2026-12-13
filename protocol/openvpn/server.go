@@ -184,6 +184,7 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	var (
 		streamListener net.Listener
 		packetConn     net.PacketConn
+		anchorCleanup  func()
 		err            error
 	)
 	if protocol == N.NetworkTCP {
@@ -206,13 +207,20 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			if dialerErr != nil {
 				return dialerErr
 			}
-			listenConfig.Control = udpDialer.UDPListenerControl()
+			// Register eBPF self-bypass after bind succeeds so bind errors cannot leak cookies.
+			listenConfig.Control = udpDialer.UDPListenerBaseControl()
 		}
 		packetConn, err = s.listener.ListenUDPWithConfig(listenConfig)
 		if err == nil {
 			tuneOpenVPNUDPSocket(packetConn)
 			if udpDialer != nil {
+				anchorCleanup, err = udpDialer.OnUDPSocketCreated(packetConn)
+				if err != nil {
+					_ = s.listener.Close()
+					return err
+				}
 				packetConn = udpDialer.NewUDPListenerConn(s.logger, M.NetworkFromNetAddr(N.NetworkUDP, listenAddress), packetConn.(*net.UDPConn))
+				packetConn = dialer.WrapUDPPacketConnCleanup(packetConn, anchorCleanup)
 			}
 		}
 	}
@@ -220,6 +228,15 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		return err
 	}
 	scope.Add(s.listener.Close)
+	if packetConn != nil {
+		scope.Add(packetConn.Close)
+	}
+	if anchorCleanup != nil {
+		scope.Add(func() error {
+			anchorCleanup()
+			return nil
+		})
+	}
 	serverOptions := s.serverOptions
 	if streamListener != nil {
 		serverOptions.Transport.ListenAddress = streamListener.Addr().String()
