@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-box/transport/masque"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -134,4 +135,23 @@ func loopbackAddressFor(address netip.Addr) netip.Addr {
 		return netip.AddrFrom4([4]uint8{127, 0, 0, 1})
 	}
 	return netip.IPv6Loopback()
+}
+
+func preferredProtocol(metadata *adapter.InboundContext, address netip.Addr) uint8 {
+	if metadata == nil {
+		return 0
+	}
+	switch metadata.Network {
+	case N.NetworkTCP:
+		return uint8(header.TCPProtocolNumber)
+	case N.NetworkUDP:
+		return uint8(header.UDPProtocolNumber)
+	case N.NetworkICMP:
+		if address.Is6() {
+			return uint8(header.ICMPv6ProtocolNumber)
+		}
+		return uint8(header.ICMPv4ProtocolNumber)
+	default:
+		return 0
+	}
 }
