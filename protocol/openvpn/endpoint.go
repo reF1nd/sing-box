@@ -36,6 +36,7 @@ type endpointBase struct {
 	endpoint.Adapter
 	router adapter.Router
 	logger log.ContextLogger
+	system bool
 }
 
 func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
