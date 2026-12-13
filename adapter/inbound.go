@@ -111,6 +111,7 @@ type InboundContext struct {
 	FakeIP                              bool
 	PreMatch                            bool
 	DestOverride                        bool
+	ICMPEchoID                          uint16
 
 	// rule cache
 
