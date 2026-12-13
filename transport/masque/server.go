@@ -410,6 +410,10 @@ func (s *Server) AuthenticatedUsername(sourceAddress netip.Addr) string {
 	return ""
 }
 
+func (s *Server) ContainsRoute(address netip.Addr, protocol uint8) bool {
+	return s.lookup(address, protocol) != nil
+}
+
 func (s *Server) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool) error {
 	var (
 		replies       []*buf.Buffer
