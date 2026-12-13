@@ -75,6 +75,12 @@ func unwrapSpliceTarget(conn any, allowOffload bool) (spliceTarget, bool) {
 		}
 		ipOnlyConn, isIPOnly := conn.(*iponly.PacketConn)
 		if isIPOnly {
+			// Do not unwrap a PacketConn carrying a dynamic per-packet filter
+			// (e.g. endpoint local-address rejection); otherwise endpoint-independent
+			// UDP NAT splicing could send later packets to local endpoint addresses.
+			if ipOnlyConn.HasFilter() {
+				return spliceTarget{}, false
+			}
 			conn = ipOnlyConn.Upstream()
 			continue
 		}

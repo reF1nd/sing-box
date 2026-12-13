@@ -12,7 +12,9 @@ import (
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -325,4 +327,34 @@ func TestIKEv2OnDemandAddressFiltering(t *testing.T) {
 		defer ep.addressAccess.Unlock()
 		return len(ep.failedOnDemandAddrs) == 0
 	}, time.Second, 5*time.Millisecond)
+}
+
+func TestIKEv2PreMatchFlowICMPRespectsDevicePause(t *testing.T) {
+	ctx := pause.WithDefaultManager(t.Context())
+	pauseMgr := service.FromContext[pause.Manager](ctx)
+	var resumes atomic.Int32
+	ep := &ClientEndpoint{
+		ctx:      ctx,
+		onDemand: true,
+	}
+	ep.state.Store(&clientState{started: true})
+	ep.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        true,
+		PacketGrace:    time.Second,
+		ResumeOnPacket: true,
+		Suspend:        func() bool { return true },
+		Resume:         func() { resumes.Add(1) },
+	})
+	defer ep.onDemandCtrl.Close()
+	ep.SetKeepIdleConnections(false)
+
+	remoteIP := netip.MustParseAddr("198.51.100.11")
+	pauseMgr.DevicePause()
+	require.Equal(t, adapter.PreMatchDrop, ep.PreMatchFlow(N.NetworkICMP, remoteIP))
+	time.Sleep(40 * time.Millisecond)
+	require.Equal(t, int32(0), resumes.Load(), "ICMP PreMatchFlow must not wake IKEv2 while DevicePause is active")
+
+	pauseMgr.DeviceWake()
+	require.Equal(t, adapter.PreMatchDrop, ep.PreMatchFlow(N.NetworkICMP, remoteIP))
+	require.Eventually(t, func() bool { return resumes.Load() == 1 }, time.Second, 5*time.Millisecond)
 }

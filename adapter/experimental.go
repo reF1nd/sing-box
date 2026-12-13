@@ -184,6 +184,16 @@ type PreMatchOutboundGroup interface {
 	SelectPreMatchOutbound(metadata *InboundContext, selectOutbound func(Outbound) (Outbound, PreMatchAction)) (Outbound, PreMatchAction)
 }
 
+// PreMatchPeekableOutboundGroup optionally lets pre-match inspect the next
+// candidate outbound without consuming round-robin / fallback selection state
+// (for example, to resolve a FakeIP domain outside the selection lock) and then
+// commit that specific candidate deterministically once resolution finishes.
+type PreMatchPeekableOutboundGroup interface {
+	PreMatchOutboundGroup
+	PeekPreMatchOutbound(metadata *InboundContext, selectOutbound func(Outbound) (Outbound, PreMatchAction)) (Outbound, PreMatchAction)
+	CommitPreMatchOutbound(metadata *InboundContext, candidate Outbound, selectOutbound func(Outbound) (Outbound, PreMatchAction)) (Outbound, PreMatchAction)
+}
+
 type URLTestGroup interface {
 	OutboundGroup
 	URLTest(ctx context.Context) (map[string]uint16, error)

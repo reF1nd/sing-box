@@ -18,10 +18,18 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
-var _ adapter.OnDemandActivityHolder = (*peerOutbound)(nil)
+var (
+	_ adapter.OnDemandActivityHolder = (*peerOutbound)(nil)
+	_ adapter.LocalAddressOwner      = (*peerOutbound)(nil)
+)
+
+type directSelfChecker interface {
+	CheckDirectSelf(ctx context.Context) error
+}
 
 type peerOutbound struct {
 	outbound.Adapter
+	ctx          context.Context
 	base         adapter.Outbound
 	logger       log.ContextLogger
 	dnsRouter    adapter.DNSRouter
@@ -32,6 +40,7 @@ type peerOutbound struct {
 func NewPeerOutbound(ctx context.Context, base adapter.Outbound, tag string, queryOptions adapter.DNSQueryOptions, prepare func(context.Context) (N.Dialer, error)) adapter.Outbound {
 	return &peerOutbound{
 		Adapter:      outbound.NewAdapter(base.Type(), tag, []string{N.NetworkTCP, N.NetworkUDP}, []string{base.Tag()}),
+		ctx:          ctx,
 		base:         base,
 		logger:       service.FromContext[log.Factory](ctx).NewLogger("outbound/" + base.Type() + "[" + tag + "]"),
 		dnsRouter:    service.FromContext[adapter.DNSRouter](ctx),
@@ -66,6 +75,20 @@ func (o *peerOutbound) MultiplexEnabled() bool {
 	return true
 }
 
+func (o *peerOutbound) LocalAddressEndpoint() adapter.LocalAddressEndpoint {
+	if ep, ok := o.base.(adapter.LocalAddressEndpoint); ok {
+		return ep
+	}
+	return nil
+}
+
+func (o *peerOutbound) checkDirectSelf(ctx context.Context) error {
+	if checker, ok := o.base.(directSelfChecker); ok {
+		return checker.CheckDirectSelf(ctx)
+	}
+	return nil
+}
+
 func (o *peerOutbound) AcquireOnDemandActivity(ctx context.Context) (func(), error) {
 	if holder, ok := o.base.(adapter.OnDemandActivityHolder); ok {
 		return holder.AcquireOnDemandActivity(ctx)
@@ -92,6 +115,15 @@ func (o *peerOutbound) DialContext(ctx context.Context, network string, destinat
 	case N.NetworkUDP:
 		o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	if err := o.checkDirectSelf(ctx); err != nil {
+		return nil, err
+	}
+	localEP := o.LocalAddressEndpoint()
+	if localEP != nil {
+		if conn, handled, err := endpoint.TryLocalDial(ctx, o.ctx, localEP, network, destination); handled {
+			return conn, err
+		}
+	}
 	var release func()
 	if o.onDemandEnabled() {
 		var err error
@@ -107,7 +139,10 @@ func (o *peerOutbound) DialContext(ctx context.Context, network string, destinat
 		}
 		return nil, err
 	}
-	var conn net.Conn
+	var (
+		conn    net.Conn
+		isLocal bool
+	)
 	if destination.IsDomain() {
 		addresses, lookupErr := o.dnsRouter.Lookup(ctx, destination.Fqdn, o.queryOptions)
 		if lookupErr != nil {
@@ -116,9 +151,21 @@ func (o *peerOutbound) DialContext(ctx context.Context, network string, destinat
 			}
 			return nil, lookupErr
 		}
-		conn, err = N.DialSerial(ctx, dialer, network, destination, addresses)
+		if localEP != nil {
+			localDialer := endpoint.NewLocalAwareDialer(o.ctx, localEP, dialer)
+			conn, err = N.DialSerial(ctx, localDialer, network, destination, addresses)
+			isLocal = err == nil && localDialer.UsedLocal()
+		} else {
+			conn, err = N.DialSerial(ctx, dialer, network, destination, addresses)
+		}
 	} else if !destination.IsIP() {
 		err = E.New("invalid destination: ", destination)
+	} else if localEP != nil {
+		if localConn, handled, localErr := endpoint.TryLocalDial(ctx, o.ctx, localEP, network, destination); handled {
+			conn, err, isLocal = localConn, localErr, localErr == nil
+		} else {
+			conn, err = dialer.DialContext(ctx, network, destination)
+		}
 	} else {
 		conn, err = dialer.DialContext(ctx, network, destination)
 	}
@@ -128,6 +175,12 @@ func (o *peerOutbound) DialContext(ctx context.Context, network string, destinat
 		}
 		return nil, err
 	}
+	if isLocal {
+		if release != nil {
+			release()
+		}
+		return conn, nil
+	}
 	if release != nil {
 		return endpoint.WrapConn(conn, release), nil
 	}
@@ -136,6 +189,15 @@ func (o *peerOutbound) DialContext(ctx context.Context, network string, destinat
 
 func (o *peerOutbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	if err := o.checkDirectSelf(ctx); err != nil {
+		return nil, netip.Addr{}, err
+	}
+	localEP := o.LocalAddressEndpoint()
+	if localEP != nil {
+		if packetConn, destAddr, handled, err := endpoint.TryLocalListenPacket(ctx, o.ctx, localEP, destination); handled {
+			return packetConn, destAddr, err
+		}
+	}
 	var release func()
 	if o.onDemandEnabled() {
 		var err error
@@ -151,7 +213,10 @@ func (o *peerOutbound) ListenPacketWithDestination(ctx context.Context, destinat
 		}
 		return nil, netip.Addr{}, err
 	}
-	var conn net.PacketConn
+	var (
+		conn    net.PacketConn
+		isLocal bool
+	)
 	address := destination.Addr
 	if destination.IsDomain() {
 		var addresses []netip.Addr
@@ -162,7 +227,19 @@ func (o *peerOutbound) ListenPacketWithDestination(ctx context.Context, destinat
 			}
 			return nil, netip.Addr{}, err
 		}
-		conn, address, err = N.ListenSerial(ctx, dialer, destination, addresses)
+		if localEP != nil {
+			localDialer := endpoint.NewLocalAwareDialer(o.ctx, localEP, dialer)
+			conn, address, err = N.ListenSerial(ctx, localDialer, destination, addresses)
+			isLocal = err == nil && localDialer.UsedLocal()
+		} else {
+			conn, address, err = N.ListenSerial(ctx, dialer, destination, addresses)
+		}
+	} else if localEP != nil {
+		if localConn, destAddr, handled, localErr := endpoint.TryLocalListenPacket(ctx, o.ctx, localEP, destination); handled {
+			conn, address, err, isLocal = localConn, destAddr, localErr, localErr == nil
+		} else {
+			conn, err = dialer.ListenPacket(ctx, destination)
+		}
 	} else {
 		conn, err = dialer.ListenPacket(ctx, destination)
 	}
@@ -172,7 +249,18 @@ func (o *peerOutbound) ListenPacketWithDestination(ctx context.Context, destinat
 		}
 		return nil, netip.Addr{}, err
 	}
-	wrapped := iponly.NewPacketConn(o.logger, conn)
+	if isLocal {
+		if release != nil {
+			release()
+		}
+		return conn, address, nil
+	}
+	var wrapped net.PacketConn
+	if localEP != nil {
+		wrapped = endpoint.WrapRemotePacketConn(o.logger, localEP, conn)
+	} else {
+		wrapped = iponly.NewPacketConn(o.logger, conn)
+	}
 	if release != nil {
 		return endpoint.WrapPacketConn(wrapped, release), address, nil
 	}
