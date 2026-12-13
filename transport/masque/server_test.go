@@ -1764,3 +1764,116 @@ func TestServerCrossProtocolOverlappingRouteOwnership(t *testing.T) {
 	require.NotNil(t, server.RouteOutbound(buildTestIPv4UDP(remoteAddr, newBobAddr, 53, 50005, []byte("to-bob"))))
 	require.Equal(t, "bob", server.AuthenticatedUsername(newBobAddr))
 }
+
+func TestServerContainsRouteProtocolFiltering(t *testing.T) {
+	handler := newTestServerHandler(t)
+	server, err := NewServer(ServerOptions{
+		Context: t.Context(),
+		Logger:  logger.NOP(),
+		Address: []netip.Prefix{
+			netip.MustParsePrefix("10.80.1.1/24"),
+			netip.MustParsePrefix("fd00::1/64"),
+		},
+		UserAddressPools: map[string][]netip.Prefix{
+			"reserved": {netip.MustParsePrefix("10.80.1.8/32")},
+		},
+		Handler: handler,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, server.Close())
+	})
+
+	peer, assigned, _ := connectTestPeer(t, server, "client")
+	require.Len(t, assigned, 2)
+	assignedV4 := assigned[0].Prefix.Addr()
+	assignedV6 := assigned[1].Prefix.Addr()
+
+	peer.writeCapsule(t, newRouteCapsule([]AddressRange{
+		{
+			Start:    netip.MustParseAddr("198.51.100.0"),
+			End:      netip.MustParseAddr("198.51.100.255"),
+			Protocol: 0,
+		},
+		{
+			Start:    netip.MustParseAddr("192.0.2.0"),
+			End:      netip.MustParseAddr("192.0.2.255"),
+			Protocol: uint8(header.TCPProtocolNumber),
+		},
+		{
+			Start:    netip.MustParseAddr("2001:db8::"),
+			End:      netip.MustParseAddr("2001:db8::ff"),
+			Protocol: uint8(header.UDPProtocolNumber),
+		},
+	}))
+
+	anyProtoAddr := netip.MustParseAddr("198.51.100.10")
+	tcpOnlyAddr := netip.MustParseAddr("192.0.2.10")
+	udpOnlyV6Addr := netip.MustParseAddr("2001:db8::10")
+	reservedAddr := netip.MustParseAddr("10.80.1.8")
+	serverSelfV4 := netip.MustParseAddr("10.80.1.1")
+	serverSelfV6 := netip.MustParseAddr("fd00::1")
+
+	require.Eventually(t, func() bool {
+		return server.ContainsRoute(anyProtoAddr, 0)
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Online assigned addresses match regardless of protocol.
+	for _, assignedAddr := range []netip.Addr{assignedV4, assignedV6} {
+		require.True(t, server.ContainsRoute(assignedAddr, 0))
+		require.True(t, server.ContainsRoute(assignedAddr, uint8(header.TCPProtocolNumber)))
+		require.True(t, server.ContainsRoute(assignedAddr, uint8(header.UDPProtocolNumber)))
+		require.True(t, server.ContainsRoute(assignedAddr, uint8(header.ICMPv4ProtocolNumber)))
+		require.True(t, server.ContainsRoute(assignedAddr, uint8(header.ICMPv6ProtocolNumber)))
+	}
+
+	// Server self addresses and offline reserved addresses never match.
+	for _, excluded := range []netip.Addr{serverSelfV4, serverSelfV6, reservedAddr} {
+		require.False(t, server.ContainsRoute(excluded, 0))
+		require.False(t, server.ContainsRoute(excluded, uint8(header.TCPProtocolNumber)))
+	}
+
+	// Wildcard protocol route matches all protocols and unknown protocol 0.
+	require.True(t, server.ContainsRoute(anyProtoAddr, 0))
+	require.True(t, server.ContainsRoute(anyProtoAddr, uint8(header.TCPProtocolNumber)))
+	require.True(t, server.ContainsRoute(anyProtoAddr, uint8(header.UDPProtocolNumber)))
+	require.True(t, server.ContainsRoute(anyProtoAddr, uint8(header.ICMPv4ProtocolNumber)))
+
+	// TCP-only peer route enforces protocol in ContainsRoute while Contains stays protocol-agnostic.
+	require.True(t, server.Contains(tcpOnlyAddr))
+	require.True(t, server.ContainsRoute(tcpOnlyAddr, uint8(header.TCPProtocolNumber)))
+	require.True(t, server.ContainsRoute(tcpOnlyAddr, uint8(header.ICMPv4ProtocolNumber)))
+	require.False(t, server.ContainsRoute(tcpOnlyAddr, uint8(header.UDPProtocolNumber)))
+	require.False(t, server.ContainsRoute(tcpOnlyAddr, 0))
+
+	// UDP-only IPv6 peer route enforces protocol and still allows ICMPv6 control traffic.
+	require.True(t, server.Contains(udpOnlyV6Addr))
+	require.True(t, server.ContainsRoute(udpOnlyV6Addr, uint8(header.UDPProtocolNumber)))
+	require.True(t, server.ContainsRoute(udpOnlyV6Addr, uint8(header.ICMPv6ProtocolNumber)))
+	require.False(t, server.ContainsRoute(udpOnlyV6Addr, uint8(header.TCPProtocolNumber)))
+	require.False(t, server.ContainsRoute(udpOnlyV6Addr, 0))
+
+	// Cross-protocol overlap: a newer UDP advertisement on peer2 takes ownership of tcpOnlyAddr,
+	// so ContainsRoute(tcpOnlyAddr, TCP) drops to false until peer2 withdraws or closes.
+	peer2, _, _ := connectTestPeer(t, server, "client2")
+	peer2.writeCapsule(t, newRouteCapsule([]AddressRange{{
+		Start:    netip.MustParseAddr("192.0.2.0"),
+		End:      netip.MustParseAddr("192.0.2.255"),
+		Protocol: uint8(header.UDPProtocolNumber),
+	}}))
+	require.Eventually(t, func() bool {
+		return server.AuthenticatedUsername(tcpOnlyAddr) == "client2"
+	}, 2*time.Second, 10*time.Millisecond)
+	require.False(t, server.ContainsRoute(tcpOnlyAddr, uint8(header.TCPProtocolNumber)))
+	require.True(t, server.ContainsRoute(tcpOnlyAddr, uint8(header.UDPProtocolNumber)))
+
+	peer2.close()
+	require.True(t, server.ContainsRoute(tcpOnlyAddr, uint8(header.TCPProtocolNumber)))
+	require.False(t, server.ContainsRoute(tcpOnlyAddr, uint8(header.UDPProtocolNumber)))
+
+	peer.close()
+	require.False(t, server.ContainsRoute(assignedV4, uint8(header.TCPProtocolNumber)))
+	require.False(t, server.ContainsRoute(anyProtoAddr, 0))
+	require.False(t, server.ContainsRoute(tcpOnlyAddr, uint8(header.TCPProtocolNumber)))
+	require.False(t, server.ContainsRoute(udpOnlyV6Addr, uint8(header.UDPProtocolNumber)))
+}

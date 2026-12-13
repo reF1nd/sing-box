@@ -25,7 +25,6 @@ import (
 	"github.com/sagernet/sing-box/transport/http"
 	"github.com/sagernet/sing-box/transport/masque"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -716,14 +715,5 @@ func (c *ClientEndpoint) PreferredAddress(metadata *adapter.InboundContext, addr
 	if !state.configured || !c.client.Ready() {
 		return false
 	}
-	var protocol uint8
-	switch metadata.Network {
-	case N.NetworkTCP:
-		protocol = uint8(header.TCPProtocolNumber)
-	case N.NetworkUDP:
-		protocol = uint8(header.UDPProtocolNumber)
-	case N.NetworkICMP:
-		protocol = uint8(header.ICMPv4ProtocolNumber)
-	}
-	return masque.RoutesContain(state.routes, address, protocol)
+	return masque.RoutesContain(state.routes, address, preferredProtocol(metadata, address))
 }

@@ -392,5 +392,5 @@ func (s *ServerEndpoint) PreferredDomain(metadata *adapter.InboundContext, domai
 }
 
 func (s *ServerEndpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
-	return s.started.Load() && s.server.Contains(address)
+	return s.started.Load() && s.server.ContainsRoute(address, preferredProtocol(metadata, address))
 }
