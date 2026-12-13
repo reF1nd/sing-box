@@ -240,11 +240,11 @@ func appendEBPFSelfBypassDialer(networkManager adapter.NetworkManager, dialer *n
 	}
 }
 
-func (d *DefaultDialer) selfBypassTracker() EBPFSelfBypassRegistry {
-	if d.networkManager == nil {
+func selfBypassTrackerFor(networkManager adapter.NetworkManager) EBPFSelfBypassRegistry {
+	if networkManager == nil {
 		return nil
 	}
-	tracker := EBPFSelfBypassRegistryFrom(d.networkManager)
+	tracker := EBPFSelfBypassRegistryFrom(networkManager)
 	if tracker == nil {
 		return nil
 	}
@@ -252,6 +252,34 @@ func (d *DefaultDialer) selfBypassTracker() EBPFSelfBypassRegistry {
 		return nil
 	}
 	return tracker
+}
+
+func (d *DefaultDialer) selfBypassTracker() EBPFSelfBypassRegistry {
+	return selfBypassTrackerFor(d.networkManager)
+}
+
+func dialWithEBPFSelfBypassAttempt(networkManager adapter.NetworkManager, ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	tracker := selfBypassTrackerFor(networkManager)
+	if tracker == nil {
+		return dial(ctx)
+	}
+	attempt := newSelfBypassDialAttempt(tracker)
+	dialContext := context.WithValue(ctx, selfBypassDialAttemptKey{}, attempt)
+	conn, err := dial(dialContext)
+	if err != nil {
+		attempt.cleanup()
+		return conn, err
+	}
+	if attempt.commit(conn) {
+		attempt.cleanup()
+	}
+	return conn, nil
+}
+
+func dialWithEBPFSelfBypass(networkManager adapter.NetworkManager, ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
+	return dialWithEBPFSelfBypassAttempt(networkManager, ctx, func(dialCtx context.Context) (net.Conn, error) {
+		return dialer.DialContext(dialCtx, network, address)
+	})
 }
 
 func (d *DefaultDialer) dialWithSelfBypass(ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
@@ -271,21 +299,7 @@ func (d *DefaultDialer) dialWithSelfBypassRetry(ctx context.Context, network str
 }
 
 func (d *DefaultDialer) dialWithSelfBypassAttempt(ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
-	tracker := d.selfBypassTracker()
-	if tracker == nil {
-		return dial(ctx)
-	}
-	attempt := newSelfBypassDialAttempt(tracker)
-	dialContext := context.WithValue(ctx, selfBypassDialAttemptKey{}, attempt)
-	conn, err := dial(dialContext)
-	if err != nil {
-		attempt.cleanup()
-		return conn, err
-	}
-	if attempt.commit(conn) {
-		attempt.cleanup()
-	}
-	return conn, nil
+	return dialWithEBPFSelfBypassAttempt(d.networkManager, ctx, dial)
 }
 
 func (d *DefaultDialer) dialSlowWithSelfBypass(dialer *tfo.Dialer, ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

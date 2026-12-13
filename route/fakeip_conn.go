@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -16,62 +17,160 @@ type fakeIPNATPacketConn struct {
 	N.NetPacketConn
 	origin             M.Socksaddr
 	destination        M.Socksaddr
+	isFakeIP           func(netip.Addr) bool
+	targetLocked       atomic.Bool
 	directAccess       sync.RWMutex
-	directDestinations map[netip.Addr]struct{}
+	directDestinations map[netip.AddrPort]struct{}
+	fakeIPMapped       map[netip.AddrPort]struct{}
 }
 
-func newFakeIPNATPacketConn(conn N.NetPacketConn, origin M.Socksaddr, destination M.Socksaddr) *fakeIPNATPacketConn {
-	return &fakeIPNATPacketConn{
+func newFakeIPNATPacketConn(conn N.NetPacketConn, origin M.Socksaddr, destination M.Socksaddr, targetLocked bool, isFakeIP func(netip.Addr) bool) *fakeIPNATPacketConn {
+	c := &fakeIPNATPacketConn{
 		NetPacketConn:      conn,
 		origin:             origin,
 		destination:        destination,
-		directDestinations: make(map[netip.Addr]struct{}),
+		isFakeIP:           isFakeIP,
+		directDestinations: make(map[netip.AddrPort]struct{}),
+		fakeIPMapped:       make(map[netip.AddrPort]struct{}),
 	}
+	c.targetLocked.Store(targetLocked)
+	return c
 }
 
-func (c *fakeIPNATPacketConn) rewriteReadDestination(destination M.Socksaddr) M.Socksaddr {
-	if destination.Addr == c.origin.Addr {
+func (c *fakeIPNATPacketConn) SetTargetLocked(locked bool) {
+	c.targetLocked.Store(locked)
+}
+
+func (c *fakeIPNATPacketConn) hasPortOverride() bool {
+	return c.origin.Port != 0 && c.destination.Port != 0 && c.origin.Port != c.destination.Port
+}
+
+func (c *fakeIPNATPacketConn) rewriteReadDestination(destination M.Socksaddr) (M.Socksaddr, bool) {
+	if c.targetLocked.Load() {
+		if !destination.IsIP() || destination.Addr.Unmap() != c.origin.Addr.Unmap() {
+			return M.Socksaddr{}, false
+		}
+		if c.origin.Port != 0 && destination.Port != c.origin.Port {
+			return M.Socksaddr{}, false
+		}
+		port := destination.Port
+		if c.hasPortOverride() {
+			port = c.destination.Port
+		}
+		return M.Socksaddr{
+			Addr: c.destination.Addr,
+			Fqdn: c.destination.Fqdn,
+			Port: port,
+		}, true
+	}
+	if destination.IsIP() && destination.Addr.Unmap() == c.origin.Addr.Unmap() {
+		if c.hasPortOverride() {
+			if destination.Port == c.origin.Port {
+				return M.Socksaddr{
+					Addr: c.destination.Addr,
+					Fqdn: c.destination.Fqdn,
+					Port: c.destination.Port,
+				}, true
+			}
+			if destination.Port == c.destination.Port {
+				// Another target on the same FakeIP whose port already equals the
+				// overridden port would collide with the primary NAT mapping; drop it
+				// instead of leaking synthetic FakeIP or misdelivering replies.
+				return M.Socksaddr{}, false
+			}
+		}
+		if c.destination.Addr.IsValid() && (c.origin.Port == 0 || destination.Port != c.origin.Port) {
+			key := netip.AddrPortFrom(c.destination.Addr.Unmap(), destination.Port)
+			c.directAccess.RLock()
+			_, direct := c.directDestinations[key]
+			_, mapped := c.fakeIPMapped[key]
+			c.directAccess.RUnlock()
+			if direct {
+				return M.Socksaddr{}, false
+			}
+			if !mapped {
+				c.directAccess.Lock()
+				if _, direct = c.directDestinations[key]; direct {
+					c.directAccess.Unlock()
+					return M.Socksaddr{}, false
+				}
+				c.fakeIPMapped[key] = struct{}{}
+				c.directAccess.Unlock()
+			}
+		}
 		return M.Socksaddr{
 			Addr: c.destination.Addr,
 			Fqdn: c.destination.Fqdn,
 			Port: destination.Port,
-		}
+		}, true
 	}
 	if destination.Addr.IsValid() {
+		addr := destination.Addr.Unmap()
+		if c.isFakeIP != nil && c.isFakeIP(addr) {
+			// Another synthetic FakeIP in the same multi-target association cannot be
+			// resolved here; drop it instead of leaking FakeIP onto a remote socket.
+			return M.Socksaddr{}, false
+		}
+		if c.destination.Addr.IsValid() && addr == c.destination.Addr.Unmap() && (c.destination.Port == 0 || destination.Port == c.destination.Port) {
+			if c.hasPortOverride() {
+				return M.Socksaddr{}, false
+			}
+			return destination, true
+		}
+		key := netip.AddrPortFrom(addr, destination.Port)
 		c.directAccess.RLock()
-		_, recorded := c.directDestinations[destination.Addr]
+		_, mapped := c.fakeIPMapped[key]
+		_, recorded := c.directDestinations[key]
 		c.directAccess.RUnlock()
+		if mapped {
+			return M.Socksaddr{}, false
+		}
 		if !recorded {
 			c.directAccess.Lock()
-			c.directDestinations[destination.Addr] = struct{}{}
+			if _, mapped = c.fakeIPMapped[key]; mapped {
+				c.directAccess.Unlock()
+				return M.Socksaddr{}, false
+			}
+			c.directDestinations[key] = struct{}{}
 			c.directAccess.Unlock()
 		}
 	}
-	return destination
+	return destination, true
 }
 
 func (c *fakeIPNATPacketConn) rewriteWriteDestination(destination M.Socksaddr) M.Socksaddr {
-	if destination.Addr.IsValid() {
+	if !c.targetLocked.Load() && destination.Addr.IsValid() {
+		key := netip.AddrPortFrom(destination.Addr.Unmap(), destination.Port)
 		c.directAccess.RLock()
-		_, direct := c.directDestinations[destination.Addr]
+		_, direct := c.directDestinations[key]
 		c.directAccess.RUnlock()
 		if direct {
 			return destination
 		}
 	}
+	port := destination.Port
+	if c.hasPortOverride() && destination.Port == c.destination.Port {
+		port = c.origin.Port
+	}
 	return M.Socksaddr{
 		Addr: c.origin.Addr,
-		Port: destination.Port,
+		Port: port,
 	}
 }
 
 func (c *fakeIPNATPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	n, addr, err = c.NetPacketConn.ReadFrom(p)
-	if err != nil {
+	for {
+		n, addr, err = c.NetPacketConn.ReadFrom(p)
+		if err != nil {
+			return
+		}
+		rewritten, allow := c.rewriteReadDestination(M.SocksaddrFromNet(addr))
+		if !allow {
+			continue
+		}
+		addr = rewritten.UDPAddr()
 		return
 	}
-	addr = c.rewriteReadDestination(M.SocksaddrFromNet(addr)).UDPAddr()
-	return
 }
 
 func (c *fakeIPNATPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
@@ -79,12 +178,27 @@ func (c *fakeIPNATPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 }
 
 func (c *fakeIPNATPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	destination, err = c.NetPacketConn.ReadPacket(buffer)
-	if err != nil {
-		return
+	start := buffer.Start()
+	length := buffer.Len()
+	capacity := buffer.Cap()
+	rawCap := buffer.RawCap()
+	for {
+		destination, err = c.NetPacketConn.ReadPacket(buffer)
+		if err != nil {
+			return
+		}
+		rewritten, allow := c.rewriteReadDestination(destination)
+		if allow {
+			return rewritten, nil
+		}
+		if buffer.Cap() != capacity {
+			buffer.Reset()
+			if rawCap > capacity {
+				buffer.Reserve(rawCap - capacity)
+			}
+		}
+		buffer.Resize(start, length)
 	}
-	destination = c.rewriteReadDestination(destination)
-	return
 }
 
 func (c *fakeIPNATPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
@@ -149,12 +263,18 @@ func (c *waitFakeIPNATPacketConn) InitializeReadWaiter(options N.ReadWaitOptions
 }
 
 func (c *waitFakeIPNATPacketConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
-	buffer, destination, err = c.readWaiter.WaitReadPacket()
-	if err != nil {
-		return
+	for {
+		buffer, destination, err = c.readWaiter.WaitReadPacket()
+		if err != nil {
+			return
+		}
+		rewritten, allow := c.rewriteReadDestination(destination)
+		if !allow {
+			buffer.Release()
+			continue
+		}
+		return buffer, rewritten, nil
 	}
-	destination = c.rewriteReadDestination(destination)
-	return
 }
 
 type batchWaitFakeIPNATPacketConn struct {
@@ -167,14 +287,28 @@ func (c *batchWaitFakeIPNATPacketConn) InitializeReadWaiter(options N.ReadWaitOp
 }
 
 func (c *batchWaitFakeIPNATPacketConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {
-	buffers, destinations, err = c.readWaiter.WaitReadPackets()
-	if err != nil {
-		return
+	for {
+		buffers, destinations, err = c.readWaiter.WaitReadPackets()
+		if err != nil {
+			return
+		}
+		writeIndex := 0
+		for index, destination := range destinations {
+			rewritten, allow := c.rewriteReadDestination(destination)
+			if !allow {
+				buffers[index].Release()
+				continue
+			}
+			buffers[writeIndex] = buffers[index]
+			destinations[writeIndex] = rewritten
+			writeIndex++
+		}
+		if writeIndex == 0 {
+			continue
+		}
+		clear(buffers[writeIndex:])
+		return buffers[:writeIndex], destinations[:writeIndex], nil
 	}
-	for index, destination := range destinations {
-		destinations[index] = c.rewriteReadDestination(destination)
-	}
-	return
 }
 
 type connectedBatchWaitFakeIPNATPacketConn struct {
@@ -187,12 +321,18 @@ func (c *connectedBatchWaitFakeIPNATPacketConn) InitializeReadWaiter(options N.R
 }
 
 func (c *connectedBatchWaitFakeIPNATPacketConn) WaitReadConnectedPackets() (buffers []*buf.Buffer, destination M.Socksaddr, err error) {
-	buffers, destination, err = c.readWaiter.WaitReadConnectedPackets()
-	if err != nil {
-		return
+	for {
+		buffers, destination, err = c.readWaiter.WaitReadConnectedPackets()
+		if err != nil {
+			return
+		}
+		rewritten, allow := c.rewriteReadDestination(destination)
+		if !allow {
+			buf.ReleaseMulti(buffers)
+			continue
+		}
+		return buffers, rewritten, nil
 	}
-	destination = c.rewriteReadDestination(destination)
-	return
 }
 
 type fakeIPNATPacketBatchWriter struct {

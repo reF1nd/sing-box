@@ -63,6 +63,7 @@ type Router struct {
 	processCacheGeneration atomic.Uint64
 
 	quicSniffCache             *expiringmap.Map[quicSniffCacheKey, string]
+	preMatchLocalHandoff       preMatchLocalHandoffCache
 	defaultDomainMatchStrategy C.DomainMatchStrategy
 	reloadChan                 chan<- struct{}
 }
