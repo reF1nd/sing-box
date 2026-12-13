@@ -486,6 +486,10 @@ func (s *Server) Contains(address netip.Addr) bool {
 	})
 }
 
+func (s *Server) ContainsRoute(address netip.Addr, protocol uint8) bool {
+	return s.lookup(address, protocol) != nil
+}
+
 func (s *Server) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool) error {
 	var (
 		replies       []*buf.Buffer
