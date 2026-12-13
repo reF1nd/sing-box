@@ -478,6 +478,8 @@ icon: material/new-box
 |-------------|--------------------------------|
 | `tailscale` | 匹配 MagicDNS 域名和对端的 allowed IPs |
 | `wireguard` | 匹配对端的 allowed IPs              |
+| `openvpn-client` | 匹配推送的路由和 DNS 域名 |
+| `openconnect` | 匹配推送的路由、分流 DNS 和搜索域名 |
 | `bridge`    | 匹配除本机本地地址外的所有地址，仅在[预匹配](/zh/configuration/shared/pre-match/)中 |
 
 #### source_mac_address

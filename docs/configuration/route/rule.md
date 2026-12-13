@@ -480,6 +480,8 @@ Match specified outbounds' preferred routes.
 |-------------|----------------------------------------------------|
 | `tailscale` | Match MagicDNS domains and peers' allowed IPs      |
 | `wireguard` | Match peers's allowed IPs                          |
+| `openvpn-client` | Match pushed routes and DNS domains |
+| `openconnect` | Match pushed routes, split DNS, and search domains |
 | `bridge`    | Match all addresses except local addresses of the machine, only in [pre-match](/configuration/shared/pre-match/) |
 
 #### source_mac_address
