@@ -10,7 +10,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
-	"github.com/sagernet/sing-box/common/iponly"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -33,6 +32,8 @@ func RegisterEndpoint(registry *endpoint.Registry) {
 }
 
 type endpointHandler interface {
+	adapter.LocalAddressEndpoint
+	checkDirectSelf(ctx context.Context) error
 	inboundReady() bool
 	inboundContext(source netip.Addr) adapter.InboundContext
 	outboundDialer(ctx context.Context) (N.Dialer, error)
@@ -257,59 +258,86 @@ func (e *endpointBase) DialContext(ctx context.Context, network string, destinat
 	case N.NetworkUDP:
 		e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	if err := e.handler.checkDirectSelf(ctx); err != nil {
+		return nil, err
+	}
+	if conn, handled, err := endpoint.TryLocalDial(ctx, e.ctx, e.handler, network, destination); handled {
+		return conn, err
+	}
 	release, err := e.onDemandCtrl.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := e.dialContext(ctx, network, destination)
+	conn, isLocal, err := e.dialContext(ctx, network, destination)
 	if err != nil {
 		release()
 		return nil, err
+	}
+	if isLocal {
+		release()
+		return conn, nil
 	}
 	return e.onDemandCtrl.WrapConn(conn, release), nil
 }
 
-func (e *endpointBase) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	dialer, addresses, err := e.prepareDestination(ctx, destination)
+func (e *endpointBase) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, bool, error) {
+	remoteDialer, addresses, err := e.prepareDestination(ctx, destination)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	localDialer := endpoint.NewLocalAwareDialer(e.ctx, e.handler, remoteDialer)
 	if destination.IsDomain() {
-		return N.DialSerial(ctx, dialer, network, destination, addresses)
+		conn, dialErr := N.DialSerial(ctx, localDialer, network, destination, addresses)
+		return conn, localDialer.UsedLocal(), dialErr
 	}
-	return dialer.DialContext(ctx, network, destination)
+	conn, dialErr := localDialer.DialContext(ctx, network, destination)
+	return conn, localDialer.UsedLocal(), dialErr
 }
 
 func (e *endpointBase) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	if err := e.handler.checkDirectSelf(ctx); err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if packetConn, destinationAddress, handled, err := endpoint.TryLocalListenPacket(ctx, e.ctx, e.handler, destination); handled {
+		return packetConn, destinationAddress, err
+	}
 	release, err := e.onDemandCtrl.Acquire(ctx)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
-	packetConn, address, err := e.listenPacketWithDestination(ctx, destination)
+	packetConn, address, isLocal, err := e.listenPacketWithDestination(ctx, destination)
 	if err != nil {
 		release()
 		return nil, netip.Addr{}, err
 	}
+	if isLocal {
+		release()
+		return packetConn, address, nil
+	}
 	return e.onDemandCtrl.WrapPacketConn(packetConn, release), address, nil
 }
 
-func (e *endpointBase) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
-	dialer, addresses, err := e.prepareDestination(ctx, destination)
+func (e *endpointBase) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, bool, error) {
+	remoteDialer, addresses, err := e.prepareDestination(ctx, destination)
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, false, err
 	}
+	localDialer := endpoint.NewLocalAwareDialer(e.ctx, e.handler, remoteDialer)
 	var packetConn net.PacketConn
 	address := destination.Addr
 	if destination.IsDomain() {
-		packetConn, address, err = N.ListenSerial(ctx, dialer, destination, addresses)
+		packetConn, address, err = N.ListenSerial(ctx, localDialer, destination, addresses)
 	} else {
-		packetConn, err = dialer.ListenPacket(ctx, destination)
+		packetConn, err = localDialer.ListenPacket(ctx, destination)
 	}
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, false, err
 	}
-	return iponly.NewPacketConn(e.logger, packetConn), address, nil
+	if localDialer.UsedLocal() {
+		return packetConn, address.Unmap(), true, nil
+	}
+	return endpoint.WrapRemotePacketConn(e.logger, e.handler, packetConn), address, false, nil
 }
 
 func (e *endpointBase) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

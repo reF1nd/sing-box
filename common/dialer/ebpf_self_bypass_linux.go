@@ -202,11 +202,11 @@ func appendEBPFSelfBypassDialer(networkManager adapter.NetworkManager, dialer *n
 	}
 }
 
-func (d *DefaultDialer) selfBypassTracker() EBPFSelfBypassRegistry {
-	if d.networkManager == nil {
+func selfBypassTrackerFor(networkManager adapter.NetworkManager) EBPFSelfBypassRegistry {
+	if networkManager == nil {
 		return nil
 	}
-	tracker := EBPFSelfBypassRegistryFrom(d.networkManager)
+	tracker := EBPFSelfBypassRegistryFrom(networkManager)
 	if tracker == nil {
 		return nil
 	}
@@ -216,8 +216,12 @@ func (d *DefaultDialer) selfBypassTracker() EBPFSelfBypassRegistry {
 	return tracker
 }
 
-func (d *DefaultDialer) dialWithSelfBypass(ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
-	tracker := d.selfBypassTracker()
+func (d *DefaultDialer) selfBypassTracker() EBPFSelfBypassRegistry {
+	return selfBypassTrackerFor(d.networkManager)
+}
+
+func dialWithEBPFSelfBypass(networkManager adapter.NetworkManager, ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
+	tracker := selfBypassTrackerFor(networkManager)
 	if tracker == nil {
 		return dialer.DialContext(ctx, network, address)
 	}
@@ -232,6 +236,10 @@ func (d *DefaultDialer) dialWithSelfBypass(ctx context.Context, dialer net.Diale
 		attempt.cleanup()
 	}
 	return conn, nil
+}
+
+func (d *DefaultDialer) dialWithSelfBypass(ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
+	return dialWithEBPFSelfBypass(d.networkManager, ctx, dialer, network, address)
 }
 
 func (d *DefaultDialer) dialTFOWithSelfBypass(ctx context.Context, dialer *tfo.Dialer, network, address string, payload []byte) (net.Conn, error) {

@@ -12,7 +12,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
-	"github.com/sagernet/sing-box/common/iponly"
 	"github.com/sagernet/sing-box/common/listener"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -34,20 +33,22 @@ import (
 var (
 	_ adapter.OutboundWithPreferredRoutes = (*ServerEndpoint)(nil)
 	_ adapter.FlowOutboundDomainResolver  = (*ServerEndpoint)(nil)
+	_ adapter.LocalAddressEndpoint        = (*ServerEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ServerEndpoint)(nil)
 	_ tun.Port                            = (*ServerEndpoint)(nil)
 )
 
 type ServerEndpoint struct {
 	endpointBase
-	ctx            context.Context
-	cancelLoop     context.CancelFunc
-	options        option.IKEv2ServerEndpointOptions
-	dnsRouter      adapter.DNSRouter
-	serverOptions  ikev2.ServerOptions
-	server         *ikev2.Server
-	device         device.Device
+	ctx                  context.Context
+	cancelLoop           context.CancelFunc
+	options              option.IKEv2ServerEndpointOptions
+	dnsRouter            adapter.DNSRouter
+	serverOptions        ikev2.ServerOptions
+	server               *ikev2.Server
+	device               device.Device
 	localAddresses       []netip.Prefix
+	localAddressSnapshot adapter.EndpointLocalAddresses
 	started              atomic.Bool
 	innerDNSQueryOptions adapter.DNSQueryOptions
 }
@@ -69,11 +70,12 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			system:  options.System,
 			network: service.FromContext[adapter.NetworkManager](ctx),
 		},
-		ctx:            ctx,
-		cancelLoop:     cancelLoop,
-		options:        options,
+		ctx:                  ctx,
+		cancelLoop:           cancelLoop,
+		options:              options,
 		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
 		localAddresses:       options.Address,
+		localAddressSnapshot: endpoint.BuildLocalAddresses(options.Address, options.System),
 		innerDNSQueryOptions: innerDNSQueryOptions,
 	}
 	success := false
@@ -370,6 +372,13 @@ func (s *ServerEndpoint) PreMatchFlow(network string, destination netip.Addr) ad
 	return adapter.PreMatchFlow
 }
 
+func (s *ServerEndpoint) LocalAddresses() adapter.EndpointLocalAddresses {
+	if !s.started.Load() {
+		return adapter.EndpointLocalAddresses{}
+	}
+	return s.localAddressSnapshot
+}
+
 func (s *ServerEndpoint) FlowDomainResolveOptions() adapter.DNSQueryOptions {
 	return s.innerDNSQueryOptions
 }
@@ -448,17 +457,18 @@ func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destin
 	if !s.started.Load() {
 		return nil, E.New("endpoint is not ready yet")
 	}
+	localDialer := endpoint.NewLocalAwareDialer(s.ctx, s, s.device)
 	if destination.IsDomain() {
 		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, s.innerDNSQueryOptions)
 		if err != nil {
 			return nil, err
 		}
-		return N.DialSerial(ctx, s.device, network, destination, destinationAddresses)
+		return N.DialSerial(ctx, localDialer, network, destination, destinationAddresses)
 	}
 	if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
 	}
-	return s.device.DialContext(ctx, network, destination)
+	return localDialer.DialContext(ctx, network, destination)
 }
 
 func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
@@ -466,25 +476,32 @@ func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 	if !s.started.Load() {
 		return nil, netip.Addr{}, E.New("endpoint is not ready yet")
 	}
+	localDialer := endpoint.NewLocalAwareDialer(s.ctx, s, s.device)
 	if destination.IsDomain() {
 		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, s.innerDNSQueryOptions)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
-		packetConn, destinationAddress, err := N.ListenSerial(ctx, s.device, destination, destinationAddresses)
+		packetConn, destinationAddress, err := N.ListenSerial(ctx, localDialer, destination, destinationAddresses)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
-		return iponly.NewPacketConn(s.logger, packetConn), destinationAddress, nil
+		if localDialer.UsedLocal() {
+			return packetConn, destinationAddress, nil
+		}
+		return endpoint.WrapRemotePacketConn(s.logger, s, packetConn), destinationAddress, nil
 	}
-	packetConn, err := s.device.ListenPacket(ctx, destination)
+	packetConn, err := localDialer.ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
-	if destination.IsIP() {
-		return iponly.NewPacketConn(s.logger, packetConn), destination.Addr, nil
+	if localDialer.UsedLocal() {
+		return packetConn, destination.Addr.Unmap(), nil
 	}
-	return iponly.NewPacketConn(s.logger, packetConn), netip.Addr{}, nil
+	if destination.IsIP() {
+		return endpoint.WrapRemotePacketConn(s.logger, s, packetConn), destination.Addr, nil
+	}
+	return endpoint.WrapRemotePacketConn(s.logger, s, packetConn), netip.Addr{}, nil
 }
 
 func (s *ServerEndpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

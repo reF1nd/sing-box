@@ -44,6 +44,7 @@ const (
 	PreMatchDrop
 	PreMatchBypass
 	PreMatchHijackDNS
+	PreMatchLocal
 )
 
 type PreMatchResult struct {
@@ -63,6 +64,7 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 	metadata.Source = M.SocksaddrFromNetIP(source)
 	metadata.Destination = M.SocksaddrFromNetIP(destination)
 	if networkName == N.NetworkICMP {
+		metadata.ICMPEchoID = source.Port()
 		metadata.Source.Port = 0
 		metadata.Destination.Port = 0
 	}
@@ -94,6 +96,8 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 		return tun.FlowVerdict{Action: tun.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
 	case PreMatchHijackDNS:
 		return tun.FlowVerdict{Action: tun.ActionHijackDNS}
+	case PreMatchLocal:
+		return tun.FlowVerdict{Action: tun.ActionAccept}
 	default:
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}

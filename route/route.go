@@ -2,6 +2,7 @@ package route
 
 import (
 	"cmp"
+	"container/list"
 	"context"
 	"errors"
 	"io"
@@ -9,9 +10,12 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/sniff"
 	C "github.com/sagernet/sing-box/constant"
@@ -91,6 +95,9 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		return nil
 	}
 	metadata.Network = N.NetworkTCP
+	packetDestination := metadata.Destination
+	handoffKey := newPreMatchLocalHandoffKey(metadata.Inbound, metadata.Network, metadata.Source, packetDestination, 0)
+	peekedResolveRecords, peekedHandoffID := r.peekValidResolveRecords(handoffKey)
 	switch metadata.Destination.Fqdn {
 	case mux.Destination.Fqdn:
 		return E.New("global multiplex is deprecated since sing-box v1.7.0, enable multiplex in Inbound fields instead.")
@@ -108,7 +115,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if deadline.NeedAdditionalReadDeadline(conn) {
 		conn = deadline.NewConn(conn)
 	}
-	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
+	selectedRule, _, buffers, _, reusedResolve, err := r.matchRuleWithResolveRecords(ctx, &metadata, conn, nil, peekedResolveRecords)
 	if err != nil {
 		buf.ReleaseMulti(buffers)
 		return err
@@ -150,10 +157,25 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if selectedRule == nil {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, err := resolveOutbound(selectedOutbound, N.NetworkTCP, &metadata)
-	if err != nil {
-		buf.ReleaseMulti(buffers)
-		return err
+	expectedHandoffID := uint64(0)
+	if reusedResolve {
+		expectedHandoffID = peekedHandoffID
+	}
+	chain, handoffEntry, matchedHandoff, staleLocalHandoff := r.consumePreMatchLocalHandoff(&metadata, handoffKey, expectedHandoffID, selectedOutbound)
+	if matchedHandoff {
+		if localEp, isLocalEp := chain[len(chain)-1].(adapter.LocalAddressEndpoint); isLocalEp {
+			ctx = endpoint.WithExpectedLocalTarget(ctx, localEp, handoffEntry.address, handoffEntry.addressGeneration)
+		}
+	} else {
+		if reusedResolve || staleLocalHandoff {
+			buf.ReleaseMulti(buffers)
+			return adapter.WrapLocalServiceError(E.New("local endpoint address is no longer active"))
+		}
+		chain, err = resolveOutbound(selectedOutbound, N.NetworkTCP, &metadata)
+		if err != nil {
+			buf.ReleaseMulti(buffers)
+			return err
+		}
 	}
 	for _, buffer := range slices.Backward(buffers) {
 		conn = bufio.NewCachedConn(conn, buffer)
@@ -289,6 +311,9 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	// TODO: move to UoT
 	metadata.Network = N.NetworkUDP
+	packetDestination := metadata.Destination
+	handoffKey := newPreMatchLocalHandoffKey(metadata.Inbound, metadata.Network, metadata.Source, packetDestination, 0)
+	peekedResolveRecords, peekedHandoffID := r.peekValidResolveRecords(handoffKey)
 
 	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
@@ -296,7 +321,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	if deadline.NeedAdditionalReadDeadline(conn) {
 		conn = deadline.NewPacketConn(bufio.NewNetPacketConn(conn))
 	}
-	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
+	selectedRule, _, _, packetBuffers, reusedResolve, err := r.matchRuleWithResolveRecords(ctx, &metadata, nil, conn, peekedResolveRecords)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
@@ -335,10 +360,25 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	if selectedRule == nil || selectReturn {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, err := resolveOutbound(selectedOutbound, N.NetworkUDP, &metadata)
-	if err != nil {
-		N.ReleaseMultiPacketBuffer(packetBuffers)
-		return err
+	expectedHandoffID := uint64(0)
+	if reusedResolve {
+		expectedHandoffID = peekedHandoffID
+	}
+	chain, handoffEntry, matchedHandoff, staleLocalHandoff := r.consumePreMatchLocalHandoff(&metadata, handoffKey, expectedHandoffID, selectedOutbound)
+	if matchedHandoff {
+		if localEp, isLocalEp := chain[len(chain)-1].(adapter.LocalAddressEndpoint); isLocalEp {
+			ctx = endpoint.WithExpectedLocalTarget(ctx, localEp, handoffEntry.address, handoffEntry.addressGeneration)
+		}
+	} else {
+		if reusedResolve || staleLocalHandoff {
+			N.ReleaseMultiPacketBuffer(packetBuffers)
+			return adapter.WrapLocalServiceError(E.New("local endpoint address is no longer active"))
+		}
+		chain, err = resolveOutbound(selectedOutbound, N.NetworkUDP, &metadata)
+		if err != nil {
+			N.ReleaseMultiPacketBuffer(packetBuffers)
+			return err
+		}
 	}
 	for _, buffer := range slices.Backward(packetBuffers) {
 		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
@@ -352,15 +392,31 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	for _, tracker := range r.trackers {
 		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
+	outbound := chain[len(chain)-1]
 	if metadata.FakeIP || metadata.DestOverride {
-		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
+		targetLocked := matchedHandoff
+		if !targetLocked {
+			if localEp, isLocalEp := outbound.(adapter.LocalAddressEndpoint); isLocalEp {
+				if metadata.UDPConnect {
+					targetLocked = true
+				} else if metadata.Destination.IsIP() && localEp.LocalAddresses().Contains(metadata.Destination.Addr) {
+					targetLocked = true
+				}
+			}
+		}
+		var isFakeIP func(netip.Addr) bool
+		if metadata.FakeIP && r.dnsTransport != nil {
+			if fakeIP := r.dnsTransport.FakeIP(); fakeIP != nil && fakeIP.Store() != nil {
+				isFakeIP = fakeIP.Store().Contains
+			}
+		}
+		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination, targetLocked, isFakeIP)
 	}
 	onClose = r.wrapQUICSniffIdleCache(metadata, onClose)
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
 	if !interrupt.IsResourceDownloadFromContext(ctx) {
 		onClose = registerInterrupt(chain, conn, onClose)
 	}
-	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
 	} else {
@@ -391,10 +447,30 @@ func (r *Router) wrapQUICSniffIdleCache(metadata adapter.InboundContext, onClose
 }
 
 func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
+	return r.preMatch(metadata, firstPacket, true)
+}
+
+func (r *Router) preMatch(originalMetadata adapter.InboundContext, firstPacket []byte, allowResolveCache bool) adapter.PreMatchResult {
 	ctx := log.ContextWithNewID(r.ctx)
+	metadata := originalMetadata
 	metadata.PreMatch = true
 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
 	packetDestination := metadata.Destination
+	icmpID := uint16(0)
+	if metadata.Network == N.NetworkICMP {
+		icmpID = metadata.ICMPEchoID
+	}
+	handoffKey := newPreMatchLocalHandoffKey(metadata.Inbound, metadata.Network, metadata.Source, packetDestination, icmpID)
+	var (
+		existingResolveRecords []preMatchLocalResolveRecord
+		existingHandoffID      uint64
+		reusedResolve          bool
+	)
+	if allowResolveCache {
+		existingResolveRecords, existingHandoffID = r.peekValidResolveRecords(handoffKey)
+	}
+	var resolveRecords []preMatchLocalResolveRecord
+	routeOverrodeDomain := false
 	err := r.prepareMatchMetadata(ctx, &metadata)
 	if err != nil {
 		return continueResult
@@ -458,14 +534,27 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 				r.actionSniffOverrideDestination(ctx, &metadata, nil, nil, true)
 			}
 		case *R.RuleActionRouteOptions:
+			if action.OverrideAddress.IsValid() {
+				routeOverrodeDomain = action.OverrideAddress.IsDomain()
+			}
 			applyRouteOptionsOverride(&metadata, action)
 		case *R.RuleActionRoute:
 			if isPassOutbound(r.outbound, action.Outbound) {
 				continue
 			}
+			if action.OverrideAddress.IsValid() {
+				routeOverrodeDomain = action.OverrideAddress.IsDomain()
+			}
 			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
-			return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
+			result, retry := r.preMatchFlowWithRecords(ctx, &metadata, packetDestination, icmpID, currentRule, action.Outbound, resolveRecords, existingHandoffID, reusedResolve, allowResolveCache, routeOverrodeDomain)
+			if retry {
+				return r.preMatch(originalMetadata, firstPacket, false)
+			}
+			return result
 		case *R.RuleActionBypass:
+			if action.OverrideAddress.IsValid() {
+				routeOverrodeDomain = action.OverrideAddress.IsDomain()
+			}
 			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
 			if action.Outbound == "" {
 				if metadata.Destination.IsDomain() || metadata.Destination != packetDestination {
@@ -474,9 +563,19 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 				return adapter.PreMatchResult{Action: adapter.PreMatchBypass}
 			}
 			if metadata.Destination.IsDomain() || metadata.Destination != packetDestination {
-				return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
+				result, retry := r.preMatchFlowWithRecords(ctx, &metadata, packetDestination, icmpID, currentRule, action.Outbound, resolveRecords, existingHandoffID, reusedResolve, allowResolveCache, routeOverrodeDomain)
+				if retry {
+					return r.preMatch(originalMetadata, firstPacket, false)
+				}
+				return result
 			}
-			result := r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
+			result, retry := r.preMatchFlowWithRecords(ctx, &metadata, packetDestination, icmpID, currentRule, action.Outbound, resolveRecords, existingHandoffID, reusedResolve, allowResolveCache, routeOverrodeDomain)
+			if retry {
+				return r.preMatch(originalMetadata, firstPacket, false)
+			}
+			if result.Action == adapter.PreMatchLocal || result.Action == adapter.PreMatchDrop || result.Action == adapter.PreMatchReject {
+				return result
+			}
 			if result.Action != adapter.PreMatchFlow {
 				return adapter.PreMatchResult{Action: adapter.PreMatchBypass}
 			}
@@ -497,22 +596,404 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 			}
 			return adapter.PreMatchResult{Action: adapter.PreMatchHijackDNS}
 		case *R.RuleActionResolve:
+			if reused, record := applyCachedResolve(&metadata, currentRuleIndex, action, existingResolveRecords); reused {
+				reusedResolve = true
+				resolveRecords = append(resolveRecords, record)
+				continue
+			}
+			domainBeforeResolve := metadata.Destination.Fqdn
 			resolveErr := r.actionResolve(adapter.WithContext(ctx, &metadata), &metadata, action)
 			if resolveErr != nil {
 				r.logger.DebugContext(ctx, "pre-match[", currentRuleIndex, "] ", currentRule, " => ", action, ": ", resolveErr)
 				return adapter.PreMatchResult{Action: adapter.PreMatchReject}
 			}
+			if metadata.Destination.IsDomain() && domainBeforeResolve != "" {
+				var resolved []netip.Addr
+				if action.MatchOnly {
+					resolved = slices.Clone(metadata.CacheIPs)
+				} else {
+					resolved = slices.Clone(metadata.DestinationAddresses)
+				}
+				resolveRecords = append(resolveRecords, preMatchLocalResolveRecord{
+					ruleIndex: currentRuleIndex,
+					domain:    domainBeforeResolve,
+					matchOnly: action.MatchOnly,
+					addresses: resolved,
+				})
+			}
 		default:
 			return continueResult
 		}
 	}
-	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "")
+	result, retry := r.preMatchFlowWithRecords(ctx, &metadata, packetDestination, icmpID, nil, "", resolveRecords, existingHandoffID, reusedResolve, allowResolveCache, routeOverrodeDomain)
+	if retry {
+		return r.preMatch(originalMetadata, firstPacket, false)
+	}
+	return result
+}
+
+const (
+	preMatchLocalHandoffTTL        = 5 * time.Second
+	preMatchLocalHandoffMaxEntries = 4096
+)
+
+type preMatchLocalHandoffKey struct {
+	inbound     string
+	network     string
+	source      M.Socksaddr
+	destination M.Socksaddr
+	icmpID      uint16
+}
+
+type preMatchLocalResolveRecord struct {
+	ruleIndex int
+	domain    string
+	matchOnly bool
+	addresses []netip.Addr
+}
+
+type preMatchLocalHandoffEntry struct {
+	id                  uint64
+	selectedOutboundTag string
+	resolvedChain       []adapter.Outbound
+	domain              string
+	address             netip.Addr
+	addressGeneration   uint64
+	resolveRecords      []preMatchLocalResolveRecord
+	expiresAt           time.Time
+}
+
+type preMatchLocalHandoffListItem struct {
+	key   preMatchLocalHandoffKey
+	entry preMatchLocalHandoffEntry
+}
+
+type preMatchLocalHandoffCache struct {
+	access  sync.Mutex
+	nextID  atomic.Uint64
+	entries map[preMatchLocalHandoffKey]*list.Element
+	order   *list.List
+}
+
+func normalizeHandoffAddr(addr M.Socksaddr) M.Socksaddr {
+	if addr.IsIP() {
+		return M.SocksaddrFrom(addr.Addr.Unmap(), addr.Port)
+	}
+	return addr
+}
+
+func newPreMatchLocalHandoffKey(inbound string, network string, source M.Socksaddr, destination M.Socksaddr, icmpID uint16) preMatchLocalHandoffKey {
+	return preMatchLocalHandoffKey{
+		inbound:     inbound,
+		network:     network,
+		source:      normalizeHandoffAddr(source),
+		destination: normalizeHandoffAddr(destination),
+		icmpID:      icmpID,
+	}
+}
+
+func (c *preMatchLocalHandoffCache) evictExpiredLocked(now time.Time) {
+	if c.order == nil {
+		return
+	}
+	for elem := c.order.Front(); elem != nil; {
+		next := elem.Next()
+		item := elem.Value.(*preMatchLocalHandoffListItem)
+		if !now.After(item.entry.expiresAt) {
+			break
+		}
+		c.order.Remove(elem)
+		delete(c.entries, item.key)
+		elem = next
+	}
+}
+
+func (c *preMatchLocalHandoffCache) record(key preMatchLocalHandoffKey, entry preMatchLocalHandoffEntry) uint64 {
+	c.access.Lock()
+	now := time.Now()
+	entry.id = c.nextID.Add(1)
+	entry.expiresAt = now.Add(preMatchLocalHandoffTTL)
+	if c.entries == nil {
+		c.entries = make(map[preMatchLocalHandoffKey]*list.Element)
+		c.order = list.New()
+	}
+	if existing, ok := c.entries[key]; ok {
+		item := existing.Value.(*preMatchLocalHandoffListItem)
+		item.entry = entry
+		c.order.MoveToBack(existing)
+		c.access.Unlock()
+		return entry.id
+	}
+	if len(c.entries) >= preMatchLocalHandoffMaxEntries {
+		c.evictExpiredLocked(now)
+		for len(c.entries) >= preMatchLocalHandoffMaxEntries {
+			front := c.order.Front()
+			if front == nil {
+				break
+			}
+			item := front.Value.(*preMatchLocalHandoffListItem)
+			c.order.Remove(front)
+			delete(c.entries, item.key)
+		}
+	}
+	elem := c.order.PushBack(&preMatchLocalHandoffListItem{
+		key:   key,
+		entry: entry,
+	})
+	c.entries[key] = elem
+	c.access.Unlock()
+	return entry.id
+}
+
+func (c *preMatchLocalHandoffCache) refreshIfMatch(key preMatchLocalHandoffKey, id uint64) bool {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.entries == nil {
+		return false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	item := elem.Value.(*preMatchLocalHandoffListItem)
+	if item.entry.id != id {
+		return false
+	}
+	now := time.Now()
+	if now.After(item.entry.expiresAt) {
+		c.order.Remove(elem)
+		delete(c.entries, key)
+		return false
+	}
+	item.entry.expiresAt = now.Add(preMatchLocalHandoffTTL)
+	c.order.MoveToBack(elem)
+	return true
+}
+
+func (c *preMatchLocalHandoffCache) isAliveIfMatch(key preMatchLocalHandoffKey, id uint64) bool {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.entries == nil {
+		return false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	item := elem.Value.(*preMatchLocalHandoffListItem)
+	if item.entry.id != id {
+		return false
+	}
+	if time.Now().After(item.entry.expiresAt) {
+		c.order.Remove(elem)
+		delete(c.entries, key)
+		return false
+	}
+	return true
+}
+
+func (c *preMatchLocalHandoffCache) peek(key preMatchLocalHandoffKey) (preMatchLocalHandoffEntry, bool) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.entries == nil {
+		return preMatchLocalHandoffEntry{}, false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return preMatchLocalHandoffEntry{}, false
+	}
+	item := elem.Value.(*preMatchLocalHandoffListItem)
+	if time.Now().After(item.entry.expiresAt) {
+		c.order.Remove(elem)
+		delete(c.entries, key)
+		return preMatchLocalHandoffEntry{}, false
+	}
+	return item.entry, true
+}
+
+func (c *preMatchLocalHandoffCache) deleteIfMatch(key preMatchLocalHandoffKey, id uint64) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.entries == nil {
+		return
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return
+	}
+	item := elem.Value.(*preMatchLocalHandoffListItem)
+	if item.entry.id != id {
+		return
+	}
+	c.order.Remove(elem)
+	delete(c.entries, key)
+}
+
+func (c *preMatchLocalHandoffCache) takeIfMatch(key preMatchLocalHandoffKey, expectedID uint64) (preMatchLocalHandoffEntry, bool) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.entries == nil {
+		return preMatchLocalHandoffEntry{}, false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return preMatchLocalHandoffEntry{}, false
+	}
+	item := elem.Value.(*preMatchLocalHandoffListItem)
+	if expectedID != 0 && item.entry.id != expectedID {
+		return preMatchLocalHandoffEntry{}, false
+	}
+	c.order.Remove(elem)
+	delete(c.entries, key)
+	if time.Now().After(item.entry.expiresAt) {
+		return preMatchLocalHandoffEntry{}, false
+	}
+	return item.entry, true
+}
+
+func applyCachedResolve(metadata *adapter.InboundContext, ruleIndex int, action *R.RuleActionResolve, records []preMatchLocalResolveRecord) (bool, preMatchLocalResolveRecord) {
+	if !metadata.Destination.IsDomain() || len(records) == 0 {
+		return false, preMatchLocalResolveRecord{}
+	}
+	for _, record := range records {
+		if record.ruleIndex != ruleIndex || record.matchOnly != action.MatchOnly || record.domain != metadata.Destination.Fqdn {
+			continue
+		}
+		addresses := slices.Clone(record.addresses)
+		if action.MatchOnly {
+			metadata.CacheIPs = addresses
+		} else {
+			metadata.DestinationAddresses = addresses
+		}
+		metadata.IPVersion = 0
+		if len(addresses) > 0 {
+			if isAllIPv4(addresses) {
+				metadata.IPVersion = 4
+			} else if isAllIPv6(addresses) {
+				metadata.IPVersion = 6
+			}
+		}
+		return true, record
+	}
+	return false, preMatchLocalResolveRecord{}
+}
+
+func handoffLeafStillOwns(entry preMatchLocalHandoffEntry) (adapter.Outbound, bool) {
+	if len(entry.resolvedChain) == 0 || !entry.address.IsValid() {
+		return nil, false
+	}
+	leaf := entry.resolvedChain[len(entry.resolvedChain)-1]
+	localEndpoint, isLocalEndpoint := leaf.(adapter.LocalAddressEndpoint)
+	if !isLocalEndpoint {
+		return nil, false
+	}
+	current := localEndpoint.LocalAddresses()
+	if !current.Contains(entry.address) || current.Generation != entry.addressGeneration {
+		return nil, false
+	}
+	return leaf, true
+}
+
+func handoffEntryMatchesTarget(entry preMatchLocalHandoffEntry, metadata *adapter.InboundContext, selectedOutbound adapter.Outbound) bool {
+	if selectedOutbound == nil || entry.selectedOutboundTag != selectedOutbound.Tag() {
+		return false
+	}
+	for i := 0; i < len(entry.resolvedChain)-1; i++ {
+		group, isGroup := entry.resolvedChain[i].(adapter.OutboundGroup)
+		if !isGroup {
+			continue
+		}
+		if _, isConnectionGroup := entry.resolvedChain[i].(adapter.ConnectionOutboundGroup); isConnectionGroup {
+			continue
+		}
+		if group.Selected(metadata.Network) != entry.resolvedChain[i+1] {
+			return false
+		}
+	}
+	if metadata.Destination.IsDomain() {
+		return entry.domain == metadata.Destination.Fqdn
+	}
+	return entry.domain == "" && metadata.Destination.IsIP() && metadata.Destination.Addr.Unmap() == entry.address
+}
+
+func (r *Router) peekValidResolveRecords(key preMatchLocalHandoffKey) ([]preMatchLocalResolveRecord, uint64) {
+	entry, ok := r.preMatchLocalHandoff.peek(key)
+	if !ok {
+		return nil, 0
+	}
+	if len(entry.resolveRecords) == 0 {
+		return nil, 0
+	}
+	if _, owns := handoffLeafStillOwns(entry); !owns {
+		// Only evict stale domain handoffs so stale IP-literal handoffs
+		// stay intact for fail-closed handling in repeated PreMatch and L4.
+		if entry.domain != "" {
+			r.preMatchLocalHandoff.deleteIfMatch(key, entry.id)
+		}
+		return nil, 0
+	}
+	return entry.resolveRecords, entry.id
+}
+
+func (r *Router) recordPreMatchLocal(metadata *adapter.InboundContext, packetDestination M.Socksaddr, icmpID uint16, selectedOutboundTag string, chain []adapter.Outbound, address netip.Addr, generation uint64, resolveRecords []preMatchLocalResolveRecord) {
+	r.preMatchLocalHandoff.record(
+		newPreMatchLocalHandoffKey(metadata.Inbound, metadata.Network, metadata.Source, packetDestination, icmpID),
+		preMatchLocalHandoffEntry{
+			selectedOutboundTag: selectedOutboundTag,
+			resolvedChain:       slices.Clone(chain),
+			domain:              metadata.Destination.Fqdn,
+			address:             address.Unmap(),
+			addressGeneration:   generation,
+			resolveRecords:      slices.Clone(resolveRecords),
+		},
+	)
+}
+
+func (r *Router) consumePreMatchLocalHandoff(metadata *adapter.InboundContext, key preMatchLocalHandoffKey, expectedID uint64, selectedOutbound adapter.Outbound) (chain []adapter.Outbound, entry preMatchLocalHandoffEntry, matched bool, staleLocal bool) {
+	entry, ok := r.preMatchLocalHandoff.takeIfMatch(key, expectedID)
+	if !ok {
+		return nil, preMatchLocalHandoffEntry{}, false, false
+	}
+	if !handoffEntryMatchesTarget(entry, metadata, selectedOutbound) {
+		return nil, preMatchLocalHandoffEntry{}, false, false
+	}
+	if _, owns := handoffLeafStillOwns(entry); !owns {
+		return nil, preMatchLocalHandoffEntry{}, false, entry.domain == ""
+	}
+	if metadata.Destination.IsDomain() {
+		metadata.DestinationAddresses = []netip.Addr{entry.address}
+	}
+	return slices.Clone(entry.resolvedChain), entry, true, false
+}
+
+func selectSameFamilyAddress(addresses []netip.Addr, packetDestination M.Socksaddr) netip.Addr {
+	packetIs4 := packetDestination.Addr.Unmap().Is4()
+	for _, address := range addresses {
+		addr := address.Unmap()
+		if addr.IsValid() && addr.Is4() == packetIs4 {
+			return addr
+		}
+	}
+	return netip.Addr{}
 }
 
 func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R.RuleActionRouteOptions) {
 	if routeOptions.OverrideAddress.IsValid() {
+		metadata.DestinationAddresses = nil
+		metadata.CacheIPs = nil
+		overrideAddr := routeOptions.OverrideAddress.Addr
+		if routeOptions.OverrideAddress.IsIP() {
+			overrideAddr = overrideAddr.Unmap()
+			if overrideAddr.Is4() {
+				metadata.IPVersion = 4
+			} else {
+				metadata.IPVersion = 6
+			}
+		} else {
+			metadata.IPVersion = 0
+		}
 		metadata.Destination = M.Socksaddr{
-			Addr: routeOptions.OverrideAddress.Addr,
+			Addr: overrideAddr,
 			Port: metadata.Destination.Port,
 			Fqdn: routeOptions.OverrideAddress.Fqdn,
 		}
@@ -530,26 +1011,147 @@ func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R
 }
 
 func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string) adapter.PreMatchResult {
+	result, _ := r.preMatchFlowWithRecords(ctx, metadata, packetDestination, metadata.ICMPEchoID, matchedRule, outboundTag, nil, 0, false, true, false)
+	return result
+}
+
+func (r *Router) preMatchFlowWithRecords(ctx context.Context, metadata *adapter.InboundContext, packetDestination M.Socksaddr, icmpID uint16, matchedRule adapter.Rule, outboundTag string, resolveRecords []preMatchLocalResolveRecord, expectedHandoffID uint64, reusedResolve bool, allowHandoffCache bool, routeOverrodeDomain bool) (adapter.PreMatchResult, bool) {
 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
-	var outbound adapter.Outbound
+	var topOutbound adapter.Outbound
 	if outboundTag == "" {
-		outbound = r.outbound.Default()
+		topOutbound = r.outbound.Default()
 	} else {
 		var loaded bool
-		outbound, loaded = r.outbound.Outbound(outboundTag)
+		topOutbound, loaded = r.outbound.Outbound(outboundTag)
 		if !loaded {
-			return continueResult
+			return continueResult, false
 		}
 	}
-	chain, flowAction := r.selectPreMatchOutbound(metadata, outbound, 0)
+	if topOutbound == nil {
+		return continueResult, false
+	}
+	handoffKey := newPreMatchLocalHandoffKey(metadata.Inbound, metadata.Network, metadata.Source, packetDestination, icmpID)
+	if allowHandoffCache {
+		if existing, ok := r.preMatchLocalHandoff.peek(handoffKey); ok {
+			if !reusedResolve || existing.id == expectedHandoffID {
+				if handoffEntryMatchesTarget(existing, metadata, topOutbound) {
+					if leaf, owns := handoffLeafStillOwns(existing); owns {
+						// Reuse the prior L3 PreMatchLocal verdict (e.g. Linux AutoRedirect
+						// NFQUEUE -> TUN ForwardDispatcher -> gVisor ICMPForwarder) without
+						// re-querying DNS or re-consuming dynamic group state. ICMP keeps a
+						// fixed non-extending absolute TTL; TCP/UDP refreshes until L4 takes it.
+						if metadata.Network == N.NetworkICMP {
+							if r.preMatchLocalHandoff.isAliveIfMatch(handoffKey, existing.id) {
+								return adapter.PreMatchResult{
+									Action:   adapter.PreMatchLocal,
+									Outbound: leaf,
+								}, false
+							}
+						} else if r.preMatchLocalHandoff.refreshIfMatch(handoffKey, existing.id) {
+							return adapter.PreMatchResult{
+								Action:   adapter.PreMatchLocal,
+								Outbound: leaf,
+							}, false
+						}
+					} else if existing.domain == "" && r.preMatchLocalHandoff.isAliveIfMatch(handoffKey, existing.id) {
+						// Same IP-literal local target and outbound chain, but the endpoint lost
+						// ownership (e.g. MASQUE/SSTP withdrawal or reassignment) between
+						// repeated L3 PreMatch passes (such as NFQUEUE -> TUN ForwardDispatcher).
+						// Fail closed without extending TTL instead of leaking into a remote tunnel.
+						if metadata.Network == N.NetworkICMP {
+							return adapter.PreMatchResult{Action: adapter.PreMatchDrop}, false
+						}
+						return adapter.PreMatchResult{Action: adapter.PreMatchReject}, false
+					}
+				}
+			}
+		}
+	}
+	if reusedResolve {
+		// Reused cached DNS from a handoff entry that is no longer valid (e.g.,
+		// Selector switched away while the old endpoint still owns its IP) or was
+		// replaced; evict only that exact token so L4 won't fail on stale resolve.
+		r.preMatchLocalHandoff.deleteIfMatch(handoffKey, expectedHandoffID)
+		return adapter.PreMatchResult{}, true
+	}
+	allowDomainFlow := metadata.FakeIP || metadata.DestOverride || routeOverrodeDomain
+	resolvedByOutbound := false
+	var expectedChain []adapter.Outbound
+	if metadata.Destination.IsDomain() && allowDomainFlow && len(metadata.DestinationAddresses) == 0 {
+		// Peek the candidate outbound without consuming round-robin / fallback /
+		// sticky state so DNS lookup runs outside any selection lock and does not
+		// advance selection if the resolved target turns out to be local or rejected.
+		peekChain, peekAction := r.selectPreMatchOutbound(metadata, packetDestination, topOutbound, 0, false, nil, routeOverrodeDomain)
+		if len(peekChain) == 0 {
+			return continueResult, false
+		}
+		if peekAction == adapter.PreMatchFlow {
+			peekLeaf := peekChain[len(peekChain)-1]
+			if flowResolver, isFlowResolver := peekLeaf.(adapter.FlowOutboundDomainResolver); isFlowResolver {
+				resolvedByOutbound = true
+				expectedChain = peekChain
+				destinationAddresses, resolveErr := r.dns.Lookup(adapter.WithContext(ctx, metadata), metadata.Destination.Fqdn, flowResolver.FlowDomainResolveOptions())
+				if resolveErr != nil {
+					r.logger.WarnContext(ctx, "pre-match: resolve domain destination ", metadata.Destination.Fqdn, " via outbound/", peekLeaf.Type(), "[", peekLeaf.Tag(), "]: ", resolveErr)
+					return adapter.PreMatchResult{Action: adapter.PreMatchReject}, false
+				}
+				metadata.DestinationAddresses = destinationAddresses
+				r.logger.DebugContext(ctx, "pre-match: resolved domain destination ", metadata.Destination.Fqdn, " to [", strings.Join(F.MapToString(destinationAddresses), " "), "] via outbound/", peekLeaf.Type(), "[", peekLeaf.Tag(), "]")
+			}
+		}
+	}
+	chain, flowAction := r.selectPreMatchOutbound(metadata, packetDestination, topOutbound, 0, true, expectedChain, routeOverrodeDomain)
 	if len(chain) == 0 {
-		return continueResult
+		// ICMP has no L4 fallback path: returning PreMatchContinue on member drift
+		// would let the source TUN stack forge a fake local Echo Reply for a remote host.
+		if metadata.Network == N.NetworkICMP && resolvedByOutbound {
+			return adapter.PreMatchResult{Action: adapter.PreMatchDrop}, false
+		}
+		return continueResult, false
 	}
-	outbound = chain[len(chain)-1]
+	outbound := chain[len(chain)-1]
+	if flowAction == adapter.PreMatchReject {
+		if metadata.Destination.IsDomain() {
+			if len(metadata.DestinationAddresses) == 0 {
+				if resolvedByOutbound {
+					r.logger.DebugContext(ctx, "pre-match: reject ", metadata.Network, " connection from ", metadata.Source.AddrString(), " to domain destination ", metadata.Destination.Fqdn, ": no resolved addresses")
+				} else {
+					r.logger.WarnContext(ctx, "pre-match: reject ", metadata.Network, " connection from ", metadata.Source.AddrString(), " to domain destination ", metadata.Destination.Fqdn, ": a resolve action is required before routing to outbound/", outbound.Type(), "[", outbound.Tag(), "]")
+				}
+			} else {
+				r.logger.DebugContext(ctx, "pre-match: reject ", metadata.Network, " connection from ", metadata.Source.AddrString(), " to domain destination ", metadata.Destination.Fqdn, ": no resolved address for this address family")
+			}
+		}
+		return adapter.PreMatchResult{Action: adapter.PreMatchReject, Outbound: outbound}, false
+	}
+	if flowAction == adapter.PreMatchLocal {
+		targetAddress := metadata.Destination.Addr.Unmap()
+		if metadata.Destination.IsDomain() {
+			targetAddress = selectSameFamilyAddress(metadata.DestinationAddresses, packetDestination)
+		}
+		r.logger.DebugContext(ctx, "pre-match: local endpoint address ", targetAddress, " on outbound/", outbound.Type(), "[", outbound.Tag(), "]")
+		if targetAddress.IsValid() {
+			if localEndpoint, isLocalEndpoint := outbound.(adapter.LocalAddressEndpoint); isLocalEndpoint {
+				snapshot := localEndpoint.LocalAddresses()
+				if !snapshot.Contains(targetAddress) {
+					if metadata.Network == N.NetworkICMP {
+						return adapter.PreMatchResult{Action: adapter.PreMatchDrop}, false
+					}
+					return continueResult, false
+				}
+				r.recordPreMatchLocal(metadata, packetDestination, icmpID, topOutbound.Tag(), chain, targetAddress, snapshot.Generation, resolveRecords)
+			} else {
+				r.recordPreMatchLocal(metadata, packetDestination, icmpID, topOutbound.Tag(), chain, targetAddress, 0, resolveRecords)
+			}
+		}
+		return adapter.PreMatchResult{
+			Action:   adapter.PreMatchLocal,
+			Outbound: outbound,
+		}, false
+	}
 	if flowAction != adapter.PreMatchFlow {
-		return adapter.PreMatchResult{Action: flowAction, Outbound: outbound}
+		return adapter.PreMatchResult{Action: flowAction, Outbound: outbound}, false
 	}
-	flowOutbound := outbound.(adapter.FlowOutbound)
 	result := adapter.PreMatchResult{Action: adapter.PreMatchFlow, Outbound: outbound}
 	if metadata.Network == N.NetworkUDP {
 		if metadata.UDPTimeout > 0 {
@@ -565,46 +1167,7 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 		}
 	}
 	if metadata.Destination.IsDomain() {
-		if !metadata.FakeIP && !metadata.DestOverride {
-			return continueResult
-		}
-		resolvedByOutbound := false
-		if len(metadata.DestinationAddresses) == 0 {
-			flowResolver, isFlowResolver := outbound.(adapter.FlowOutboundDomainResolver)
-			if isFlowResolver {
-				resolvedByOutbound = true
-				destinationAddresses, resolveErr := r.dns.Lookup(adapter.WithContext(ctx, metadata), metadata.Destination.Fqdn, flowResolver.FlowDomainResolveOptions())
-				if resolveErr != nil {
-					r.logger.WarnContext(ctx, "pre-match: resolve domain destination ", metadata.Destination.Fqdn, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]: ", resolveErr)
-					return adapter.PreMatchResult{Action: adapter.PreMatchReject}
-				}
-				metadata.DestinationAddresses = destinationAddresses
-				r.logger.DebugContext(ctx, "pre-match: resolved domain destination ", metadata.Destination.Fqdn, " to [", strings.Join(F.MapToString(destinationAddresses), " "), "] via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
-			}
-		}
-		var newDestination netip.Addr
-		for _, address := range metadata.DestinationAddresses {
-			if address.Is4() == packetDestination.IsIPv4() {
-				newDestination = address
-				break
-			}
-		}
-		if !newDestination.IsValid() {
-			if len(metadata.DestinationAddresses) == 0 {
-				if resolvedByOutbound {
-					r.logger.DebugContext(ctx, "pre-match: reject ", metadata.Network, " connection from ", metadata.Source.AddrString(), " to domain destination ", metadata.Destination.Fqdn, ": no resolved addresses")
-				} else {
-					r.logger.WarnContext(ctx, "pre-match: reject ", metadata.Network, " connection from ", metadata.Source.AddrString(), " to domain destination ", metadata.Destination.Fqdn, ": a resolve action is required before routing to outbound/", outbound.Type(), "[", outbound.Tag(), "]")
-				}
-			} else {
-				r.logger.DebugContext(ctx, "pre-match: reject ", metadata.Network, " connection from ", metadata.Source.AddrString(), " to domain destination ", metadata.Destination.Fqdn, ": no resolved address for this address family")
-			}
-			return adapter.PreMatchResult{Action: adapter.PreMatchReject}
-		}
-		flowAction = flowOutbound.PreMatchFlow(metadata.Network, newDestination)
-		if flowAction != adapter.PreMatchFlow {
-			return adapter.PreMatchResult{Action: flowAction, Outbound: outbound}
-		}
+		newDestination := selectSameFamilyAddress(metadata.DestinationAddresses, packetDestination)
 		result.Destination = netip.AddrPortFrom(newDestination, metadata.Destination.Port)
 	} else if metadata.Destination != packetDestination {
 		result.Destination = metadata.Destination.AddrPort()
@@ -638,17 +1201,53 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 		}
 		return &multiFlowTracker{trackers: flowTrackers}
 	}
-	return result
+	return result, false
 }
 
-func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbound adapter.Outbound, depth int) ([]adapter.Outbound, adapter.PreMatchAction) {
+func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, packetDestination M.Socksaddr, outbound adapter.Outbound, depth int, commit bool, expectedChain []adapter.Outbound, routeOverrodeDomain bool) ([]adapter.Outbound, adapter.PreMatchAction) {
 	if outbound == nil || depth > 8 {
 		return nil, adapter.PreMatchContinue
+	}
+	if len(expectedChain) > 0 && (depth >= len(expectedChain) || outbound != expectedChain[depth]) {
+		return nil, adapter.PreMatchContinue
+	}
+	if !commit {
+		if peekGroup, isPeekGroup := outbound.(adapter.PreMatchPeekableOutboundGroup); isPeekGroup {
+			var selectedChain []adapter.Outbound
+			selected, action := peekGroup.PeekPreMatchOutbound(metadata, func(selectedOutbound adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction) {
+				chain, action := r.selectPreMatchOutbound(metadata, packetDestination, selectedOutbound, depth+1, false, expectedChain, routeOverrodeDomain)
+				if len(chain) == 0 {
+					return nil, action
+				}
+				selectedChain = chain
+				return chain[len(chain)-1], action
+			})
+			if selected == nil || len(selectedChain) == 0 {
+				return nil, adapter.PreMatchContinue
+			}
+			return append([]adapter.Outbound{outbound}, selectedChain...), action
+		}
+	} else if len(expectedChain) > depth+1 {
+		if peekGroup, isPeekGroup := outbound.(adapter.PreMatchPeekableOutboundGroup); isPeekGroup {
+			var selectedChain []adapter.Outbound
+			selected, action := peekGroup.CommitPreMatchOutbound(metadata, expectedChain[depth+1], func(selectedOutbound adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction) {
+				chain, action := r.selectPreMatchOutbound(metadata, packetDestination, selectedOutbound, depth+1, true, expectedChain, routeOverrodeDomain)
+				if len(chain) == 0 {
+					return nil, action
+				}
+				selectedChain = chain
+				return chain[len(chain)-1], action
+			})
+			if selected == nil || len(selectedChain) == 0 {
+				return nil, adapter.PreMatchContinue
+			}
+			return append([]adapter.Outbound{outbound}, selectedChain...), action
+		}
 	}
 	if preMatchGroup, isPreMatchGroup := outbound.(adapter.PreMatchOutboundGroup); isPreMatchGroup {
 		var selectedChain []adapter.Outbound
 		selected, action := preMatchGroup.SelectPreMatchOutbound(metadata, func(selectedOutbound adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction) {
-			chain, action := r.selectPreMatchOutbound(metadata, selectedOutbound, depth+1)
+			chain, action := r.selectPreMatchOutbound(metadata, packetDestination, selectedOutbound, depth+1, commit, expectedChain, routeOverrodeDomain)
 			if len(chain) == 0 {
 				return nil, action
 			}
@@ -661,7 +1260,7 @@ func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbou
 		return append([]adapter.Outbound{outbound}, selectedChain...), action
 	}
 	if group, isGroup := outbound.(adapter.OutboundGroup); isGroup {
-		chain, action := r.selectPreMatchOutbound(metadata, group.Selected(metadata.Network), depth+1)
+		chain, action := r.selectPreMatchOutbound(metadata, packetDestination, group.Selected(metadata.Network), depth+1, commit, expectedChain, routeOverrodeDomain)
 		if len(chain) == 0 {
 			return nil, action
 		}
@@ -678,8 +1277,38 @@ func (r *Router) selectPreMatchOutbound(metadata *adapter.InboundContext, outbou
 	if flowAction == adapter.PreMatchContinue {
 		return nil, adapter.PreMatchContinue
 	}
-	if flowAction == adapter.PreMatchFlow && metadata.Destination.IsDomain() && !metadata.FakeIP && !metadata.DestOverride {
-		return nil, adapter.PreMatchContinue
+	allowDomainFlow := metadata.FakeIP || metadata.DestOverride || routeOverrodeDomain
+	if flowAction == adapter.PreMatchFlow && metadata.Destination.IsDomain() {
+		if !allowDomainFlow {
+			return nil, adapter.PreMatchContinue
+		}
+		if !commit && len(metadata.DestinationAddresses) == 0 {
+			return []adapter.Outbound{outbound}, adapter.PreMatchFlow
+		}
+		newDestination := selectSameFamilyAddress(metadata.DestinationAddresses, packetDestination)
+		if !newDestination.IsValid() {
+			if routeOverrodeDomain && !metadata.FakeIP && !metadata.DestOverride && len(metadata.DestinationAddresses) > 0 && metadata.Network != N.NetworkICMP {
+				// Preserve L4 fallback for cross-family TCP/UDP override_address -> domain.
+				return nil, adapter.PreMatchContinue
+			}
+			return []adapter.Outbound{outbound}, adapter.PreMatchReject
+		}
+		flowAction = flowOutbound.PreMatchFlow(metadata.Network, newDestination)
+		if flowAction == adapter.PreMatchContinue {
+			return nil, adapter.PreMatchContinue
+		}
+		if flowAction == adapter.PreMatchFlow {
+			if localEndpoint, isLocalEndpoint := outbound.(adapter.LocalAddressEndpoint); isLocalEndpoint && localEndpoint.LocalAddresses().Contains(newDestination) {
+				return []adapter.Outbound{outbound}, adapter.PreMatchLocal
+			}
+		}
+		return []adapter.Outbound{outbound}, flowAction
+	}
+	if flowAction == adapter.PreMatchFlow {
+		targetAddress := metadata.Destination.Addr
+		if localEndpoint, isLocalEndpoint := outbound.(adapter.LocalAddressEndpoint); isLocalEndpoint && targetAddress.IsValid() && localEndpoint.LocalAddresses().Contains(targetAddress) {
+			return []adapter.Outbound{outbound}, adapter.PreMatchLocal
+		}
 	}
 	return []adapter.Outbound{outbound}, flowAction
 }
@@ -742,6 +1371,18 @@ func (r *Router) matchRule(
 	selectedRule adapter.Rule, selectedRuleIndex int,
 	buffers []*buf.Buffer, packetBuffers []*N.PacketBuffer, fatalErr error,
 ) {
+	selectedRule, selectedRuleIndex, buffers, packetBuffers, _, fatalErr = r.matchRuleWithResolveRecords(ctx, metadata, inputConn, inputPacketConn, nil)
+	return
+}
+
+func (r *Router) matchRuleWithResolveRecords(
+	ctx context.Context, metadata *adapter.InboundContext,
+	inputConn net.Conn, inputPacketConn N.PacketConn,
+	cachedResolves []preMatchLocalResolveRecord,
+) (
+	selectedRule adapter.Rule, selectedRuleIndex int,
+	buffers []*buf.Buffer, packetBuffers []*N.PacketBuffer, reusedResolve bool, fatalErr error,
+) {
 	fatalErr = r.prepareMatchMetadata(ctx, metadata)
 	if fatalErr != nil {
 		return
@@ -780,9 +1421,6 @@ match:
 			// TODO: add nat
 			if (routeOptions.OverrideAddress.IsValid() || routeOptions.OverridePort > 0) && !metadata.RouteOriginalDestination.IsValid() {
 				metadata.RouteOriginalDestination = metadata.Destination
-			}
-			if routeOptions.OverrideAddress.IsValid() {
-				metadata.DestinationAddresses = nil
 			}
 			applyRouteOptionsOverride(metadata, routeOptions)
 			if routeOptions.NetworkStrategy != nil {
@@ -826,6 +1464,10 @@ match:
 				r.actionSniffOverrideDestination(ctx, metadata, inputConn, inputPacketConn, false)
 			}
 		case *R.RuleActionResolve:
+			if reused, _ := applyCachedResolve(metadata, currentRuleIndex, action, cachedResolves); reused {
+				reusedResolve = true
+				break
+			}
 			fatalErr = r.actionResolve(ctx, metadata, action)
 			if fatalErr != nil {
 				return
