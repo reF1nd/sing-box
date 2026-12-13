@@ -35,6 +35,7 @@ var (
 	_ adapter.InterfaceUpdateListener     = (*ClientEndpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*ClientEndpoint)(nil)
 	_ adapter.OnDemandActivityHolder      = (*ClientEndpoint)(nil)
+	_ adapter.LocalAddressEndpoint        = (*ClientEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ClientEndpoint)(nil)
 )
 
@@ -58,6 +59,7 @@ type ClientEndpoint struct {
 	attemptBound          bool
 	attemptEpoch          uint64
 	attemptCtx            context.Context
+	localAddressGen       atomic.Uint64
 	testClientReady       func() bool
 	testClientStatusReady func() bool
 	testStatusUpdated     func() <-chan struct{}
@@ -68,15 +70,17 @@ type ClientEndpoint struct {
 }
 
 type tunnelConfiguration struct {
-	configured     bool
-	configEpoch    uint64
-	ipv4Pending    bool
-	ipv6Pending    bool
-	dnsPending     bool
-	dns            []netip.Addr
-	dnsEnvironment []string
-	searchDomains  []string
-	routes         netipx.IPSet
+	configured           bool
+	configEpoch          uint64
+	ipv4Pending          bool
+	ipv6Pending          bool
+	dnsPending           bool
+	localAddressesActive bool
+	localAddressSnapshot adapter.EndpointLocalAddresses
+	dns                  []netip.Addr
+	dnsEnvironment       []string
+	searchDomains        []string
+	routes               netipx.IPSet
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SSTPClientEndpointOptions) (adapter.Endpoint, error) {
@@ -148,7 +152,11 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		IncomingPacketHeadroom: func() int { return c.device.FrontHeadroom() },
 		OnTunnelConfiguration:  c.configureTunnel,
 		OnTunnelClosed: func() {
+			c.configAccess.Lock()
+			c.configEpoch.Add(1)
+			c.localAddressGen.Add(1)
 			c.configuration.Store(tunnelConfiguration{})
+			c.configAccess.Unlock()
 		},
 	}
 	c.client, err = sstp.NewClient(clientOptions)
@@ -202,6 +210,10 @@ func (c *ClientEndpoint) ensureStarted(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		scope.Add(func() error {
+			c.invalidateLocalAddresses()
+			return nil
+		})
 		c.startReading(scope, c.client)
 		var watchGroup sync.WaitGroup
 		scope.Add(func() error {
@@ -274,6 +286,9 @@ func (c *ClientEndpoint) attemptValidLocked(epoch uint64) bool {
 }
 
 func (d *sstpUnderlayDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if !d.endpoint.clientReady() {
+		d.endpoint.invalidateLocalAddresses()
+	}
 	attemptEpoch, err := d.endpoint.beginAttempt(ctx)
 	if err != nil {
 		return nil, err
@@ -367,16 +382,34 @@ func (c *ClientEndpoint) configureTunnel(configuration sstp.TunnelConfiguration)
 	if c.suspended.Load() || c.configEpoch.Load() != epoch || !c.attemptValidLocked(epoch) {
 		return net.ErrClosed
 	}
+	prev := c.configuration.Load()
+	candidate := endpoint.BuildLocalAddresses(configuration.Addresses, c.system)
+	var (
+		localAddressesActive bool
+		snapshot             adapter.EndpointLocalAddresses
+	)
+	if len(candidate.Addresses) > 0 {
+		localAddressesActive = true
+		if prev.localAddressesActive && prev.localAddressSnapshot.System == candidate.System && slices.Equal(prev.localAddressSnapshot.Addresses, candidate.Addresses) {
+			snapshot = prev.localAddressSnapshot
+		} else {
+			snapshot = endpoint.BuildLocalAddressesWithGeneration(configuration.Addresses, c.system, c.localAddressGen.Add(1))
+		}
+	} else if prev.localAddressesActive {
+		c.localAddressGen.Add(1)
+	}
 	c.configuration.Store(tunnelConfiguration{
-		configured:     true,
-		configEpoch:    epoch,
-		ipv4Pending:    configuration.IPv4Pending,
-		ipv6Pending:    configuration.IPv6Pending,
-		dnsPending:     configuration.DNSPending,
-		dns:            configuration.DNS,
-		dnsEnvironment: append(common.Map(configuration.DNS, netip.Addr.String), searchDomains...),
-		searchDomains:  searchDomains,
-		routes:         *routeSet,
+		configured:           true,
+		configEpoch:          epoch,
+		ipv4Pending:          configuration.IPv4Pending,
+		ipv6Pending:          configuration.IPv6Pending,
+		dnsPending:           configuration.DNSPending,
+		localAddressesActive: localAddressesActive,
+		localAddressSnapshot: snapshot,
+		dns:                  configuration.DNS,
+		dnsEnvironment:       append(common.Map(configuration.DNS, netip.Addr.String), searchDomains...),
+		searchDomains:        searchDomains,
+		routes:               *routeSet,
 	})
 	return nil
 }
@@ -433,12 +466,7 @@ func (c *ClientEndpoint) clientStatusUpdated() <-chan struct{} {
 func (c *ClientEndpoint) suspendClient() bool {
 	c.configAccess.Lock()
 	c.suspended.Store(true)
-	c.configEpoch.Add(1)
-	current := c.configuration.Load()
-	if current.configured {
-		current.configured = false
-		c.configuration.Store(current)
-	}
+	c.invalidateLocalAddressesLocked()
 	c.configAccess.Unlock()
 	if c.testClientSuspend != nil {
 		c.testClientSuspend()
@@ -484,7 +512,43 @@ func (c *ClientEndpoint) resumeClient(ctx context.Context) error {
 	return nil
 }
 
+func (c *ClientEndpoint) invalidateLocalAddressesLocked() {
+	c.configEpoch.Add(1)
+	current := c.configuration.Load()
+	if current.configured || current.localAddressesActive {
+		if current.localAddressesActive {
+			c.localAddressGen.Add(1)
+		}
+		current.configured = false
+		current.localAddressesActive = false
+		current.localAddressSnapshot = adapter.EndpointLocalAddresses{}
+		c.configuration.Store(current)
+	}
+}
+
+func (c *ClientEndpoint) invalidateLocalAddresses() {
+	c.configAccess.Lock()
+	c.invalidateLocalAddressesLocked()
+	c.configAccess.Unlock()
+}
+
+func (c *ClientEndpoint) checkDirectSelf(ctx context.Context) error {
+	return endpoint.CheckDirectSelf(ctx, c.startup.Node())
+}
+
+func (c *ClientEndpoint) LocalAddresses() adapter.EndpointLocalAddresses {
+	if !c.startup.Started() || !c.clientReady() {
+		return adapter.EndpointLocalAddresses{}
+	}
+	current := c.configuration.Load()
+	if !current.localAddressesActive {
+		return adapter.EndpointLocalAddresses{}
+	}
+	return current.localAddressSnapshot
+}
+
 func (c *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
+	c.invalidateLocalAddresses()
 	c.client.UpdateNetwork()
 }
 
@@ -686,6 +750,9 @@ func (d clientDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
 	if !destination.IsValid() {
 		return adapter.PreMatchFlow
+	}
+	if c.LocalAddresses().Contains(destination) {
+		return adapter.PreMatchLocal
 	}
 	if c.onDemand && !c.clientReady() {
 		c.onDemandCtrl.TouchPacket(true)

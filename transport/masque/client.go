@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -60,47 +61,56 @@ type ClientHandler interface {
 }
 
 type ClientOptions struct {
-	Context              context.Context
-	Logger               logger.ContextLogger
-	HTTPClient           *transportHTTP.Client
-	Mode                 Mode
-	Protocol             string
-	Path                 string
-	HTTP2ConnectMode     string
-	OmitCapsuleContextID bool
-	Address              []netip.Prefix
-	AddressMode          string
-	AdvertiseRoutes      []netip.Prefix
-	Handler              ClientHandler
+	Context                context.Context
+	Logger                 logger.ContextLogger
+	HTTPClient             *transportHTTP.Client
+	Mode                   Mode
+	Protocol               string
+	Path                   string
+	HTTP2ConnectMode       string
+	OmitCapsuleContextID   bool
+	Address                []netip.Prefix
+	AddressMode            string
+	AdvertiseRoutes        []netip.Prefix
+	Handler                ClientHandler
+	OnAddressesInvalidated func()
+}
+
+type activeAddressSnapshot struct {
+	addresses  []netip.Prefix
+	generation uint64
 }
 
 type Client struct {
-	ctx                   context.Context
-	cancel                context.CancelFunc
-	logger                logger.ContextLogger
-	httpClient            *transportHTTP.Client
-	mode                  Mode
-	request               *transportHTTP.ClientTunnelRequest
-	omitCapsuleContextID  bool
-	staticAddresses       []netip.Prefix
-	addressMode           string
-	advertiseRoutes       []AddressRange
-	handler               ClientHandler
-	access                sync.Mutex
-	dialCancel            context.CancelFunc
-	current               *clientSession
-	suspended             bool
-	restarting            bool
-	resetting             int
-	attemptInterrupted    bool
-	started               bool
-	closed                bool
-	everReady             bool
-	lastError             error
-	stateUpdated          chan struct{}
-	loopDone              chan struct{}
-	beforeRegisterSession func()
-	negotiationTimeout    time.Duration
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	logger                 logger.ContextLogger
+	httpClient             *transportHTTP.Client
+	mode                   Mode
+	request                *transportHTTP.ClientTunnelRequest
+	omitCapsuleContextID   bool
+	staticAddresses        []netip.Prefix
+	addressMode            string
+	advertiseRoutes        []AddressRange
+	handler                ClientHandler
+	onAddressesInvalidated func()
+	access                 sync.Mutex
+	dialCancel             context.CancelFunc
+	current                *clientSession
+	suspended              bool
+	restarting             bool
+	resetting              int
+	attemptInterrupted     bool
+	started                bool
+	closed                 bool
+	everReady              bool
+	lastError              error
+	stateUpdated           chan struct{}
+	loopDone               chan struct{}
+	beforeRegisterSession  func()
+	negotiationTimeout     time.Duration
+	activeAddressGen       atomic.Uint64
+	activeAddresses        atomic.Pointer[activeAddressSnapshot]
 }
 
 type negotiationPhase uint8
@@ -245,18 +255,19 @@ func NewClient(options ClientOptions) (*Client, error) {
 	}
 	ctx, cancel := context.WithCancel(options.Context)
 	return &Client{
-		ctx:                  ctx,
-		cancel:               cancel,
-		logger:               options.Logger,
-		httpClient:           options.HTTPClient,
-		mode:                 options.Mode,
-		request:              request,
-		omitCapsuleContextID: options.OmitCapsuleContextID,
-		staticAddresses:      slices.Clone(options.Address),
-		addressMode:          options.AddressMode,
-		advertiseRoutes:      advertiseRoutes,
-		handler:              options.Handler,
-		stateUpdated:         make(chan struct{}),
+		ctx:                    ctx,
+		cancel:                 cancel,
+		logger:                 options.Logger,
+		httpClient:             options.HTTPClient,
+		mode:                   options.Mode,
+		request:                request,
+		omitCapsuleContextID:   options.OmitCapsuleContextID,
+		staticAddresses:        slices.Clone(options.Address),
+		addressMode:            options.AddressMode,
+		advertiseRoutes:        advertiseRoutes,
+		handler:                options.Handler,
+		onAddressesInvalidated: options.OnAddressesInvalidated,
+		stateUpdated:           make(chan struct{}),
 	}, nil
 }
 
@@ -275,14 +286,71 @@ func (c *Client) Start() {
 func (c *Client) Close() error {
 	c.access.Lock()
 	c.closed = true
+	invalidated := c.setActiveAddressesLocked(nil)
 	loopDone := c.loopDone
 	c.notifyStateLocked()
 	c.access.Unlock()
+	c.notifyAddressesInvalidated(invalidated)
 	c.cancel()
 	if loopDone != nil {
 		<-loopDone
 	}
+	if c.httpClient == nil {
+		return nil
+	}
 	return c.httpClient.Close()
+}
+
+func (c *Client) setActiveAddressesLocked(addresses []netip.Prefix) bool {
+	prev := c.activeAddresses.Load()
+	hadAddresses := prev != nil && len(prev.addresses) > 0
+	if len(addresses) == 0 {
+		if !hadAddresses {
+			return false
+		}
+		c.activeAddresses.Store(&activeAddressSnapshot{
+			generation: c.activeAddressGen.Add(1),
+		})
+		return true
+	}
+	if prev != nil && slices.Equal(prev.addresses, addresses) {
+		return false
+	}
+	c.activeAddresses.Store(&activeAddressSnapshot{
+		addresses:  slices.Clone(addresses),
+		generation: c.activeAddressGen.Add(1),
+	})
+	return hadAddresses
+}
+
+func (c *Client) notifyAddressesInvalidated(invalidated bool) {
+	if invalidated && c.onAddressesInvalidated != nil {
+		c.onAddressesInvalidated()
+	}
+}
+
+// ActiveAddressesSnapshot returns a read-only snapshot of the currently active
+// tunnel addresses together with a monotonic ownership generation counter.
+func (c *Client) ActiveAddressesSnapshot() ([]netip.Prefix, uint64) {
+	snap := c.activeAddresses.Load()
+	if snap == nil || len(snap.addresses) == 0 {
+		return nil, 0
+	}
+	return snap.addresses, snap.generation
+}
+
+// ActiveAddresses returns a read-only snapshot of the currently active tunnel
+// addresses for the live session, or nil when disconnected, suspended, or
+// withdrawn.
+func (c *Client) ActiveAddresses() []netip.Prefix {
+	addresses, _ := c.ActiveAddressesSnapshot()
+	return addresses
+}
+
+func (c *Client) Started() bool {
+	c.access.Lock()
+	defer c.access.Unlock()
+	return c.started
 }
 
 func (c *Client) EverReady() bool {
@@ -481,14 +549,17 @@ func (c *Client) connect() (bool, error) {
 	}
 	err = current.run()
 	c.access.Lock()
+	var invalidated bool
 	if c.current == current {
 		c.current = nil
+		invalidated = c.setActiveAddressesLocked(nil)
 	}
 	suppressHTTP3Fallback := current.shouldSuppressHTTP3Fallback(err)
 	if usingHTTP3 && !suppressHTTP3Fallback && !c.suspended && !c.restarting && !c.attemptInterrupted && c.ctx.Err() == nil {
 		c.httpClient.ReportTunnelError(err)
 	}
 	c.access.Unlock()
+	c.notifyAddressesInvalidated(invalidated)
 	current.access.Lock()
 	established := current.established
 	current.ready = false
@@ -568,6 +639,7 @@ func (c *Client) Suspend() {
 		return
 	}
 	c.suspended = true
+	invalidated := c.setActiveAddressesLocked(nil)
 	if c.dialCancel != nil {
 		c.attemptInterrupted = true
 		c.dialCancel()
@@ -576,9 +648,12 @@ func (c *Client) Suspend() {
 		c.attemptInterrupted = true
 		c.current.cancel(E.New("suspended"))
 	}
-	c.httpClient.SetKeepIdleConnections(false)
+	if c.httpClient != nil {
+		c.httpClient.SetKeepIdleConnections(false)
+	}
 	c.notifyStateLocked()
 	c.access.Unlock()
+	c.notifyAddressesInvalidated(invalidated)
 }
 
 func (c *Client) Resume() {
@@ -589,13 +664,16 @@ func (c *Client) Resume() {
 	}
 	c.suspended = false
 	c.lastError = nil
-	c.httpClient.SetKeepIdleConnections(true)
+	if c.httpClient != nil {
+		c.httpClient.SetKeepIdleConnections(true)
+	}
 	c.notifyStateLocked()
 }
 
 func (c *Client) RestartSession() {
 	c.access.Lock()
 	c.restarting = true
+	invalidated := c.setActiveAddressesLocked(nil)
 	c.resetting++
 	if c.dialCancel != nil {
 		c.attemptInterrupted = true
@@ -607,6 +685,7 @@ func (c *Client) RestartSession() {
 	}
 	c.lastError = nil
 	c.access.Unlock()
+	c.notifyAddressesInvalidated(invalidated)
 	c.httpClient.ResetConnections()
 	c.access.Lock()
 	c.resetting--
@@ -1138,6 +1217,10 @@ func (s *clientSession) applyRequestedSnapshotLocked(assigned []netip.Prefix, is
 		s.generation++
 		s.snapshot = &clientAddressSnapshot{generation: s.generation}
 		s.ready = false
+		var invalidated bool
+		if s.client.current == s {
+			invalidated = s.client.setActiveAddressesLocked(nil)
+		}
 		needWithdrawRoutes := s.routesEverSent && len(s.advertisedRoutes) > 0
 		if needWithdrawRoutes {
 			s.advertisedRoutes = nil
@@ -1145,6 +1228,7 @@ func (s *clientSession) applyRequestedSnapshotLocked(assigned []netip.Prefix, is
 		s.client.notifyStateLocked()
 		s.access.Unlock()
 		s.client.access.Unlock()
+		s.client.notifyAddressesInvalidated(invalidated)
 
 		s.logWarn("server withdrew all assigned addresses; waiting for reassignment")
 		if needWithdrawRoutes {
@@ -1190,10 +1274,14 @@ func (s *clientSession) applyRequestedSnapshotLocked(assigned []netip.Prefix, is
 	addrChanged := s.snapshot == nil ||
 		!slices.Equal(s.snapshot.assigned, assigned) ||
 		!slices.Equal(s.snapshot.configuration.Address, localAddresses)
+	var invalidated bool
 	if addrChanged {
 		s.generation++
 		s.ready = false
 		s.snapshot = &clientAddressSnapshot{generation: s.generation}
+		if s.client.current == s {
+			invalidated = s.client.setActiveAddressesLocked(nil)
+		}
 		s.client.notifyStateLocked()
 	}
 	newConfig := Configuration{
@@ -1203,6 +1291,7 @@ func (s *clientSession) applyRequestedSnapshotLocked(assigned []netip.Prefix, is
 	}
 	s.access.Unlock()
 	s.client.access.Unlock()
+	s.client.notifyAddressesInvalidated(invalidated)
 
 	if s.ctx.Err() != nil {
 		if isInitial {
@@ -1260,6 +1349,7 @@ func (s *clientSession) applyRequestedSnapshotLocked(assigned []netip.Prefix, is
 			s.recentRejection = false
 		}
 		s.access.Unlock()
+		s.client.setActiveAddressesLocked(newConfig.Address)
 		s.client.everReady = true
 		s.client.lastError = nil
 		s.client.notifyStateLocked()
@@ -1342,24 +1432,41 @@ func (s *clientSession) updateConfiguration(configuration Configuration) error {
 		s.access.Lock()
 		s.ready = false
 		s.access.Unlock()
+		var invalidated bool
+		if s.client.current == s {
+			invalidated = s.client.setActiveAddressesLocked(nil)
+		}
 		s.client.notifyStateLocked()
 		s.client.access.Unlock()
+		s.client.notifyAddressesInvalidated(invalidated)
 		return nil
 	}
 	if s.ctx.Err() != nil {
 		return context.Cause(s.ctx)
 	}
+	s.client.access.Lock()
+	var invalidated bool
+	if s.client.current == s && !slices.Equal(s.client.ActiveAddresses(), configuration.Address) {
+		s.access.Lock()
+		s.ready = false
+		s.access.Unlock()
+		invalidated = s.client.setActiveAddressesLocked(nil)
+		s.client.notifyStateLocked()
+	}
+	s.client.access.Unlock()
+	s.client.notifyAddressesInvalidated(invalidated)
 	err := s.client.handler.UpdateConfiguration(configuration)
 	if err != nil {
 		return E.Cause(err, "update configuration")
 	}
 	s.client.access.Lock()
-	active := s.client.current == s && !s.client.suspended && !s.client.restarting && s.ctx.Err() == nil && s.client.ctx.Err() == nil
+	active := s.client.current == s && !s.client.closed && !s.client.suspended && !s.client.restarting && s.ctx.Err() == nil && s.client.ctx.Err() == nil
 	if active {
 		s.access.Lock()
 		s.ready = true
 		s.established = true
 		s.access.Unlock()
+		s.client.setActiveAddressesLocked(configuration.Address)
 		s.client.everReady = true
 		s.client.lastError = nil
 		s.client.notifyStateLocked()
