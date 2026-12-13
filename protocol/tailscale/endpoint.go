@@ -24,7 +24,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
-	"github.com/sagernet/sing-box/common/iponly"
 	"github.com/sagernet/sing-box/common/udpgso"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
@@ -72,6 +71,7 @@ var (
 	_ adapter.OutboundWithMultiplex       = (*Endpoint)(nil)
 	_ adapter.OnDemandEndpoint            = (*Endpoint)(nil)
 	_ adapter.OnDemandActivityHolder      = (*Endpoint)(nil)
+	_ adapter.LocalAddressEndpoint        = (*Endpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*Endpoint)(nil)
 	_ tun.Port                            = (*Endpoint)(nil)
 )
@@ -118,9 +118,9 @@ type Endpoint struct {
 	relayServerStaticEndpoints []netip.AddrPort
 	udpTimeout                 time.Duration
 
-	sshServerInstance *tailssh.Server
-	sshServerOptions  *option.TailscaleSSHServerOptions
-	taildrop          *taildropManager
+	sshServerInstance  *tailssh.Server
+	sshServerOptions   *option.TailscaleSSHServerOptions
+	taildrop           *taildropManager
 	localBackend       atomic.Pointer[ipnlocal.LocalBackend]
 	onDemand           bool
 	onDemandCtrl       *endpoint.OnDemandController
@@ -131,6 +131,13 @@ type Endpoint struct {
 	resumeGen          uint64
 	resumePending      atomic.Bool
 	suspended          atomic.Bool
+	localAddrAccess    sync.Mutex
+	lastLocalAddrs     []netip.Addr
+	localAddrGen       uint64
+	localAddrVersion   atomic.Uint64
+	testLocalIPs       func() (netip.Addr, netip.Addr)
+	testBackendState   func() ipn.State
+	testWaitReady      func(ctx context.Context, destination M.Socksaddr, requireExitNode bool) error
 
 	systemInterface     bool
 	systemInterfaceName string
@@ -738,10 +745,14 @@ func (t *Endpoint) watchState(ctx context.Context) {
 				tryApplyExitNode()
 			}
 			if roNotify.SelfChange != nil {
+				t.handleSelfChangeNotify(roNotify.SelfChange)
 				if t.isReadyForDestination(M.Socksaddr{}, true) {
 					t.maybeMarkReady()
 				}
 				t.notifyReadyUpdated()
+			}
+			if roNotify.State != nil {
+				t.handleBackendStateNotify(*roNotify.State)
 			}
 			if roNotify.State == nil && roNotify.BrowseToURL == nil {
 				return true
@@ -769,6 +780,7 @@ func (t *Endpoint) watchState(ctx context.Context) {
 			}
 			switch status.BackendState {
 			case ipn.NoState.String(), ipn.NeedsLogin.String(), ipn.Stopped.String():
+				t.invalidateLocalAddresses()
 				if t.exitNode != "" {
 					exitNodePending = true
 					t.readyAccess.Lock()
@@ -777,6 +789,7 @@ func (t *Endpoint) watchState(ctx context.Context) {
 				}
 				t.updateBlockedAuthURL(status.BackendState, status.AuthURL)
 			case ipn.Running.String():
+				t.syncLocalAddresses()
 				t.readyAccess.Lock()
 				t.authURL = ""
 				t.cycleError = nil
@@ -1073,6 +1086,7 @@ func (t *Endpoint) suspendPhysical() bool {
 		return false
 	}
 	t.suspended.Store(true)
+	t.invalidateLocalAddresses()
 	return true
 }
 
@@ -1167,15 +1181,145 @@ func (t *Endpoint) awaitRunning(localBackend *ipnlocal.LocalBackend, attempt *ta
 	}
 }
 
+func (t *Endpoint) tailscaleIPs() (netip.Addr, netip.Addr) {
+	if t.testLocalIPs != nil {
+		return t.testLocalIPs()
+	}
+	if t.server != nil {
+		return t.server.TailscaleIPs()
+	}
+	return netip.Addr{}, netip.Addr{}
+}
+
+func (t *Endpoint) invalidateLocalAddresses() {
+	t.localAddrAccess.Lock()
+	t.localAddrVersion.Add(1)
+	if len(t.lastLocalAddrs) > 0 {
+		t.lastLocalAddrs = nil
+		t.localAddrGen++
+	}
+	t.localAddrAccess.Unlock()
+}
+
+func (t *Endpoint) handleBackendStateNotify(state ipn.State) {
+	if state == ipn.NoState || state == ipn.NeedsLogin || state == ipn.Stopped || (t.systemInterface && state != ipn.Running) {
+		t.invalidateLocalAddresses()
+		return
+	}
+	if state == ipn.Running {
+		t.syncLocalAddresses()
+	}
+}
+
+func (t *Endpoint) handleSelfChangeNotify(selfNode *tailcfg.Node) {
+	if selfNode == nil {
+		t.syncLocalAddresses()
+		return
+	}
+	addrs := make([]netip.Addr, 0, len(selfNode.Addresses))
+	for _, prefix := range selfNode.Addresses {
+		addr := prefix.Addr().Unmap()
+		if !addr.IsValid() || tsaddr.TailscaleViaRange().Contains(addr) {
+			continue
+		}
+		addrs = append(addrs, addr)
+	}
+	snapshot := endpoint.BuildLocalAddressesFromAddrs(addrs, t.systemInterface)
+	t.localAddrAccess.Lock()
+	if len(snapshot.Addresses) == 0 {
+		t.localAddrVersion.Add(1)
+		if len(t.lastLocalAddrs) > 0 {
+			t.lastLocalAddrs = nil
+			t.localAddrGen++
+		}
+	} else if !slices.Equal(t.lastLocalAddrs, snapshot.Addresses) {
+		t.localAddrVersion.Add(1)
+		t.localAddrGen++
+		t.lastLocalAddrs = slices.Clone(snapshot.Addresses)
+	}
+	t.localAddrAccess.Unlock()
+}
+
+func (t *Endpoint) syncLocalAddresses() {
+	_ = t.LocalAddresses()
+}
+
+func (t *Endpoint) LocalAddresses() adapter.EndpointLocalAddresses {
+	for range 2 {
+		if !t.started.Load() || t.suspended.Load() {
+			return adapter.EndpointLocalAddresses{}
+		}
+		versionBefore := t.localAddrVersion.Load()
+		if t.testBackendState != nil {
+			state := t.testBackendState()
+			if state == ipn.NoState || state == ipn.NeedsLogin || state == ipn.Stopped || (t.systemInterface && state != ipn.Running) {
+				t.invalidateLocalAddresses()
+				return adapter.EndpointLocalAddresses{}
+			}
+		}
+		var addrs []netip.Addr
+		if localBackend := t.localBackend.Load(); localBackend != nil {
+			state := localBackend.State()
+			if state == ipn.NoState || state == ipn.NeedsLogin || state == ipn.Stopped || (t.systemInterface && state != ipn.Running) {
+				t.invalidateLocalAddresses()
+				return adapter.EndpointLocalAddresses{}
+			}
+			if netMap := localBackend.NetMapNoPeers(); netMap != nil && netMap.SelfNode.Valid() {
+				selfAddrs := netMap.SelfNode.Addresses()
+				addrs = make([]netip.Addr, 0, selfAddrs.Len())
+				for i := range selfAddrs.Len() {
+					addr := selfAddrs.At(i).Addr().Unmap()
+					if addr.IsValid() && !tsaddr.TailscaleViaRange().Contains(addr) {
+						addrs = append(addrs, addr)
+					}
+				}
+			}
+		}
+		if len(addrs) == 0 {
+			addr4, addr6 := t.tailscaleIPs()
+			if addr4.IsValid() && !tsaddr.TailscaleViaRange().Contains(addr4.Unmap()) {
+				addrs = append(addrs, addr4)
+			}
+			if addr6.IsValid() && !tsaddr.TailscaleViaRange().Contains(addr6.Unmap()) {
+				addrs = append(addrs, addr6)
+			}
+		}
+		snapshot := endpoint.BuildLocalAddressesFromAddrs(addrs, t.systemInterface)
+		t.localAddrAccess.Lock()
+		if !t.started.Load() || t.suspended.Load() {
+			t.localAddrAccess.Unlock()
+			return adapter.EndpointLocalAddresses{}
+		}
+		if t.localAddrVersion.Load() != versionBefore {
+			t.localAddrAccess.Unlock()
+			continue
+		}
+		if !slices.Equal(t.lastLocalAddrs, snapshot.Addresses) {
+			t.localAddrVersion.Add(1)
+			t.localAddrGen++
+			t.lastLocalAddrs = slices.Clone(snapshot.Addresses)
+		}
+		if len(snapshot.Addresses) > 0 {
+			snapshot.Generation = t.localAddrGen
+		}
+		t.localAddrAccess.Unlock()
+		return snapshot
+	}
+	return adapter.EndpointLocalAddresses{}
+}
+
 type tailscaleAddressDialer struct {
-	ep *Endpoint
+	ep        *Endpoint
+	usedLocal atomic.Bool
 }
 
-func (d tailscaleAddressDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	return d.ep.dialAddress(ctx, network, destination)
+func (d *tailscaleAddressDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, isLocal, err := d.ep.dialAddressWithLocal(ctx, network, destination)
+	d.usedLocal.Store(err == nil && isLocal)
+	return conn, err
 }
 
-func (d tailscaleAddressDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+func (d *tailscaleAddressDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return d.ep.listenPacketWithAddress(ctx, destination)
 }
 
@@ -1186,40 +1330,66 @@ func (t *Endpoint) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkUDP:
 		t.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	if err := endpoint.CheckDirectSelf(ctx, t.startup.Node()); err != nil {
+		return nil, err
+	}
+	if conn, handled, err := endpoint.TryLocalDial(ctx, t.ctx, t, network, destination); handled {
+		return conn, err
+	}
 	release, err := t.onDemandCtrl.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := t.dialContext(ctx, network, destination)
+	conn, isLocal, err := t.dialContext(ctx, network, destination)
 	if err != nil {
 		release()
 		return nil, err
 	}
+	if isLocal {
+		release()
+		return conn, nil
+	}
 	return t.onDemandCtrl.WrapConn(conn, release), nil
 }
 
-func (t *Endpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (t *Endpoint) dialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, bool, error) {
 	if destination.IsDomain() {
 		// Wait for backend readiness without requiring exit node yet so
 		// MagicDNS/direct tailnet names can resolve and dial directly.
 		if err := t.waitReady(ctx, M.Socksaddr{}, false); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		destinationAddresses, err := t.dnsRouter.Lookup(ctx, destination.Fqdn, t.innerDNSQueryOptions)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return N.DialSerial(ctx, tailscaleAddressDialer{ep: t}, network, destination, destinationAddresses)
+		tsDialer := &tailscaleAddressDialer{ep: t}
+		localDialer := endpoint.NewLocalAwareDialer(t.ctx, t, tsDialer)
+		conn, err := N.DialSerial(ctx, localDialer, network, destination, destinationAddresses)
+		return conn, err == nil && (localDialer.UsedLocal() || tsDialer.usedLocal.Load()), err
 	}
-	return t.dialAddress(ctx, network, destination)
+	return t.dialAddressWithLocal(ctx, network, destination)
 }
 
 func (t *Endpoint) dialAddress(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if err := t.waitReady(ctx, destination, true); err != nil {
-		return nil, err
+	conn, _, err := t.dialAddressWithLocal(ctx, network, destination)
+	return conn, err
+}
+
+func (t *Endpoint) dialAddressWithLocal(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, bool, error) {
+	waitReady := t.waitReady
+	if t.testWaitReady != nil {
+		waitReady = t.testWaitReady
+	}
+	if err := waitReady(ctx, destination, true); err != nil {
+		return nil, false, err
+	}
+	if conn, handled, err := endpoint.TryLocalDial(ctx, t.ctx, t, network, destination); handled {
+		return conn, err == nil, err
 	}
 	if t.systemDialer != nil {
-		return t.systemDialer.DialContext(ctx, network, destination)
+		conn, err := t.systemDialer.DialContext(ctx, network, destination)
+		return conn, false, err
 	}
 	address4, address6 := t.server.TailscaleIPs()
 	local := address4
@@ -1227,32 +1397,41 @@ func (t *Endpoint) dialAddress(ctx context.Context, network string, destination 
 		local = address6
 	}
 	if !local.IsValid() {
-		return nil, E.New("missing Tailscale address for ", destination)
+		return nil, false, E.New("missing Tailscale address for ", destination)
 	}
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		conn, err := t.stack.DialTCP(ctx, local, destination.AddrPort())
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return conn, nil
+		return conn, false, nil
 	case N.NetworkUDP:
 		conn, err := t.stack.DialUDP(netip.AddrPortFrom(local, 0), destination.AddrPort())
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return conn, nil
+		return conn, false, nil
 	default:
-		return nil, E.Extend(N.ErrUnknownNetwork, network)
+		return nil, false, E.Extend(N.ErrUnknownNetwork, network)
 	}
 }
 
 func (t *Endpoint) listenPacketWithAddress(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	conn, _, err := t.listenPacketWithAddressLocal(ctx, destination)
+	return conn, err
+}
+
+func (t *Endpoint) listenPacketWithAddressLocal(ctx context.Context, destination M.Socksaddr) (net.PacketConn, bool, error) {
 	if err := t.waitReady(ctx, destination, true); err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if packetConn, _, handled, err := endpoint.TryLocalListenPacket(ctx, t.ctx, t, destination); handled {
+		return packetConn, err == nil, err
 	}
 	if t.systemDialer != nil {
-		return t.systemDialer.ListenPacket(ctx, destination)
+		conn, err := t.systemDialer.ListenPacket(ctx, destination)
+		return conn, false, err
 	}
 	address4, address6 := t.server.TailscaleIPs()
 	local := address4
@@ -1260,59 +1439,83 @@ func (t *Endpoint) listenPacketWithAddress(ctx context.Context, destination M.So
 		local = address6
 	}
 	if !local.IsValid() {
-		return nil, E.New("missing Tailscale address for ", destination)
+		return nil, false, E.New("missing Tailscale address for ", destination)
 	}
 	conn, err := t.stack.ListenUDP(netip.AddrPortFrom(local, 0))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return conn, nil
+	return conn, false, nil
 }
 
 func (t *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	t.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	if err := endpoint.CheckDirectSelf(ctx, t.startup.Node()); err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if packetConn, destinationAddress, handled, err := endpoint.TryLocalListenPacket(ctx, t.ctx, t, destination); handled {
+		return packetConn, destinationAddress, err
+	}
 	release, err := t.onDemandCtrl.Acquire(ctx)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
-	packetConn, destinationAddress, err := t.listenPacketWithDestination(ctx, destination)
+	packetConn, destinationAddress, isLocal, err := t.listenPacketWithDestination(ctx, destination)
 	if err != nil {
 		release()
 		return nil, netip.Addr{}, err
 	}
+	if isLocal {
+		release()
+		return packetConn, destinationAddress, nil
+	}
 	return t.onDemandCtrl.WrapPacketConn(packetConn, release), destinationAddress, nil
 }
 
-func (t *Endpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+func (t *Endpoint) listenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, bool, error) {
 	if destination.IsDomain() {
 		if err := t.waitReady(ctx, M.Socksaddr{}, false); err != nil {
-			return nil, netip.Addr{}, err
+			return nil, netip.Addr{}, false, err
 		}
 		destinationAddresses, err := t.dnsRouter.Lookup(ctx, destination.Fqdn, t.innerDNSQueryOptions)
 		if err != nil {
-			return nil, netip.Addr{}, err
+			return nil, netip.Addr{}, false, err
 		}
 		if len(destinationAddresses) == 0 {
-			return nil, netip.Addr{}, E.New("empty destination addresses for ", destination.Fqdn)
+			return nil, netip.Addr{}, false, E.New("empty destination addresses for ", destination.Fqdn)
 		}
 		var errors []error
 		for _, address := range destinationAddresses {
-			packetConn, packetErr := t.listenPacketWithAddress(ctx, M.SocksaddrFrom(address, destination.Port))
+			target := M.SocksaddrFrom(address, destination.Port)
+			if packetConn, destinationAddress, handled, packetErr := endpoint.TryLocalListenPacket(ctx, t.ctx, t, target); handled {
+				if packetErr == nil {
+					return packetConn, destinationAddress, true, nil
+				}
+				errors = append(errors, packetErr)
+				continue
+			}
+			packetConn, isLocal, packetErr := t.listenPacketWithAddressLocal(ctx, target)
 			if packetErr == nil {
-				return iponly.NewPacketConn(t.logger, packetConn), address, nil
+				if isLocal {
+					return packetConn, address.Unmap(), true, nil
+				}
+				return endpoint.WrapRemotePacketConn(t.logger, t, packetConn), address, false, nil
 			}
 			errors = append(errors, packetErr)
 		}
-		return nil, netip.Addr{}, E.Errors(errors...)
+		return nil, netip.Addr{}, false, E.Errors(errors...)
 	}
-	packetConn, err := t.listenPacketWithAddress(ctx, destination)
+	packetConn, isLocal, err := t.listenPacketWithAddressLocal(ctx, destination)
 	if err != nil {
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, false, err
+	}
+	if isLocal {
+		return packetConn, destination.Addr.Unmap(), true, nil
 	}
 	if destination.IsIP() {
-		return iponly.NewPacketConn(t.logger, packetConn), destination.Addr, nil
+		return endpoint.WrapRemotePacketConn(t.logger, t, packetConn), destination.Addr, false, nil
 	}
-	return iponly.NewPacketConn(t.logger, packetConn), netip.Addr{}, nil
+	return endpoint.WrapRemotePacketConn(t.logger, t, packetConn), netip.Addr{}, false, nil
 }
 
 func (t *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -1340,11 +1543,13 @@ func (t *Endpoint) NewConnectionEx(_ context.Context, conn net.Conn, source M.So
 	if destinationAddress != destination.Addr {
 		destination.Addr = destinationAddress
 	} else {
-		addr4, addr6 := t.server.TailscaleIPs()
+		addr4, addr6 := t.tailscaleIPs()
 		switch destination.Addr {
 		case addr4:
+			metadata.OriginDestination = destination
 			destination.Addr = netip.AddrFrom4([4]uint8{127, 0, 0, 1})
 		case addr6:
+			metadata.OriginDestination = destination
 			destination.Addr = netip.IPv6Loopback()
 		}
 	}
@@ -1369,7 +1574,7 @@ func (t *Endpoint) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, s
 	if destinationAddress != destination.Addr {
 		destination.Addr = destinationAddress
 	} else {
-		addr4, addr6 := t.server.TailscaleIPs()
+		addr4, addr6 := t.tailscaleIPs()
 		switch destination.Addr {
 		case addr4:
 			destination.Addr = netip.AddrFrom4([4]uint8{127, 0, 0, 1})

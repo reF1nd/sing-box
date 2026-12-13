@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/sniff"
 	"github.com/sagernet/sing-box/common/tlsfragment"
@@ -284,6 +285,13 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		if connRemoteAddr != metadata.Destination.Addr {
 			destinationAddress = connRemoteAddr
 		}
+		if _, isLocalEndpoint := this.(adapter.LocalAddressEndpoint); isLocalEndpoint {
+			expectedDest := metadata.Destination
+			if connRemoteAddr.IsValid() {
+				expectedDest = M.SocksaddrFrom(connRemoteAddr.Unmap(), metadata.Destination.Port)
+			}
+			remotePacketConn = newConnectedEndpointPacketConn(remotePacketConn, expectedDest)
+		}
 	} else {
 		if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
 			remotePacketConn, destinationAddress, err = parallelDialer.ListenSerialNetworkPacket(ctx, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy)
@@ -325,13 +333,23 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		spliced      bool
 	)
 	if remoteConn != nil {
-		spliceRemote = remoteConn
+		if _, isFilteredConnected := remotePacketConn.(*connectedEndpointPacketConn); !isFilteredConnected {
+			spliceRemote = remoteConn
+		}
 	}
 	conn, spliced = m.splicePacketConnection(ctx, conn, spliceRemote, &metadata, destinationAddress, udpTimeout, onClose)
 	if spliced {
 		return
 	}
-	if destinationAddress.IsValid() {
+	if fakeIPConn, isFakeIPNAT := common.Cast[*fakeIPNATPacketConn](conn); isFakeIPNAT {
+		if destinationAddress.IsValid() {
+			fakeIPConn.UpdateDestination(destinationAddress)
+		}
+		_, isLocalEndpoint := this.(adapter.LocalAddressEndpoint)
+		if endpoint.IsLocalPacketConn(remotePacketConn) || (metadata.UDPConnect && isLocalEndpoint) {
+			fakeIPConn.SetTargetLocked(true)
+		}
+	} else if destinationAddress.IsValid() {
 		var originDestination M.Socksaddr
 		if metadata.RouteOriginalDestination.IsValid() {
 			originDestination = metadata.RouteOriginalDestination
@@ -340,20 +358,33 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		}
 		if natConn, loaded := common.Cast[bufio.NATPacketConn](conn); loaded {
 			natConn.UpdateDestination(destinationAddress)
+			if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination.Port != metadata.Destination.Port {
+				remotePacketConn = bufio.NewDestinationNATPacketConn(
+					bufio.NewPacketConn(remotePacketConn),
+					M.SocksaddrFrom(destinationAddress, metadata.Destination.Port),
+					M.SocksaddrFrom(destinationAddress, metadata.RouteOriginalDestination.Port),
+				)
+			}
 		} else {
 			destination := M.SocksaddrFrom(destinationAddress, metadata.Destination.Port)
 			if metadata.Destination != destination {
 				if metadata.UDPDisableDomainUnmapping {
-					remotePacketConn = bufio.NewUnidirectionalNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
+					if originDestination.Port != destination.Port {
+						remotePacketConn = newUnidirectionalPortNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
+					} else {
+						remotePacketConn = bufio.NewUnidirectionalNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
+					}
+				} else if originDestination.Port != destination.Port {
+					remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
 				} else {
 					remotePacketConn = bufio.NewNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
 				}
 			} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
-				remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+				remotePacketConn = wrapRouteOverrideNATPacketConn(remotePacketConn, metadata)
 			}
 		}
 	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
-		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+		remotePacketConn = wrapRouteOverrideNATPacketConn(remotePacketConn, metadata)
 	}
 	if udpTimeout > 0 {
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
@@ -364,8 +395,18 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
 }
 
+func wrapRouteOverrideNATPacketConn(remotePacketConn net.PacketConn, metadata adapter.InboundContext) net.PacketConn {
+	if metadata.UDPDisableDomainUnmapping && metadata.RouteOriginalDestination.IsDomain() && metadata.Destination.IsIP() {
+		if metadata.RouteOriginalDestination.Port != metadata.Destination.Port {
+			return newUnidirectionalPortNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+		}
+		return bufio.NewUnidirectionalNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+	}
+	return bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+}
+
 func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {
-	if E.IsClosedOrCanceled(err) {
+	if !adapter.ShouldDeleteURLTestHistory(err) {
 		return
 	}
 	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
@@ -379,6 +420,174 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
 	for _, group := range slices.Backward(urlTestGroups) {
 		group.PerformUpdateCheck()
 	}
+}
+
+// connectedEndpointPacketConn enforces that a connected UDP socket opened on a
+// LocalAddressEndpoint only transmits packets matching its established logical
+// destination, preventing multi-target UDP sessions (e.g. SOCKS5 UDP with
+// udp_connect) from sending later packets destined for the endpoint's own
+// address into a tunnel socket connected to a remote peer.
+type connectedEndpointPacketConn struct {
+	N.NetPacketConn
+	expected M.Socksaddr
+}
+
+func newConnectedEndpointPacketConn(conn net.PacketConn, expected M.Socksaddr) *connectedEndpointPacketConn {
+	if expected.IsIP() {
+		expected = M.SocksaddrFrom(expected.Addr.Unmap(), expected.Port)
+	}
+	return &connectedEndpointPacketConn{
+		NetPacketConn: bufio.NewPacketConn(conn),
+		expected:      expected,
+	}
+}
+
+func (c *connectedEndpointPacketConn) matches(destination M.Socksaddr) bool {
+	if !c.expected.IsValid() {
+		return true
+	}
+	if destination.IsIP() {
+		destination = M.SocksaddrFrom(destination.Addr.Unmap(), destination.Port)
+	}
+	return destination == c.expected
+}
+
+func (c *connectedEndpointPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if !c.matches(M.SocksaddrFromNet(addr)) {
+		return len(p), nil
+	}
+	return c.NetPacketConn.WriteTo(p, addr)
+}
+
+func (c *connectedEndpointPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if !c.matches(destination) {
+		buffer.Release()
+		return nil
+	}
+	return c.NetPacketConn.WritePacket(buffer, destination)
+}
+
+func (c *connectedEndpointPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	writer, created := bufio.CreatePacketBatchWriter(c.NetPacketConn)
+	if !created {
+		return nil, false
+	}
+	return &connectedEndpointPacketBatchWriter{c, writer}, true
+}
+
+func (c *connectedEndpointPacketConn) CreateConnectedPacketBatchWriter() (N.ConnectedPacketBatchWriter, bool) {
+	return nil, false
+}
+
+type connectedEndpointPacketBatchWriter struct {
+	*connectedEndpointPacketConn
+	writer N.PacketBatchWriter
+}
+
+func (w *connectedEndpointPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	if len(buffers) == 0 || len(buffers) != len(destinations) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	writeIndex := 0
+	for index, destination := range destinations {
+		if !w.matches(destination) {
+			buffers[index].Release()
+			continue
+		}
+		buffers[writeIndex] = buffers[index]
+		destinations[writeIndex] = destination
+		writeIndex++
+	}
+	if writeIndex == 0 {
+		return nil
+	}
+	return w.writer.WritePacketBatch(buffers[:writeIndex], destinations[:writeIndex])
+}
+
+// unidirectionalPortNATPacketConn translates outbound packets from destination
+// (original domain + original port) to origin (resolved IP + override port),
+// while on inbound reads it keeps the resolved IP (honoring
+// udp_disable_domain_unmapping) and only maps the overridden port back to the
+// client's original port.
+type unidirectionalPortNATPacketConn struct {
+	N.NetPacketConn
+	origin      M.Socksaddr
+	destination M.Socksaddr
+}
+
+func newUnidirectionalPortNATPacketConn(conn N.NetPacketConn, origin M.Socksaddr, destination M.Socksaddr) *unidirectionalPortNATPacketConn {
+	return &unidirectionalPortNATPacketConn{
+		NetPacketConn: conn,
+		origin:        origin,
+		destination:   destination,
+	}
+}
+
+func (c *unidirectionalPortNATPacketConn) rewriteRead(addr M.Socksaddr) M.Socksaddr {
+	if addr.Addr.Unmap() == c.origin.Addr.Unmap() && addr.Port == c.origin.Port {
+		return M.SocksaddrFrom(addr.Addr, c.destination.Port)
+	}
+	return addr
+}
+
+func (c *unidirectionalPortNATPacketConn) rewriteWrite(addr M.Socksaddr) M.Socksaddr {
+	if addr == c.destination {
+		return c.origin
+	}
+	return addr
+}
+
+func (c *unidirectionalPortNATPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.NetPacketConn.ReadFrom(p)
+	if err != nil {
+		return n, addr, err
+	}
+	return n, c.rewriteRead(M.SocksaddrFromNet(addr)).UDPAddr(), nil
+}
+
+func (c *unidirectionalPortNATPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	return c.NetPacketConn.WriteTo(p, c.rewriteWrite(M.SocksaddrFromNet(addr)).UDPAddr())
+}
+
+func (c *unidirectionalPortNATPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	destination, err := c.NetPacketConn.ReadPacket(buffer)
+	if err != nil {
+		return destination, err
+	}
+	return c.rewriteRead(destination), nil
+}
+
+func (c *unidirectionalPortNATPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	return c.NetPacketConn.WritePacket(buffer, c.rewriteWrite(destination))
+}
+
+func (c *unidirectionalPortNATPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	writer, created := bufio.CreatePacketBatchWriter(c.NetPacketConn)
+	if !created {
+		return nil, false
+	}
+	return &unidirectionalPortNATBatchWriter{c, writer}, true
+}
+
+func (c *unidirectionalPortNATPacketConn) CreateConnectedPacketBatchWriter() (N.ConnectedPacketBatchWriter, bool) {
+	return nil, false
+}
+
+type unidirectionalPortNATBatchWriter struct {
+	*unidirectionalPortNATPacketConn
+	writer N.PacketBatchWriter
+}
+
+func (w *unidirectionalPortNATBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	if len(buffers) == 0 || len(buffers) != len(destinations) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	for index, destination := range destinations {
+		destinations[index] = w.rewriteWrite(destination)
+	}
+	return w.writer.WritePacketBatch(buffers, destinations)
 }
 
 func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
