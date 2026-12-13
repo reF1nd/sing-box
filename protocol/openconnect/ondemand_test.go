@@ -2,12 +2,16 @@ package openconnect
 
 import (
 	"context"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
@@ -111,4 +115,34 @@ func TestOpenConnectOnDemandDNSLeaseAndPolicyPropagation(t *testing.T) {
 	ep.SetKeepIdleConnections(false)
 	dnsT.syncKeepIdleConnections()
 	require.False(t, resolver.keepIdle.Load())
+}
+
+func TestOpenConnectPreMatchFlowICMPRespectsDevicePause(t *testing.T) {
+	ctx := pause.WithDefaultManager(t.Context())
+	pauseMgr := service.FromContext[pause.Manager](ctx)
+	var resumes atomic.Int32
+	ep := &Endpoint{
+		loopContext: ctx,
+		onDemand:    true,
+	}
+	ep.state.Store(&clientState{started: true})
+	ep.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        true,
+		PacketGrace:    time.Second,
+		ResumeOnPacket: true,
+		Suspend:        func() bool { return true },
+		Resume:         func() { resumes.Add(1) },
+	})
+	defer ep.onDemandCtrl.Close()
+	ep.SetKeepIdleConnections(false)
+
+	remoteIP := netip.MustParseAddr("198.51.100.12")
+	pauseMgr.DevicePause()
+	require.Equal(t, adapter.PreMatchDrop, ep.PreMatchFlow(N.NetworkICMP, remoteIP))
+	time.Sleep(40 * time.Millisecond)
+	require.Equal(t, int32(0), resumes.Load(), "ICMP PreMatchFlow must not wake OpenConnect while DevicePause is active")
+
+	pauseMgr.DeviceWake()
+	require.Equal(t, adapter.PreMatchDrop, ep.PreMatchFlow(N.NetworkICMP, remoteIP))
+	require.Eventually(t, func() bool { return resumes.Load() == 1 }, time.Second, 5*time.Millisecond)
 }

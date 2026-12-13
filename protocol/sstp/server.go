@@ -3,6 +3,7 @@ package sstp
 import (
 	"context"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -24,14 +25,17 @@ import (
 var (
 	_ adapter.OutboundWithPreferredRoutes = (*ServerEndpoint)(nil)
 	_ adapter.FlowOutbound                = (*ServerEndpoint)(nil)
+	_ adapter.LocalAddressEndpoint        = (*ServerEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ServerEndpoint)(nil)
 )
 
 type ServerEndpoint struct {
 	*endpointBase
-	server    *sstp.Server
-	listener  *listener.Listener
-	tlsConfig tls.ServerConfig
+	server               *sstp.Server
+	listener             *listener.Listener
+	tlsConfig            tls.ServerConfig
+	localAddressSnapshot adapter.EndpointLocalAddresses
+	started              atomic.Bool
 }
 
 func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SSTPServerEndpointOptions) (adapter.Endpoint, error) {
@@ -65,6 +69,7 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			Network: []string{N.NetworkTCP},
 			Listen:  options.ListenOptions,
 		}),
+		localAddressSnapshot: endpoint.BuildLocalAddresses(options.Address, options.System),
 	}
 	s.endpointBase, err = newEndpointBase(ctx, router, logger, identity, s, options.SSTPEndpointOptions, time.Duration(options.UDPTimeout))
 	if err != nil {
@@ -137,9 +142,25 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		if err != nil {
 			return err
 		}
+		s.started.Store(true)
+		scope.Add(func() error {
+			s.started.Store(false)
+			return nil
+		})
 		s.startReading(scope, s.server)
 	}
 	return nil
+}
+
+func (s *ServerEndpoint) checkDirectSelf(context.Context) error {
+	return nil
+}
+
+func (s *ServerEndpoint) LocalAddresses() adapter.EndpointLocalAddresses {
+	if !s.started.Load() {
+		return adapter.EndpointLocalAddresses{}
+	}
+	return s.localAddressSnapshot
 }
 
 func (s *ServerEndpoint) inboundReady() bool {
@@ -151,6 +172,9 @@ func (s *ServerEndpoint) inboundContext(source netip.Addr) adapter.InboundContex
 }
 
 func (s *ServerEndpoint) outboundDialer(ctx context.Context) (N.Dialer, error) {
+	if !s.started.Load() {
+		return nil, E.New("endpoint is not ready yet")
+	}
 	return s.device, nil
 }
 

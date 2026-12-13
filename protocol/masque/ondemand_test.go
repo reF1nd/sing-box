@@ -23,7 +23,9 @@ import (
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 	"github.com/stretchr/testify/require"
 )
 
@@ -485,4 +487,53 @@ func TestMASQUEStaticSystemOnDemandEarlyDevicePacketLifecycle(t *testing.T) {
 			require.Equal(t, int32(1), countingDev.startCount.Load(), "static device must never be restarted across suspend/resume cycles")
 		})
 	}
+}
+
+func TestMASQUEPreMatchFlowICMPRespectsDevicePause(t *testing.T) {
+	ctx := pause.WithDefaultManager(t.Context())
+	pauseMgr := service.FromContext[pause.Manager](ctx)
+	ctx = service.ContextWith[adapter.NetworkManager](ctx, onDemandTestNetworkManager{})
+	ctx = service.ContextWithPtr(ctx, endpoint.NewStartupGraph())
+	logger := log.NewNOPFactory().Logger()
+
+	rawEP, err := NewClientEndpoint(ctx, nil, logger, "masque-icmp-pause", option.MASQUEClientEndpointOptions{
+		ServerOptions: option.ServerOptions{
+			Server:     "127.0.0.1",
+			ServerPort: 1,
+		},
+		Version:                1,
+		DisableVersionFallback: true,
+		OnDemand:               true,
+	})
+	require.NoError(t, err)
+	ep := rawEP.(*ClientEndpoint)
+
+	scope := adapter.NewScope(ctx, logger)
+	t.Cleanup(func() { require.NoError(t, scope.Close()) })
+	require.NoError(t, scope.Start("masque", ep, adapter.StartStateInitialize))
+	ep.device = &stubMASQUEDevice{}
+	require.NoError(t, scope.Start("masque", ep, adapter.StartStatePostStart))
+
+	var resumes atomic.Int32
+	_ = ep.onDemandCtrl.Close()
+	ep.onDemandCtrl = endpoint.NewOnDemandController(endpoint.OnDemandOptions{
+		Enabled:        true,
+		PacketGrace:    time.Second,
+		ResumeOnPacket: true,
+		Suspend:        func() bool { return true },
+		Resume:         func() { resumes.Add(1) },
+	})
+	t.Cleanup(func() { _ = ep.onDemandCtrl.Close() })
+	ep.SetKeepIdleConnections(false)
+	require.False(t, ep.client.Ready())
+
+	remoteIP := netip.MustParseAddr("198.51.100.10")
+	pauseMgr.DevicePause()
+	require.Equal(t, adapter.PreMatchDrop, ep.PreMatchFlow(N.NetworkICMP, remoteIP))
+	time.Sleep(40 * time.Millisecond)
+	require.Equal(t, int32(0), resumes.Load(), "ICMP PreMatchFlow must not wake MASQUE while DevicePause is active")
+
+	pauseMgr.DeviceWake()
+	require.Equal(t, adapter.PreMatchDrop, ep.PreMatchFlow(N.NetworkICMP, remoteIP))
+	require.Eventually(t, func() bool { return resumes.Load() == 1 }, time.Second, 5*time.Millisecond)
 }
