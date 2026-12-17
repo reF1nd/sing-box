@@ -250,6 +250,15 @@ func TestReferenceManagerConcurrentURLTestDoesNotSuspendActiveOnDemandEndpoints(
 	for i, ep := range endpoints {
 		targetURL := urls[i]
 		wg.Go(func() {
+			if i == 0 {
+				// A history update before a slow probe acquires its lease can legitimately
+				// suspend that endpoint again. Wait until all four probes are in flight.
+				<-dialEntered
+				<-dialEntered
+				<-httpBlocked
+				<-httpBlocked
+				defer close(fastStored)
+			}
 			delay, err := urltest.URLTest(t.Context(), targetURL, ep)
 			results[i] = err
 			if err != nil {
@@ -260,17 +269,9 @@ func TestReferenceManagerConcurrentURLTestDoesNotSuspendActiveOnDemandEndpoints(
 					Delay: delay,
 				})
 			}
-			if i == 0 {
-				close(fastStored)
-			}
 		})
 	}
 
-	// Wait until slow endpoints are in flight (2 in dial, 2 in HTTP HEAD) and fast endpoint has stored history.
-	<-dialEntered
-	<-dialEntered
-	<-httpBlocked
-	<-httpBlocked
 	<-fastStored
 
 	// Verify ReferenceManager actually processed NotifyUpdated and re-delivered SetKeepIdleConnections(false)
