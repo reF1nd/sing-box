@@ -205,7 +205,7 @@ require (
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
 
-replace github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261231172718-ee950ae919a7
+replace github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261231172725-fadc4e736e4d
 
 replace github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.8.0.20261231172707-198bbd128016
 
