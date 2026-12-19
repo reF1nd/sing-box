@@ -462,6 +462,150 @@ func TestMultiplexerTimeoutInvalidatesConn(t *testing.T) {
 	}
 }
 
+func TestMultiplexerConcurrentQueryTimeoutDoesNotInterruptInFlightSibling(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 16)
+	slowReceived := make(chan struct{})
+	siblingReceived := make(chan struct{})
+	allowSiblingReply := make(chan struct{})
+	conn1Closed := make(chan error, 1)
+	var connCount atomic.Int32
+
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			accepted <- conn
+			idx := connCount.Add(1)
+			go func(c net.Conn, connIndex int32) {
+				defer c.Close()
+				for {
+					request, readErr := ReadMessage(c)
+					if readErr != nil {
+						if connIndex == 1 {
+							conn1Closed <- readErr
+						}
+						return
+					}
+					switch request.Question[0].Name {
+					case "slow.example.com.":
+						close(slowReceived)
+					case "sibling.example.com.":
+						close(siblingReceived)
+						go func(req *mDNS.Msg) {
+							<-allowSiblingReply
+							response := new(mDNS.Msg)
+							response.SetReply(req)
+							_ = WriteMessage(c, req.Id, response)
+						}(request)
+					default:
+						response := new(mDNS.Msg)
+						response.SetReply(request)
+						_ = WriteMessage(c, request.Id, response)
+					}
+				}
+			}(conn, idx)
+		}
+	}()
+
+	multiplexer := newQueryMultiplexer(queryMultiplexerOptions{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			return net.Dial("tcp", listener.Addr().String())
+		},
+		write: func(conn net.Conn, message *mDNS.Msg, queryId uint16) error {
+			return WriteMessage(conn, queryId, message)
+		},
+		readNext: func(conn net.Conn) (*mDNS.Msg, error) {
+			return ReadMessage(conn)
+		},
+	})
+	defer multiplexer.Close()
+
+	slowMsg := new(mDNS.Msg)
+	slowMsg.SetQuestion("slow.example.com.", mDNS.TypeA)
+	slowDone := make(chan error, 1)
+	go func() {
+		slowCtx, slowCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer slowCancel()
+		_, slowErr := multiplexer.Exchange(slowCtx, slowMsg)
+		slowDone <- slowErr
+	}()
+
+	select {
+	case <-slowReceived:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for slow query")
+	}
+
+	siblingMsg := new(mDNS.Msg)
+	siblingMsg.SetQuestion("sibling.example.com.", mDNS.TypeA)
+	siblingDone := make(chan error, 1)
+	go func() {
+		siblingCtx, siblingCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer siblingCancel()
+		_, siblingErr := multiplexer.Exchange(siblingCtx, siblingMsg)
+		siblingDone <- siblingErr
+	}()
+
+	select {
+	case <-siblingReceived:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sibling query on shared connection")
+	}
+
+	// Wait for the slow query to time out while zero responses have arrived on conn #1
+	// (so readEpoch has not advanced and Release(..., false) retires the shared conn).
+	select {
+	case slowErr := <-slowDone:
+		if !errors.Is(slowErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded for slow query, got %v", slowErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for slow query timeout")
+	}
+
+	// Now reply to the in-flight sibling on conn #1; it must still succeed.
+	close(allowSiblingReply)
+	select {
+	case siblingErr := <-siblingDone:
+		if siblingErr != nil {
+			t.Fatalf("in-flight sibling query was interrupted by timed-out peer: %v", siblingErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sibling query response")
+	}
+
+	// Once the last in-flight user finishes, the retired connection must close.
+	select {
+	case <-conn1Closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected retired connection #1 to close after sibling completed")
+	}
+
+	// Drain conn #1 from accepted and verify the next query establishes a fresh connection #2.
+	<-accepted
+	freshMsg := new(mDNS.Msg)
+	freshMsg.SetQuestion("fresh.example.com.", mDNS.TypeA)
+	freshCtx, freshCancel := context.WithTimeout(context.Background(), time.Second)
+	defer freshCancel()
+	if _, err = multiplexer.Exchange(freshCtx, freshMsg); err != nil {
+		t.Fatalf("fresh query failed: %v", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("expected a fresh connection #2 after conn #1 retired")
+	}
+}
+
 func TestMultiplexerSlowQueryKeepsActiveConn(t *testing.T) {
 	t.Parallel()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
