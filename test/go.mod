@@ -11,7 +11,7 @@ replace (
 	// Keep the stable sing implementation for sing-ebpf and all consumers.
 	github.com/sagernet/sing => github.com/reF1nd/sing v0.9.7-0.20261224064013-297cf42fddf0
 	github.com/sagernet/sing-box => ../
-	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261224062519-7f743ac01293
+	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261224062824-210bbe4b6293
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261224063941-1d3bb6504f95
 	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261224062824-c61bb34c175b
 )
