@@ -48,6 +48,7 @@ type URLTest struct {
 	interval                     time.Duration
 	tolerance                    uint16
 	idleTimeout                  time.Duration
+	testTimeout                  time.Duration
 	fallback                     URLTestFallback
 	group                        *URLTestGroup
 	checkAccess                  sync.Mutex
@@ -81,6 +82,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		interval:                     time.Duration(options.Interval),
 		tolerance:                    options.Tolerance,
 		idleTimeout:                  time.Duration(options.IdleTimeout),
+		testTimeout:                  time.Duration(options.TestTimeout),
 		interruptExternalConnections: options.InterruptExistConnections,
 
 		provider:       service.FromContext[adapter.ProviderManager](ctx),
@@ -162,7 +164,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		outbounds = append(outbounds, detour)
 	}
-	group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.fallback, s.interruptExternalConnections)
+	group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.testTimeout, s.fallback, s.interruptExternalConnections)
 	if err != nil {
 		return err
 	}
@@ -390,6 +392,7 @@ type URLTestGroup struct {
 	interval                     time.Duration
 	tolerance                    uint16
 	idleTimeout                  time.Duration
+	testTimeout                  time.Duration
 	history                      *urltest.HistoryStorage
 	checking                     sync.Mutex
 	selectedOutboundTCP          common.TypedValue[adapter.Outbound]
@@ -407,7 +410,7 @@ type URLTestGroup struct {
 	fallback URLTestFallback
 }
 
-func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, fallback URLTestFallback, interruptExternalConnections bool) (*URLTestGroup, error) {
+func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, testTimeout time.Duration, fallback URLTestFallback, interruptExternalConnections bool) (*URLTestGroup, error) {
 	if interval == 0 {
 		interval = C.DefaultURLTestInterval
 	}
@@ -416,6 +419,9 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 	}
 	if idleTimeout == 0 {
 		idleTimeout = C.DefaultURLTestIdleTimeout
+	}
+	if testTimeout <= 0 {
+		testTimeout = C.TCPTimeout
 	}
 	if interval > idleTimeout {
 		return nil, E.New("interval must be less or equal than idle_timeout")
@@ -432,6 +438,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		interval:                     interval,
 		tolerance:                    tolerance,
 		idleTimeout:                  idleTimeout,
+		testTimeout:                  testTimeout,
 		history:                      history,
 		fallback:                     fallback,
 		close:                        make(chan struct{}),
@@ -601,7 +608,7 @@ func (g *URLTestGroup) urlTestWait(ctx context.Context, force bool) (map[string]
 
 func (g *URLTestGroup) urlTestLocked(ctx context.Context, force bool) (map[string]uint16, error) {
 	ctx = urltest.ContextWithUnifiedDelay(ctx, urltest.UnifiedDelayFromContext(g.ctx))
-	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.loadOutbounds(), g.link, g.interval, force)
+	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.loadOutbounds(), g.link, g.interval, force, g.testTimeout)
 	select {
 	case <-ctx.Done():
 	default:
@@ -670,39 +677,44 @@ func (s *urlTestSession) test(ctx context.Context, key urlTestSessionKey, test f
 }
 
 type urlTestBatch struct {
-	ctx      context.Context
-	outbound adapter.OutboundManager
-	history  *urltest.HistoryStorage
-	logger   log.Logger
-	session  *urlTestSession
-	batch    *batch.Batch[any]
-	checked  map[string]bool
-	groups   []adapter.OutboundGroup
-	access   sync.Mutex
-	result   map[string]uint16
-	stored   map[string]*adapter.URLTestHistory
-	deleted  []string
+	ctx         context.Context
+	outbound    adapter.OutboundManager
+	history     *urltest.HistoryStorage
+	logger      log.Logger
+	session     *urlTestSession
+	batch       *batch.Batch[any]
+	testTimeout time.Duration
+	checked     map[string]bool
+	groups      []adapter.OutboundGroup
+	access      sync.Mutex
+	result      map[string]uint16
+	stored      map[string]*adapter.URLTestHistory
+	deleted     []string
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
-	result := urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, link, interval, force)
+	result := urlTestOutbounds(ctx, outboundManager, history, logger, outbounds, link, interval, force, 0)
 	history.NotifyUpdated()
 	return result
 }
 
-func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
+func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool, testTimeout time.Duration) map[string]uint16 {
+	if testTimeout <= 0 {
+		testTimeout = C.TCPTimeout
+	}
 	ctx, session := urlTestSessionFromContext(ctx)
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
 	testBatch := &urlTestBatch{
-		ctx:      ctx,
-		outbound: outboundManager,
-		history:  history,
-		logger:   logger,
-		session:  session,
-		batch:    b,
-		checked:  make(map[string]bool),
-		result:   make(map[string]uint16),
-		stored:   make(map[string]*adapter.URLTestHistory),
+		ctx:         ctx,
+		outbound:    outboundManager,
+		history:     history,
+		logger:      logger,
+		session:     session,
+		batch:       b,
+		testTimeout: testTimeout,
+		checked:     make(map[string]bool),
+		result:      make(map[string]uint16),
+		stored:      make(map[string]*adapter.URLTestHistory),
 	}
 	testBatch.test(outbounds, link, interval, force)
 	b.Wait()
@@ -748,7 +760,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			b.checked[tag] = true
 			b.batch.Go(tag, func() (any, error) {
 				testResult := b.session.test(b.ctx, urlTestSessionKey{tag: tag, link: link}, func() urlTestResult {
-					testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
+					testCtx, cancel := context.WithTimeout(b.ctx, b.testTimeout)
 					defer cancel()
 					testChan := make(chan urlTestResult, 1)
 					go func() {
