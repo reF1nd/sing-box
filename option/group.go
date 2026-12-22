@@ -14,6 +14,7 @@ type URLTestOutboundOptions struct {
 	Interval                  badoption.Duration     `json:"interval,omitempty"`
 	Tolerance                 uint16                 `json:"tolerance,omitempty"`
 	IdleTimeout               badoption.Duration     `json:"idle_timeout,omitempty"`
+	TestTimeout               badoption.Duration     `json:"test_timeout,omitempty"`
 	InterruptExistConnections bool                   `json:"interrupt_exist_connections,omitempty"`
 	Fallback                  URLTestFallbackOptions `json:"fallback,omitempty"`
 }
