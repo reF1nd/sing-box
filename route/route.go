@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/sniff"
+	"github.com/sagernet/sing-box/common/udpio"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	R "github.com/sagernet/sing-box/route/rule"
@@ -1075,26 +1076,15 @@ func (r *Router) actionSniff(
 			goto finally
 		}
 		for len(inputPacketBuffers)+len(packetBuffers) < maxSniffPacketBuffers {
-			var (
-				sniffBuffer = buf.NewPacket()
-				destination M.Socksaddr
-				done        = make(chan struct{})
-			)
-			go func() {
-				inputPacketConn.SetReadDeadline(deadline)
-				destination, err = inputPacketConn.ReadPacket(sniffBuffer)
-				inputPacketConn.SetReadDeadline(time.Time{})
-				close(done)
-			}()
-			select {
-			case <-done:
-			case <-ctx.Done():
-				inputPacketConn.Close()
-				fatalErr = ctx.Err()
-				return
-			}
+			var sniffBuffer *buf.Buffer
+			var destination M.Socksaddr
+			sniffBuffer, destination, err = udpio.ReadPacketContext(ctx, inputPacketConn, deadline)
 			if err != nil {
-				sniffBuffer.Release()
+				if ctx.Err() != nil {
+					inputPacketConn.Close()
+					fatalErr = ctx.Err()
+					return
+				}
 				if !E.IsTimeout(err) {
 					fatalErr = err
 					return

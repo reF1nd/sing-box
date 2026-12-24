@@ -1,6 +1,7 @@
 [Unit]
 Description=sing-box service
 Documentation=https://sing-box.sagernet.org
+Wants=network-online.target
 After=network.target nss-lookup.target network-online.target
 
 [Service]
@@ -10,6 +11,8 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTR
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 ExecStart=/usr/bin/sing-box -D /var/lib/sing-box -C /etc/sing-box run
 ExecReload=/bin/kill -HUP $MAINPID
+# Reclaim stale eBPF state after exit; cleanup failures must not block shutdown.
+ExecStopPost=-/usr/bin/sing-box tools ebpf reclaim
 Restart=on-failure
 RestartSec=10s
 LimitNOFILE=infinity

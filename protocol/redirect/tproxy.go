@@ -144,6 +144,7 @@ type tproxyPacketWriter struct {
 	destination M.Socksaddr
 	access      sync.Mutex
 	conn        *net.UDPConn
+	connCleanup func()
 	batchWriter N.PacketBatchWriter
 	closed      bool
 }
@@ -151,11 +152,16 @@ type tproxyPacketWriter struct {
 func (w *tproxyPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
 	if destination != w.destination {
-		conn, err := w.listenPacket(destination)
+		conn, cleanup, err := w.listenPacket(destination)
 		if err != nil {
 			return err
 		}
-		defer conn.Close()
+		defer func() {
+			if cleanup != nil {
+				cleanup()
+			}
+			_ = conn.Close()
+		}()
 		return common.Error(conn.WriteToUDPAddrPort(buffer.Bytes(), w.source))
 	}
 	conn, err := w.cachedConn()
@@ -227,11 +233,12 @@ func (w *tproxyPacketWriter) cachedConnLocked() (*net.UDPConn, error) {
 		return nil, net.ErrClosed
 	}
 	if w.conn == nil {
-		conn, err := w.listenPacket(w.destination)
+		conn, cleanup, err := w.listenPacket(w.destination)
 		if err != nil {
 			return nil, err
 		}
 		w.conn = conn
+		w.connCleanup = cleanup
 	}
 	return w.conn, nil
 }
@@ -253,20 +260,25 @@ func (w *tproxyPacketWriter) cachedBatchWriter() (N.PacketBatchWriter, error) {
 	return writer, nil
 }
 
-func (w *tproxyPacketWriter) listenPacket(destination M.Socksaddr) (*net.UDPConn, error) {
+func (w *tproxyPacketWriter) listenPacket(destination M.Socksaddr) (*net.UDPConn, func(), error) {
 	var listenConfig net.ListenConfig
 	listenConfig.Control = control.Append(listenConfig.Control, control.ReuseAddr())
 	listenConfig.Control = control.Append(listenConfig.Control, redir.TProxyWriteBack())
-	packetConn, err := w.listener.ListenPacket(listenConfig, w.ctx, "udp", destination.String())
+	packetConn, cleanup, err := w.listener.ListenPacketWithCleanup(listenConfig, w.ctx, "udp", destination.String())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return packetConn.(*net.UDPConn), nil
+	return packetConn.(*net.UDPConn), cleanup, nil
 }
 
 func (w *tproxyPacketWriter) close() {
 	w.access.Lock()
 	defer w.access.Unlock()
 	w.closed = true
+	if w.connCleanup != nil {
+		w.connCleanup()
+		w.connCleanup = nil
+	}
 	common.Close(common.PtrOrNil(w.conn))
+	w.conn = nil
 }
