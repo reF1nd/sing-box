@@ -173,7 +173,10 @@ func (e *Endpoint) Start() error {
 		}
 		if egressEnabled {
 			egressPoolOptions := e.options.EgressPoolOptions
-			egressPoolOptions.Control = listenerControl
+			egressPoolOptions.Control = udpListener.UDPEgressControl()
+			egressPoolOptions.OnMemberCreated = func(conn *net.UDPConn) (func(), error) {
+				return udpListener.OnUDPSocketCreated(conn)
+			}
 			e.egressPool = tun.NewUDPEgressPool(egressPoolOptions)
 			standardBind.SetEgressProvider(e.egressPool)
 		}

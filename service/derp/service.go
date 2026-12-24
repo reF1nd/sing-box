@@ -229,6 +229,7 @@ func (d *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if err != nil {
 				return err
 			}
+			scope.Add(d.stunListener.Close)
 			go d.loopSTUNPacket(stunConn.(*net.UDPConn))
 		}
 	case adapter.StartStatePostStart:
