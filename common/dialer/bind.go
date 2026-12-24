@@ -38,6 +38,8 @@ func (d *DefaultDialer) Bind(interfaceName string, interfaceIndex int, local net
 	bound := &DefaultDialer{
 		dialer:              d.dialer,
 		udpListener:         d.udpListener,
+		baseControl:         d.baseControl,
+		bindAddressNoPort:   d.bindAddressNoPort,
 		netns:               d.netns,
 		bindInterface:       interfaceName,
 		connectionManager:   d.connectionManager,
@@ -48,13 +50,22 @@ func (d *DefaultDialer) Bind(interfaceName string, interfaceIndex int, local net
 	}
 	if local.Is4() {
 		bound.bind4 = option.BindAddress{Addr: local}
-	} else {
+	} else if local.IsValid() {
 		bound.bind6 = option.BindAddress{Addr: local}
 	}
+	bound.dialer.ControlContext = nil
 	if d.bindInterface == "" {
 		bind := control.BindToInterface(nil, interfaceName, interfaceIndex)
 		bound.dialer.Control = control.Append(d.baseControl, bind)
 		bound.udpListener.Control = control.Append(d.udpListener.Control, bind)
+	} else {
+		bound.dialer.Control = d.baseControl
+	}
+	if d.networkManager != nil && !d.bindAddressNoPort && d.netns == "" {
+		bound.dialer.Control = appendEBPFOutboundPortReservation(d.networkManager, bound.dialer.Control, !bound.bind4.Addr.IsValid(), !bound.bind6.Addr.IsValid())
+	}
+	if d.networkManager != nil {
+		appendEBPFSelfBypassDialer(d.networkManager, &bound.dialer.Dialer)
 	}
 	return bound
 }

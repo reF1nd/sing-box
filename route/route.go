@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/sniff"
+	"github.com/sagernet/sing-box/common/udpio"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	R "github.com/sagernet/sing-box/route/rule"
@@ -1125,34 +1126,45 @@ func (r *Router) actionSniff(
 		}
 		if len(inputPacketBuffers)+len(packetBuffers) < maxSniffPacketBuffers {
 			readDeadline := time.Now().Add(sniffTimeout)
-			err = inputPacketConn.SetReadDeadline(readDeadline)
-			if err != nil {
-				if !errors.Is(err, os.ErrInvalid) {
-					fatalErr = err
-					return
-				}
-				inputPacketConn = deadline.NewPacketConn(bufio.NewNetPacketConn(inputPacketConn))
-				outputPacketConn = inputPacketConn
+			contextReader, isContextReader := inputPacketConn.(udpio.ContextPacketReader)
+			if !isContextReader {
 				err = inputPacketConn.SetReadDeadline(readDeadline)
 				if err != nil {
-					fatalErr = err
-					return
+					if !errors.Is(err, os.ErrInvalid) {
+						fatalErr = err
+						return
+					}
+					inputPacketConn = deadline.NewPacketConn(bufio.NewNetPacketConn(inputPacketConn))
+					outputPacketConn = inputPacketConn
+					err = inputPacketConn.SetReadDeadline(readDeadline)
+					if err != nil {
+						fatalErr = err
+						return
+					}
 				}
+				closeTarget := inputPacketConn
+				defer func() {
+					_ = closeTarget.SetReadDeadline(time.Time{})
+				}()
+				stop := context.AfterFunc(ctx, func() {
+					_ = closeTarget.Close()
+				})
+				defer stop()
 			}
-			closeTarget := inputPacketConn
-			defer func() {
-				_ = closeTarget.SetReadDeadline(time.Time{})
-			}()
-			stop := context.AfterFunc(ctx, func() {
-				_ = closeTarget.Close()
-			})
-			defer stop()
 			for len(inputPacketBuffers)+len(packetBuffers) < maxSniffPacketBuffers {
-				sniffBuffer := buf.NewPacket()
+				var sniffBuffer *buf.Buffer
 				var destination M.Socksaddr
-				destination, err = inputPacketConn.ReadPacket(sniffBuffer)
+				if isContextReader {
+					sniffBuffer, destination, err = contextReader.ReadPacketContext(ctx, readDeadline)
+				} else {
+					sniffBuffer = buf.NewPacket()
+					destination, err = inputPacketConn.ReadPacket(sniffBuffer)
+					if err != nil {
+						sniffBuffer.Release()
+						sniffBuffer = nil
+					}
+				}
 				if err != nil {
-					sniffBuffer.Release()
 					if ctx.Err() != nil {
 						fatalErr = ctx.Err()
 						return

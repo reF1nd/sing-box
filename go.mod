@@ -80,19 +80,23 @@ require (
 	howett.net/plist v1.0.1
 )
 
+require github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
+
 replace (
+	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.8.0.20261231122039-75aefa12ddb2
 	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161451-ae87391b3e47
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20270101065324-a2fbfa7cadea
 	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261231121422-3b2a1d530ca4
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20270101072914-e3e963eba4b2
-	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261231123748-7cf22789e753
-	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261231121611-8165d8c4cfb2
+	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261231123748-890ddf32cfd5
+	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261231121711-c74db4a6abe9
 )
 
 require (
 	filippo.io/bigmod v0.1.0 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	filippo.io/hpke v0.4.0 // indirect
+	github.com/CHIZI-0618/sing-ebpf v0.1.0-beta.8.0.20261227165331-a780119931cb
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
 	github.com/ajg/form v1.5.1 // indirect
 	github.com/anchore/go-lzo v0.1.0 // indirect
@@ -124,8 +128,9 @@ require (
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/kr/fs v0.1.0 // indirect
-	github.com/kr/pretty v0.3.0 // indirect
+	github.com/mdlayher/genetlink v1.4.0
 	github.com/mdlayher/socket v0.7.0 // indirect
+	github.com/mdlayher/wifi v0.9.0
 	github.com/philhofer/fwd v1.2.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.26 // indirect
 	github.com/pion/dtls/v3 v3.1.5 // indirect
