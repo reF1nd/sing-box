@@ -5,13 +5,14 @@ go 1.26.11
 require github.com/sagernet/sing-box v0.0.0
 
 replace (
+	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.8.0.20261229005530-c897f17c110c
 	github.com/sagernet/quic-go => github.com/reF1nd/quic-go v0.66.0-sing-box-mod.1.0.20261228161451-ae87391b3e47
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
 	github.com/sagernet/sing-box => ../
 	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261228161624-90fa54dd5678
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f
-	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261228170309-4cc0ae03dd69
-	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261229005249-7b16f3a52a29
+	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261228170309-e84d47789cf1
+	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261229005249-62138f976aaa
 )
 
 require (
@@ -19,7 +20,7 @@ require (
 	github.com/docker/docker v27.3.1+incompatible
 	github.com/docker/go-connections v0.5.0
 	github.com/gofrs/uuid/v5 v5.5.1
-	github.com/opencontainers/image-spec v1.1.0
+	github.com/opencontainers/image-spec v1.1.1
 	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261224143104-80da2e178c54
 	github.com/sagernet/sing v0.9.7-0.20261228055619-d56611d3a94d
 	github.com/sagernet/sing-ikev2 v0.0.0-20261228091829-f5e460948da9
@@ -37,10 +38,13 @@ require (
 	golang.org/x/net v0.63.0
 )
 
+require github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
+
 require (
 	filippo.io/bigmod v0.1.0 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/Azure/go-ansiterm v0.0.0-20210617225240-d185dfc1b5a1 // indirect
+	github.com/CHIZI-0618/sing-ebpf v0.1.0-beta.8.0.20261227165331-a780119931cb // indirect
 	github.com/Microsoft/go-winio v0.6.1 // indirect
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
 	github.com/ajg/form v1.5.1 // indirect
@@ -93,8 +97,10 @@ require (
 	github.com/libdns/cloudflare v0.2.2 // indirect
 	github.com/libdns/libdns v1.1.1 // indirect
 	github.com/logrusorgru/aurora v2.0.3+incompatible // indirect
+	github.com/mdlayher/genetlink v1.4.0 // indirect
 	github.com/mdlayher/netlink v1.11.2 // indirect
 	github.com/mdlayher/socket v0.7.0 // indirect
+	github.com/mdlayher/wifi v0.9.0 // indirect
 	github.com/metacubex/utls v1.9.0-alpha.1 // indirect
 	github.com/mholt/acmez/v3 v3.1.6 // indirect
 	github.com/miekg/dns v1.1.72 // indirect

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/udpio"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing/common"
@@ -171,11 +172,9 @@ func NewDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn N.PacketConn, readWaiter N.PacketReadWaiter, readCounters []N.CountFunc, cached []*N.PacketBuffer, metadata adapter.InboundContext) error {
 	frontHeadroom := N.CalculateFrontHeadroom(conn)
 	rearHeadroom := N.CalculateRearHeadroom(conn)
-	fastClose, cancel := context.WithCancelCause(ctx)
-	timeout := canceler.New(fastClose, cancel, C.DNSTimeout)
 	var writeAccess sync.Mutex
-	var group task.Group
-	group.Append0(func(_ context.Context) error {
+	return udpio.RunPacketSession(ctx, conn, readWaiter, C.DNSTimeout, func(session *udpio.PacketSession) error {
+		defer func() { N.ReleaseMultiPacketBuffer(cached) }()
 		for {
 			var (
 				message     mDNS.Msg
@@ -194,13 +193,13 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 				destination = packet.Destination
 				N.PutPacketBuffer(packet)
 				if err != nil {
-					cancel(err)
+					session.Cancel(err)
 					return err
 				}
 			} else {
-				buffer, destination, err = readWaiter.WaitReadPacket()
+				buffer, destination, err = session.WaitReadPacket()
 				if err != nil {
-					cancel(err)
+					session.Cancel(err)
 					return err
 				}
 				for _, counter := range readCounters {
@@ -209,34 +208,30 @@ func newDNSPacketConnection(ctx context.Context, router adapter.DNSRouter, conn 
 				err = message.Unpack(buffer.Bytes())
 				buffer.Release()
 				if err != nil {
-					cancel(err)
+					session.Cancel(err)
 					return err
 				}
-				timeout.Update()
+				session.Update()
 			}
 			metadataInQuery := metadata
 			router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
 				if err != nil {
-					cancel(err)
+					session.Cancel(err)
 					return
 				}
-				timeout.Update()
+				session.Update()
 				responseBuffer, truncateErr := dns.TruncateDNSMessage(&message, response, frontHeadroom, rearHeadroom)
 				if truncateErr != nil {
-					cancel(truncateErr)
+					session.Cancel(truncateErr)
 					return
 				}
 				writeAccess.Lock()
 				writeErr := conn.WritePacket(responseBuffer, destination)
 				writeAccess.Unlock()
 				if writeErr != nil {
-					cancel(writeErr)
+					session.Cancel(writeErr)
 				}
 			})
 		}
 	})
-	group.Cleanup(func() {
-		conn.Close()
-	})
-	return group.Run(fastClose)
 }
