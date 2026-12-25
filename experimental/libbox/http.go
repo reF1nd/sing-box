@@ -17,6 +17,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/certificate"
@@ -71,16 +72,21 @@ var (
 )
 
 type httpClient struct {
-	tls        tls.Config
-	client     http.Client
-	transport  http.Transport
-	storeScope *adapter.Scope
-	tunneled   bool
+	tls                   tls.Config
+	client                http.Client
+	transport             http.Transport
+	storeScope            *adapter.Scope
+	tunneled              bool
+	dialTimeout           time.Duration
+	socksHandshakeTimeout time.Duration
 }
 
 func NewHTTPClient() HTTPClient {
 	client := new(httpClient)
+	client.dialTimeout = C.TCPConnectTimeout
+	client.socksHandshakeTimeout = C.TCPTimeout
 	client.client.Transport = &client.transport
+	client.transport.DialContext = client.dialDirect
 	client.transport.ForceAttemptHTTP2 = true
 	client.transport.TLSHandshakeTimeout = C.TCPTimeout
 	client.transport.TLSClientConfig = &client.tls
@@ -136,25 +142,76 @@ func (c *httpClient) PinnedSHA256(sumHex string) {
 	}
 }
 
+func (c *httpClient) dialDirect(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := net.Dialer{
+		Timeout: c.dialTimeout,
+	}
+	return dialer.DialContext(ctx, network, addr)
+}
+
+func handshakeSocks5(ctx context.Context, conn net.Conn, addr string, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var (
+		deadline       time.Time
+		useCtxDeadline bool
+	)
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok && (deadline.IsZero() || ctxDeadline.Before(deadline)) {
+		deadline = ctxDeadline
+		useCtxDeadline = true
+	}
+	if !deadline.IsZero() {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	_, err := socks.ClientHandshake5(conn, socks5.CommandConnect, M.ParseSocksaddr(addr), "", "")
+	if !stop() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if useCtxDeadline && errors.Is(err, os.ErrDeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	return conn.SetDeadline(time.Time{})
+}
+
 func (c *httpClient) TrySocks5(port int32) {
 	if c.tunneled {
 		return
 	}
-	dialer := new(net.Dialer)
+	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
 	c.transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		for {
-			socksConn, err := dialer.DialContext(ctx, "tcp", "127.0.0.1:"+strconv.Itoa(int(port)))
-			if err != nil {
-				break
+		socksConn, err := c.dialDirect(ctx, "tcp", proxyAddr)
+		if err == nil {
+			err = handshakeSocks5(ctx, socksConn, addr, c.socksHandshakeTimeout)
+			if err == nil {
+				return socksConn, nil
 			}
-			_, err = socks.ClientHandshake5(socksConn, socks5.CommandConnect, M.ParseSocksaddr(addr), "", "")
-			if err != nil {
-				break
+			_ = socksConn.Close()
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
 			}
-			//nolint:staticcheck
-			return socksConn, err
 		}
-		return dialer.DialContext(ctx, network, addr)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return c.dialDirect(ctx, network, addr)
 	}
 }
 
