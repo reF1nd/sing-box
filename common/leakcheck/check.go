@@ -2,9 +2,11 @@ package leakcheck
 
 import (
 	"bytes"
+	"context"
 	"iter"
 	"math"
 	"runtime"
+	"runtime/pprof"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -16,7 +18,22 @@ const (
 	ReasonStop         = "stop"
 	ReasonStartError   = "start_error"
 	ReasonCloseTimeout = "close_timeout"
+
+	nonServiceLabelKey   = "sing_box.leakcheck"
+	nonServiceLabelValue = "non_service"
 )
+
+var nonServiceLabels = pprof.Labels(nonServiceLabelKey, nonServiceLabelValue)
+
+func DoNonService(ctx context.Context, fn func(context.Context)) {
+	pprof.Do(ctx, nonServiceLabels, fn)
+}
+
+func WithoutNonService(restoreCtx context.Context, fn func()) {
+	defer pprof.SetGoroutineLabels(restoreCtx)
+	pprof.SetGoroutineLabels(context.Background())
+	fn()
+}
 
 var currentSession atomic.Uint64
 
@@ -164,6 +181,9 @@ func stacks(dump []byte) iter.Seq2[uint64, []byte] {
 }
 
 func ignore(stack []byte) bool {
+	if hasHeaderLabel(stack, nonServiceLabelKey, nonServiceLabelValue) {
+		return true
+	}
 	_, creator, _ := bytes.Cut(stack, []byte("\ncreated by "))
 	return bytes.HasPrefix(creator, []byte("google.golang.org/grpc")) ||
 		bytes.HasPrefix(creator, []byte("github.com/tailscale/go-winio.")) ||
@@ -175,4 +195,81 @@ func ignore(stack []byte) bool {
 		bytes.Contains(stack, []byte("\nruntime.ensureSigM(")) ||
 		bytes.Contains(stack, []byte("\nruntime/trace.")) ||
 		bytes.Contains(stack, []byte("\nruntime.goexit(")) && bytes.Contains(stack, []byte("[syscall"))
+}
+
+func extractHeaderLabels(stack []byte) ([]byte, bool) {
+	header, _, _ := bytes.Cut(stack, []byte("\n"))
+	// Go 1.27+: "goroutine 1 [select] {k: v}:"
+	if rest, ok := bytes.CutSuffix(header, []byte("}:")); ok {
+		if _, labelBody, found := bytes.Cut(rest, []byte("] {")); found {
+			return labelBody, true
+		}
+	}
+	// Go 1.26: "goroutine 1 [select labels:{\"k\": \"v\"}]:"
+	if rest, ok := bytes.CutSuffix(header, []byte("}]:")); ok {
+		if _, labelBody, found := bytes.Cut(rest, []byte(" labels:{")); found {
+			return labelBody, true
+		}
+	}
+	return nil, false
+}
+
+func hasHeaderLabel(stack []byte, targetKey, targetValue string) bool {
+	labelBody, ok := extractHeaderLabels(stack)
+	if !ok {
+		return false
+	}
+	for len(labelBody) > 0 {
+		key, rest, ok := parseHeaderLabelToken(labelBody)
+		if !ok {
+			return false
+		}
+		rest, ok = bytes.CutPrefix(rest, []byte(": "))
+		if !ok {
+			return false
+		}
+		value, rest, ok := parseHeaderLabelToken(rest)
+		if !ok {
+			return false
+		}
+		if len(rest) == 0 {
+			return key == targetKey && value == targetValue
+		}
+		next, ok := bytes.CutPrefix(rest, []byte(", "))
+		if !ok {
+			return false
+		}
+		if key == targetKey && value == targetValue {
+			return true
+		}
+		labelBody = next
+	}
+	return false
+}
+
+func parseHeaderLabelToken(input []byte) (string, []byte, bool) {
+	if len(input) == 0 {
+		return "", input, true
+	}
+	if input[0] == '"' {
+		for i := 1; i < len(input); i++ {
+			if input[i] == '\\' {
+				i++
+				continue
+			}
+			if input[i] == '"' {
+				token, err := strconv.Unquote(string(input[:i+1]))
+				if err != nil {
+					return "", nil, false
+				}
+				return token, input[i+1:], true
+			}
+		}
+		return "", nil, false
+	}
+	i := 0
+	for i < len(input) && input[i] != ':' && input[i] != ',' {
+		i++
+	}
+	return string(input[:i]), input[i:], true
 }

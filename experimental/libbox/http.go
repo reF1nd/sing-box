@@ -21,6 +21,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/certificate"
+	"github.com/sagernet/sing-box/common/leakcheck"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -279,11 +280,28 @@ func (r *httpRequest) SetContentString(content string) {
 }
 
 func (r *httpRequest) Execute() (HTTPResponse, error) {
+	if r.tunneled {
+		return r.execute()
+	}
+	var (
+		response HTTPResponse
+		err      error
+	)
+	leakcheck.DoNonService(context.Background(), func(context.Context) {
+		response, err = r.execute()
+	})
+	return response, err
+}
+
+func (r *httpRequest) execute() (HTTPResponse, error) {
 	response, err := r.client.Do(&r.request)
 	if err != nil {
 		return nil, err
 	}
-	httpResp := &httpResponse{Response: response}
+	httpResp := &httpResponse{
+		Response:   response,
+		standalone: !r.tunneled,
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, errors.New(httpResp.errorString())
 	}
@@ -292,6 +310,7 @@ func (r *httpRequest) Execute() (HTTPResponse, error) {
 
 type httpResponse struct {
 	*http.Response
+	standalone bool
 
 	getContentOnce sync.Once
 	content        []byte
@@ -299,7 +318,7 @@ type httpResponse struct {
 }
 
 func (h *httpResponse) errorString() string {
-	content, err := h.GetContent()
+	content, err := h.getContent()
 	if err != nil {
 		return fmt.Sprint("HTTP ", h.Status)
 	}
@@ -307,6 +326,20 @@ func (h *httpResponse) errorString() string {
 }
 
 func (h *httpResponse) GetContent() (string, error) {
+	if !h.standalone {
+		return h.getContent()
+	}
+	var (
+		content string
+		err     error
+	)
+	leakcheck.DoNonService(context.Background(), func(context.Context) {
+		content, err = h.getContent()
+	})
+	return content, err
+}
+
+func (h *httpResponse) getContent() (string, error) {
 	h.getContentOnce.Do(func() {
 		defer h.Body.Close()
 		h.content, h.contentError = io.ReadAll(h.Body)
@@ -318,6 +351,17 @@ func (h *httpResponse) GetContent() (string, error) {
 }
 
 func (h *httpResponse) WriteTo(path string) error {
+	if !h.standalone {
+		return h.writeTo(path)
+	}
+	var err error
+	leakcheck.DoNonService(context.Background(), func(context.Context) {
+		err = h.writeTo(path)
+	})
+	return err
+}
+
+func (h *httpResponse) writeTo(path string) error {
 	defer h.Body.Close()
 	file, err := os.Create(path)
 	if err != nil {
@@ -328,6 +372,17 @@ func (h *httpResponse) WriteTo(path string) error {
 }
 
 func (h *httpResponse) WriteToWithProgress(path string, handler HTTPResponseWriteToProgressHandler) error {
+	if !h.standalone {
+		return h.writeToWithProgress(path, handler, nil)
+	}
+	var err error
+	leakcheck.DoNonService(context.Background(), func(ctx context.Context) {
+		err = h.writeToWithProgress(path, handler, ctx)
+	})
+	return err
+}
+
+func (h *httpResponse) writeToWithProgress(path string, handler HTTPResponseWriteToProgressHandler, nonServiceCtx context.Context) error {
 	defer h.Body.Close()
 	file, err := os.Create(path)
 	if err != nil {
@@ -335,22 +390,30 @@ func (h *httpResponse) WriteToWithProgress(path string, handler HTTPResponseWrit
 	}
 	defer file.Close()
 	return common.Error(bufio.Copy(&progressWriter{
-		writer:  file,
-		handler: handler,
-		total:   h.ContentLength,
+		writer:        file,
+		handler:       handler,
+		total:         h.ContentLength,
+		nonServiceCtx: nonServiceCtx,
 	}, h.Body))
 }
 
 type progressWriter struct {
-	writer  io.Writer
-	handler HTTPResponseWriteToProgressHandler
-	total   int64
-	written int64
+	writer        io.Writer
+	handler       HTTPResponseWriteToProgressHandler
+	total         int64
+	written       int64
+	nonServiceCtx context.Context
 }
 
 func (w *progressWriter) Write(p []byte) (int, error) {
 	n, err := w.writer.Write(p)
 	w.written += int64(n)
-	w.handler.Update(w.written, w.total)
+	if w.nonServiceCtx != nil {
+		leakcheck.WithoutNonService(w.nonServiceCtx, func() {
+			w.handler.Update(w.written, w.total)
+		})
+	} else {
+		w.handler.Update(w.written, w.total)
+	}
 	return n, err
 }
