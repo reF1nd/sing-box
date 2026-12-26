@@ -221,8 +221,8 @@ github.com/reF1nd/sing-quic v0.7.2-0.20261223121504-07b6e41b67c2 h1:WSSEZ9xM7iPo
 github.com/reF1nd/sing-quic v0.7.2-0.20261223121504-07b6e41b67c2/go.mod h1:t/QRyE2aas5CaJtwUv7sSsJ5q/+zu3opbPJR1Y+WTFw=
 github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f h1:JlmaruCKudVpt5OuTFOpmMra/9W9Pyq/cKj+tyqNrnU=
 github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f/go.mod h1:SF2JfXMK6npXwF9pFLdszBd5aqMJG0FfS4/kJs11kFY=
-github.com/reF1nd/sing-tun v0.9.7-0.20261223143127-0413944865b8 h1:7NYTuWN+zqv3HRzHSCtBOYTBNmPuRlssayTWqo9khzY=
-github.com/reF1nd/sing-tun v0.9.7-0.20261223143127-0413944865b8/go.mod h1:QjTvjGYEgjGWNvv+x0xidK2FiWNXuVaVTM7tofj36p8=
+github.com/reF1nd/sing-tun v0.9.7-0.20261226052615-6aa30750120b h1:Ax4e+mfQ79ZKMYpPu6QXEKh97knl1onMhlDHSQdjXD8=
+github.com/reF1nd/sing-tun v0.9.7-0.20261226052615-6aa30750120b/go.mod h1:QjTvjGYEgjGWNvv+x0xidK2FiWNXuVaVTM7tofj36p8=
 github.com/reF1nd/sing-wireguard v0.0.0-20261223145459-4d4ecad70b87 h1:USPqyE8/uDLuko6aYGCfcws1fwpkilPUrpyyUheKosU=
 github.com/reF1nd/sing-wireguard v0.0.0-20261223145459-4d4ecad70b87/go.mod h1:g/z+MvPyBRuM0mWYz5groVg/Ppup9RKtqVQel3eeDwE=
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=

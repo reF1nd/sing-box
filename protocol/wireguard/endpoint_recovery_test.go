@@ -728,3 +728,86 @@ func TestWireGuardPendingWakeStartedWhileNetworkPaused(t *testing.T) {
 		t.Fatal("first packet sent during initial NetworkWake after paused startup was dropped")
 	}
 }
+
+type nopTestEndpoint struct{}
+
+func (nopTestEndpoint) Send(packets []*buf.Buffer) error        { buf.ReleaseMulti(packets); return nil }
+func (nopTestEndpoint) SendInitiation(packet *buf.Buffer) error { packet.Release(); return nil }
+func (nopTestEndpoint) Authenticated(wireguard.Source)          {}
+
+func TestWireGuardPendingWakeInterleavedPeers(t *testing.T) {
+	privB64, _, priv, _ := mustGenWGKeyPair(t)
+	_, pubA, _, pubABytes := mustGenWGKeyPair(t)
+	_, pubB, _, pubBBytes := mustGenWGKeyPair(t)
+
+	ctx := service.ContextWith[adapter.NetworkManager](t.Context(), recoveryTestNetworkManager{})
+	raw, err := NewEndpoint(ctx, nil, log.NewNOPFactory().Logger(), "wg-wake-mix", option.WireGuardEndpointOptions{
+		Address:    []netip.Prefix{netip.MustParsePrefix("10.77.0.1/24")},
+		PrivateKey: privB64,
+		Peers: []option.WireGuardPeer{
+			{Tag: "a", Address: "127.0.0.1", Port: 51820, PublicKey: pubA, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.77.0.2/32")}},
+			{Tag: "b", Address: "127.0.0.1", Port: 51821, PublicKey: pubB, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.77.0.3/32")}},
+		},
+	})
+	require.NoError(t, err)
+	ep := raw.(*Endpoint)
+
+	dev, err := wireguard.NewDevice(wireguard.Options[struct{}]{
+		Logger:     ep.logger,
+		PrivateKey: priv,
+		MTU:        1408,
+		WriteInbound: func(_ *wireguard.Peer[struct{}], packets []*buf.Buffer) error {
+			buf.ReleaseMulti(packets)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dev.Close() })
+	ep.wgDevice = dev
+	ep.device = noopTestDevice{}
+	require.NoError(t, dev.SetPeers([]wireguard.PeerOptions{
+		{PublicKey: pubABytes, Endpoint: nopTestEndpoint{}, AllowedIPs: ep.peers[0].options.AllowedIPs},
+		{PublicKey: pubBBytes, Endpoint: nopTestEndpoint{}, AllowedIPs: ep.peers[1].options.AllowedIPs},
+	}, func(i int, p *wireguard.Peer[struct{}]) {
+		ep.peers[i].peer = p
+	}))
+
+	t.Cleanup(func() {
+		_ = ep.onDemandCtrl.Close()
+		_ = ep.close()
+	})
+	wrapBuf := func(raw []byte) *buf.Buffer {
+		b := buf.NewSize(len(raw))
+		_, _ = b.Write(raw)
+		return b
+	}
+	udpPayload := func(srcPort, dstPort uint16, data []byte) []byte {
+		u := make([]byte, 8+len(data))
+		binary.BigEndian.PutUint16(u[0:2], srcPort)
+		binary.BigEndian.PutUint16(u[2:4], dstPort)
+		binary.BigEndian.PutUint16(u[4:6], uint16(len(u)))
+		copy(u[8:], data)
+		return u
+	}
+
+	// Hold wakeInFlight to keep queued packets deterministically staged until markLinkRunningLocked.
+	ep.wakeInFlight.Store(true)
+	ep.wakeNeeded.Store(true)
+	pMain := wrapBuf(buildTestIPv4Packet(17, [4]byte{10, 77, 0, 1}, [4]byte{10, 77, 0, 2}, udpPayload(1000, 53, []byte("m"))))
+	pPeerA := wrapBuf(buildTestIPv4Packet(17, [4]byte{10, 77, 0, 1}, [4]byte{1, 1, 1, 1}, udpPayload(1001, 53, []byte("a"))))
+	pMain2 := wrapBuf(buildTestIPv4Packet(17, [4]byte{10, 77, 0, 1}, [4]byte{10, 77, 0, 3}, udpPayload(1002, 53, []byte("m2"))))
+	pPeerB := wrapBuf(buildTestIPv4Packet(17, [4]byte{10, 77, 0, 1}, [4]byte{8, 8, 8, 8}, udpPayload(1003, 53, []byte("b"))))
+
+	require.True(t, ep.enqueuePendingWakeBuffers([]*buf.Buffer{pMain}))
+	require.True(t, ep.enqueuePendingWakeBuffersForPeer(ep.peers[0].peer, []*buf.Buffer{pPeerA}))
+	require.True(t, ep.enqueuePendingWakeBuffers([]*buf.Buffer{pMain2}))
+	require.True(t, ep.enqueuePendingWakeBuffersForPeer(ep.peers[1].peer, []*buf.Buffer{pPeerB}))
+
+	pending := ep.markLinkRunningLocked()
+	require.Len(t, pending, 4)
+	require.Nil(t, pending[0].peer)
+	require.Same(t, ep.peers[0].peer, pending[1].peer)
+	require.Nil(t, pending[2].peer)
+	require.Same(t, ep.peers[1].peer, pending[3].peer)
+	ep.flushPendingWake(pending)
+}

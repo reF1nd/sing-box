@@ -89,7 +89,7 @@ replace (
 	github.com/sagernet/sing-anytls => github.com/reF1nd/sing-anytls v0.0.0-20261203092544-35fb4d9a68e8
 	github.com/sagernet/sing-quic => github.com/reF1nd/sing-quic v0.7.2-0.20261223121504-07b6e41b67c2
 	github.com/sagernet/sing-snell => github.com/reF1nd/sing-snell v0.0.0-20261223124439-0afa445bf03f
-	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261223143127-0413944865b8
+	github.com/sagernet/sing-tun => github.com/reF1nd/sing-tun v0.9.7-0.20261226052615-6aa30750120b
 	github.com/sagernet/sing-wireguard => github.com/reF1nd/sing-wireguard v0.0.0-20261223145459-4d4ecad70b87
 )
 

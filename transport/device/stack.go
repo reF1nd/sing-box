@@ -175,6 +175,13 @@ func (d *stackDevice) PortMTU() uint32 {
 	return d.options.MTU
 }
 
+func (d *stackDevice) AttachReturn(returnPath tun.Return) error {
+	if d.options.OutboundOnly {
+		return E.New("return path is not supported on outbound-only device")
+	}
+	return d.baseDevice.AttachReturn(returnPath)
+}
+
 func (d *stackDevice) UpstreamPort() any {
 	return d.stack
 }
