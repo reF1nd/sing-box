@@ -59,6 +59,7 @@ type Options struct {
 	RouteByDestination   func(destination netip.Addr) *tun.OutboundQueue
 	StackFlow            func(network uint8, source netip.AddrPort, destination netip.AddrPort) bool
 	InterfaceRoute       bool
+	OutboundOnly         bool
 	Configuration        Configuration
 }
 
@@ -70,6 +71,9 @@ type Configuration struct {
 }
 
 func New(options Options) (Device, error) {
+	if options.System && options.OutboundOnly {
+		return nil, E.New("outbound-only mode is not supported with system interface")
+	}
 	if !options.System {
 		return newStackDevice(options)
 	}
@@ -91,6 +95,7 @@ func newStack(options Options, memoryTun *tun.MemoryTun) (*tun.Go, error) {
 		Logger:               options.Logger,
 		InterfaceFinder:      options.InterfaceFinder,
 		MemoryPressure:       options.MemoryPressure,
+		OutboundOnly:         options.OutboundOnly,
 	})
 }
 
