@@ -44,7 +44,8 @@ type WireGuardPeer struct {
 	Reserved                    []uint8                      `json:"reserved,omitempty"`
 }
 
-// badjson removes empty arrays, but an explicit allowed_ips must never enable peer selection.
+// badjson removes empty arrays. Preserve the distinction between
+// omitted peer fields and explicitly empty values.
 func (o *WireGuardEndpointOptions) checkPeerFields(ctx context.Context, content []byte) error {
 	var fields struct {
 		Peers []struct {
