@@ -340,3 +340,32 @@ proxies:
 	require.True(t, ok)
 	require.True(t, anyTLSOptions.DisableReuse)
 }
+
+func TestParseClashAnyTLSClientMetadata(t *testing.T) {
+	outbounds, endpoints, err := ParseClashSubscription(context.Background(), `
+proxies:
+  - name: anytls-with-metadata
+    type: anytls
+    server: 127.0.0.1
+    port: 443
+    password: password
+    client-metadata: mihomo
+  - name: anytls-without-metadata
+    type: anytls
+    server: 127.0.0.1
+    port: 443
+    password: password
+`)
+	require.NoError(t, err)
+	require.Empty(t, endpoints)
+	require.Len(t, outbounds, 2)
+
+	withMetadata, ok := outbounds[0].Options.(*option.AnyTLSOutboundOptions)
+	require.True(t, ok)
+	require.NotNil(t, withMetadata.ClientMetadata)
+	require.Equal(t, "mihomo", *withMetadata.ClientMetadata)
+
+	withoutMetadata, ok := outbounds[1].Options.(*option.AnyTLSOutboundOptions)
+	require.True(t, ok)
+	require.Nil(t, withoutMetadata.ClientMetadata)
+}

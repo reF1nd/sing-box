@@ -611,12 +611,13 @@ type AnyTLSOption struct {
 	DialerOptions            `yaml:",inline"`
 	ServerOptions            `yaml:",inline"`
 	TLSOptions               `yaml:",inline"`
-	Password                 string `yaml:"password"`
-	UDP                      bool   `yaml:"udp,omitempty"`
-	IdleSessionCheckInterval int    `yaml:"idle-session-check-interval,omitempty"`
-	IdleSessionTimeout       int    `yaml:"idle-session-timeout,omitempty"`
-	MinIdleSession           int    `yaml:"min-idle-session,omitempty"`
-	DisableReuse             bool   `yaml:"disable-reuse,omitempty"`
+	Password                 string  `yaml:"password"`
+	UDP                      bool    `yaml:"udp,omitempty"`
+	IdleSessionCheckInterval int     `yaml:"idle-session-check-interval,omitempty"`
+	IdleSessionTimeout       int     `yaml:"idle-session-timeout,omitempty"`
+	MinIdleSession           int     `yaml:"min-idle-session,omitempty"`
+	ClientMetadata           *string `yaml:"client-metadata,omitempty"`
+	DisableReuse             bool    `yaml:"disable-reuse,omitempty"`
 }
 
 func (a *AnyTLSOption) Build() any {
@@ -629,6 +630,7 @@ func (a *AnyTLSOption) Build() any {
 		IdleSessionCheckInterval:    badoption.Duration(a.IdleSessionCheckInterval),
 		IdleSessionTimeout:          badoption.Duration(a.IdleSessionTimeout),
 		MinIdleSession:              a.MinIdleSession,
+		ClientMetadata:              a.ClientMetadata,
 		DisableReuse:                a.DisableReuse,
 	}
 }
