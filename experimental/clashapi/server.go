@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,8 +33,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
-	"github.com/sagernet/ws"
-	"github.com/sagernet/ws/wsutil"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
@@ -460,7 +457,6 @@ func getLogs(logFactory log.ObservableFactory) func(w http.ResponseWriter, r *ht
 		var (
 			stream     *wsStream
 			httpStream *httpStreamWriter
-			controls   chan wsutil.Message
 			ctx        = r.Context()
 		)
 		if r.Header.Get("Upgrade") == "websocket" {
@@ -468,21 +464,8 @@ func getLogs(logFactory log.ObservableFactory) func(w http.ResponseWriter, r *ht
 			if err != nil {
 				return
 			}
+			defer stream.Close()
 			ctx = stream.Context()
-			var source io.Reader = stream.conn
-			if stream.rw != nil && stream.rw.Reader != nil {
-				source = stream.rw.Reader
-			}
-			controls = make(chan wsutil.Message)
-			readDone := make(chan struct{})
-			go func() {
-				defer close(readDone)
-				readLogFrames(ctx, source, controls)
-			}()
-			defer func() {
-				stream.Close()
-				<-readDone
-			}()
 		} else {
 			httpStream = newHTTPStreamWriter(w)
 			w.Header().Set("Content-Type", "application/json")
@@ -497,11 +480,6 @@ func getLogs(logFactory log.ObservableFactory) func(w http.ResponseWriter, r *ht
 				return
 			case <-done:
 				return
-			case message, open := <-controls:
-				if !open || stream.handleClientControlMessage(message) != nil {
-					return
-				}
-				continue
 			case logEntry = <-subscription:
 			}
 			if logEntry.Level > level {
@@ -524,39 +502,6 @@ func getLogs(logFactory log.ObservableFactory) func(w http.ResponseWriter, r *ht
 			if err != nil {
 				break
 			}
-		}
-	}
-}
-
-func readLogFrames(ctx context.Context, source io.Reader, controls chan<- wsutil.Message) {
-	defer close(controls)
-	handleControl := func(header ws.Header, reader io.Reader) error {
-		payload := make([]byte, header.Length)
-		_, err := io.ReadFull(reader, payload)
-		if err != nil {
-			return err
-		}
-		select {
-		case controls <- wsutil.Message{OpCode: header.OpCode, Payload: payload}:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	reader := wsutil.NewServerSideReader(source)
-	reader.OnIntermediate = handleControl
-	for {
-		header, err := reader.NextFrame()
-		if err != nil {
-			return
-		}
-		if header.OpCode.IsControl() {
-			err = handleControl(header, reader)
-		} else {
-			err = reader.Discard()
-		}
-		if err != nil {
-			return
 		}
 	}
 }

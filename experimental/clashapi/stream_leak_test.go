@@ -189,7 +189,8 @@ func TestClashStreamServiceLeakCheck(t *testing.T) {
 				dump := leakcheck.Dump(4 << 20)
 				return bytes.Contains(dump, []byte("getConnections")) &&
 					bytes.Contains(dump, []byte("getLogs")) &&
-					bytes.Contains(dump, []byte("WriteServerText"))
+					bytes.Contains(dump, []byte("ws.WriteFrame")) &&
+					bytes.Contains(dump, []byte("(*wsStream).readLoop"))
 			}, 5*time.Second, 20*time.Millisecond)
 
 			close(stopEmit)
@@ -213,6 +214,7 @@ func TestClashStreamServiceLeakCheck(t *testing.T) {
 		require.NotNil(t, dumpAfter)
 		require.NotContains(t, string(dumpAfter), "getConnections")
 		require.NotContains(t, string(dumpAfter), "getLogs")
+		require.NotContains(t, string(dumpAfter), "(*wsStream).readLoop")
 
 		check.Finish(leakcheck.ReasonStop)
 		select {
