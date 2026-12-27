@@ -58,6 +58,14 @@ type ServerEndpoint struct {
 	localAddressSnapshot adapter.EndpointLocalAddresses
 	started              atomic.Bool
 	innerDNSQueryOptions adapter.DNSQueryOptions
+	shutdownCtx          atomic.Pointer[context.Context]
+}
+
+func (s *ServerEndpoint) shutdownContext() context.Context {
+	if ptr := s.shutdownCtx.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEServerEndpointOptions) (adapter.Endpoint, error) {
@@ -216,6 +224,9 @@ func (s *ServerEndpoint) resolve(ctx context.Context, domain string) ([]netip.Ad
 func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
+		scopeCtx := scope.Context()
+		s.shutdownCtx.Store(&scopeCtx)
+		s.httpServer.SetShutdownContext(scopeCtx)
 		s.deviceOptions.MemoryPressure = oomkiller.MemoryPressure(s.ctx)
 		tunnelDevice, err := device.New(*s.deviceOptions)
 		if err != nil {
@@ -263,15 +274,35 @@ type serverConnectionHandler ServerEndpoint
 
 func (h *serverConnectionHandler) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	if h.tlsConfig != nil {
-		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
+		handshakeCtx, cancelHandshake := withServerShutdownContext(ctx, (*ServerEndpoint)(h).shutdownContext())
+		tlsConn, err := tls.ServerHandshake(handshakeCtx, conn, h.tlsConfig)
+		cancelHandshake()
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
-			h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source, ": TLS handshake"))
+			if E.IsClosedOrCanceled(err) {
+				h.logger.DebugContext(ctx, "connection closed: ", err)
+			} else {
+				h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source, ": TLS handshake"))
+			}
 			return
 		}
 		conn = tlsConn
 	}
 	h.httpServer.ServeConnection(ctx, conn, http.NewReader(conn), nil, metadata.Source, onClose)
+}
+
+func withServerShutdownContext(ctx context.Context, shutdownCtx context.Context) (context.Context, context.CancelFunc) {
+	if shutdownCtx == nil || shutdownCtx == ctx {
+		return ctx, func() {}
+	}
+	merged, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(shutdownCtx, func() {
+		cancel(context.Cause(shutdownCtx))
+	})
+	return merged, func() {
+		stop()
+		cancel(nil)
+	}
 }
 
 func (s *ServerEndpoint) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {

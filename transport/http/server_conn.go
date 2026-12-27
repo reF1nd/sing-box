@@ -28,6 +28,7 @@ type serverConn struct {
 	server   *Server
 	ctx      context.Context
 	conn     net.Conn
+	guard    *connGuard
 	reader   *Reader
 	handler  Handler
 	source   M.Socksaddr
@@ -46,19 +47,25 @@ func (c *serverConn) serve() {
 			return
 		case requestClose:
 			c.closeUpstream()
-			c.server.finishConnection(c.ctx, c.conn, c.source, c.onClose, err)
+			c.server.finishConnection(c.ctx, c.guard, c.source, c.onClose, err)
 			return
 		}
 	}
 }
 
 func (c *serverConn) serveRequest() (requestResult, error) {
+	if err := c.guard.checkCanceled(); err != nil {
+		return requestClose, err
+	}
 	c.conn.SetReadDeadline(time.Now().Add(idleTimeout))
 	c.reader.setLimit(maxHeaderBytes)
 	request, err := badhttp.ReadRequest(c.reader.Reader)
 	c.reader.setLimit(-1)
 	c.conn.SetReadDeadline(time.Time{})
 	if err != nil {
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 		switch {
 		case errors.Is(err, io.EOF), E.IsTimeout(err), E.IsClosed(err):
 			return requestClose, err
@@ -105,7 +112,13 @@ func (c *serverConn) serveConnect(ctx context.Context, request *http.Request, so
 	}
 	_, err := c.conn.Write([]byte(F.ToString("HTTP/", request.ProtoMajor, ".", request.ProtoMinor, " 200 Connection established\r\n\r\n")))
 	if err != nil {
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 		return requestClose, E.Cause(err, "write response")
+	}
+	if err = c.guard.handoff(); err != nil {
+		return requestClose, err
 	}
 	c.handler.NewConnectionEx(ctx, c.reader.cachedConn(c.conn), source, destination, c.onClose)
 	return requestHandedOff, nil
@@ -114,9 +127,15 @@ func (c *serverConn) serveConnect(ctx context.Context, request *http.Request, so
 func (c *serverConn) reject(request *http.Request, keepAlive bool, statusCode int, header http.Header, cause error) (requestResult, error) {
 	if keepAlive && request.Body != nil && request.Body != http.NoBody {
 		keepAlive = c.discardBody(request.Body)
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 	}
 	err := writeReject(c.conn, request, statusCode, header, keepAlive)
 	if err != nil {
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 		return requestClose, E.Errors(cause, err)
 	}
 	if keepAlive {
@@ -128,6 +147,9 @@ func (c *serverConn) reject(request *http.Request, keepAlive bool, statusCode in
 func (c *serverConn) rejectAndClose(request *http.Request, statusCode int, cause error) (requestResult, error) {
 	err := writeReject(c.conn, request, statusCode, nil, false)
 	if err != nil {
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 		return requestClose, E.Errors(cause, err)
 	}
 	return requestClose, cause

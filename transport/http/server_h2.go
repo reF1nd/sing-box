@@ -49,14 +49,16 @@ func (c *statedConn) ConnectionState() tls.ConnectionState {
 	return c.stater.ConnectionState()
 }
 
-func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
-	serveConn := reader.cachedConn(conn)
+func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, guard *connGuard, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
+	serveConn := reader.cachedConn(guard.onceConn())
 	stater, isStater := conn.(connectionStater)
-	if isStater && serveConn != conn {
+	if isStater {
 		serveConn = &statedConn{Conn: serveConn, stater: stater}
 	}
+	h2Ctx, cancelH2 := withShutdownContext(ctx, s.shutdownContext())
+	defer cancelH2()
 	s.http2Server.ServeConn(serveConn, &http2.ServeConnOpts{
-		Context: ctx,
+		Context: h2Ctx,
 		BaseConfig: &http.Server{
 			MaxHeaderBytes: maxHeaderBytes,
 		},
@@ -66,6 +68,7 @@ func (s *Server) serveHTTP2(ctx context.Context, conn net.Conn, reader *Reader, 
 			source:  source,
 		},
 	})
+	guard.close()
 	if onClose != nil {
 		onClose(nil)
 	}
@@ -144,11 +147,19 @@ func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWrit
 		HTTP2Conn:  v2rayhttp.NewHTTPConn(request.Body, writer),
 		Controller: http.NewResponseController(writer),
 	})
+	stop := context.AfterFunc(request.Context(), func() {
+		_ = conn.Close()
+	})
+	defer stop()
 	done := make(chan struct{})
 	h.handler.NewConnectionEx(ctx, conn, source, destination, N.OnceClose(func(it error) {
 		close(done)
 	}))
-	<-done
+	select {
+	case <-done:
+	case <-request.Context().Done():
+		_ = conn.Close()
+	}
 	conn.CloseWrapper()
 }
 

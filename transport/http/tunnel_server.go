@@ -71,11 +71,15 @@ func (r *http1TunnelRequest) Accept() (io.ReadWriteCloser, error) {
 	_, err := r.conn.conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + r.protocol + "\r\nCapsule-Protocol: ?1\r\n\r\n"))
 	if err != nil {
 		r.result = requestClose
-		r.err = E.Cause(err, "write response")
+		if r.conn.guard.wasCanceled() {
+			r.err = r.conn.guard.cancelErr()
+		} else {
+			r.err = E.Cause(err, "write response")
+		}
 		return nil, r.err
 	}
 	r.accepted = true
-	return r.conn.reader.cachedConn(r.conn.conn), nil
+	return r.conn.reader.cachedConn(r.conn.guard.onceConn()), nil
 }
 
 func (r *http1TunnelRequest) Reject(statusCode int, header http.Header) {
@@ -93,8 +97,13 @@ func (c *serverConn) serveTunnel(ctx context.Context, request *http.Request, sou
 		source:   source,
 		protocol: protocol,
 	}
-	handler.NewTunnelRequest(ctx, current)
+	tunnelCtx, cancelTunnel := withShutdownContext(ctx, c.server.shutdownContext())
+	defer cancelTunnel()
+	handler.NewTunnelRequest(tunnelCtx, current)
 	if !current.responded {
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 		return c.reject(request, requestKeepAlive(request), http.StatusInternalServerError, nil, E.New(protocol, " request left unanswered"))
 	}
 	if current.accepted {
@@ -104,11 +113,12 @@ func (c *serverConn) serveTunnel(ctx context.Context, request *http.Request, sou
 }
 
 type httpTunnelRequest struct {
-	writer    http.ResponseWriter
-	request   *http.Request
-	source    M.Socksaddr
-	responded bool
-	wrapper   *v2rayhttp.HTTP2ConnWrapper
+	writer     http.ResponseWriter
+	request    *http.Request
+	source     M.Socksaddr
+	responded  bool
+	wrapper    *v2rayhttp.HTTP2ConnWrapper
+	stopCancel func() bool
 }
 
 func (r *httpTunnelRequest) Request() *http.Request {
@@ -134,6 +144,10 @@ func (r *httpTunnelRequest) Accept() (io.ReadWriteCloser, error) {
 		HTTP2Conn:  v2rayhttp.NewHTTPConn(r.request.Body, r.writer),
 		Controller: http.NewResponseController(r.writer),
 	})
+	wrapper := r.wrapper
+	r.stopCancel = context.AfterFunc(r.request.Context(), func() {
+		_ = wrapper.Close()
+	})
 	return r.wrapper, nil
 }
 
@@ -153,6 +167,9 @@ func (h *httpHandler) serveTunnel(ctx context.Context, writer http.ResponseWrite
 	if !current.responded {
 		writer.WriteHeader(http.StatusInternalServerError)
 		return
+	}
+	if current.stopCancel != nil {
+		current.stopCancel()
 	}
 	if current.wrapper != nil {
 		current.wrapper.CloseWrapper()

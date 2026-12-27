@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/common/listener"
@@ -54,6 +55,22 @@ type Server struct {
 	http2Server   *http2.Server
 	udp           bool
 	tunnels       map[string]TunnelHandler
+	shutdownCtx   atomic.Pointer[context.Context]
+}
+
+func (s *Server) SetShutdownContext(ctx context.Context) {
+	if ctx == nil {
+		s.shutdownCtx.Store(nil)
+		return
+	}
+	s.shutdownCtx.Store(&ctx)
+}
+
+func (s *Server) shutdownContext() context.Context {
+	if ptr := s.shutdownCtx.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 func NewServer(options ServerOptions) *Server {
@@ -81,28 +98,42 @@ func NewServer(options ServerOptions) *Server {
 }
 
 func (s *Server) ServeConnection(ctx context.Context, conn net.Conn, reader *Reader, handler Handler, source M.Socksaddr, onClose N.CloseHandlerFunc) {
+	guard := newConnGuard(ctx, s.shutdownContext(), conn)
+	if err := guard.checkCanceled(); err != nil {
+		s.finishConnection(ctx, guard, source, onClose, err)
+		return
+	}
 	if s.http2Server != nil {
 		conn.SetReadDeadline(time.Now().Add(idleTimeout))
 		isHTTP2, err := reader.isHTTP2Preface()
 		conn.SetReadDeadline(time.Time{})
 		if err != nil {
-			s.finishConnection(ctx, conn, source, onClose, E.Cause(err, "peek request"))
+			if guard.wasCanceled() {
+				err = guard.cancelErr()
+			} else {
+				err = E.Cause(err, "peek request")
+			}
+			s.finishConnection(ctx, guard, source, onClose, err)
 			return
 		}
 		if isHTTP2 {
-			s.serveHTTP2(ctx, conn, reader, handler, source, onClose)
+			s.serveHTTP2(ctx, conn, guard, reader, handler, source, onClose)
 			return
 		}
 	}
 	if !s.http1 {
 		err := writeReject(conn, nil, http.StatusHTTPVersionNotSupported, nil, false)
-		s.finishConnection(ctx, conn, source, onClose, err)
+		if err != nil && guard.wasCanceled() {
+			err = guard.cancelErr()
+		}
+		s.finishConnection(ctx, guard, source, onClose, err)
 		return
 	}
 	connection := &serverConn{
 		server:  s,
 		ctx:     ctx,
 		conn:    conn,
+		guard:   guard,
 		reader:  reader,
 		handler: handler,
 		source:  source,
@@ -138,8 +169,8 @@ func (s *Server) ListenHTTP3(ctx context.Context, logger logger.Logger, listener
 	}, tlsConfig, options, congestionControl)
 }
 
-func (s *Server) finishConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc, err error) {
-	conn.Close()
+func (s *Server) finishConnection(ctx context.Context, guard *connGuard, source M.Socksaddr, onClose N.CloseHandlerFunc, err error) {
+	guard.close()
 	if err != nil {
 		if E.IsClosedOrCanceled(err) || E.IsTimeout(err) {
 			s.logger.DebugContext(ctx, "connection closed: ", err)

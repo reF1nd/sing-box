@@ -89,6 +89,8 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 	}
 
 	upstream := c.openUpstream(ctx, source, destination)
+	stopUpstream := watchCloser(c.ctx, c.server.shutdownContext(), upstream)
+	defer stopUpstream()
 	writeDone := make(chan error, 1)
 	go func() {
 		err := request.Write(upstream)
@@ -105,6 +107,9 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 		if err != nil {
 			c.closeUpstream()
 			writeErr := c.finishRequestWrite(writeDone)
+			if c.guard.wasCanceled() {
+				return requestClose, c.guard.cancelErr()
+			}
 			err = E.Errors(upstream.closeErr(), E.Cause(err, "read upstream response"))
 			if !keepAlive || (writeErr != nil && request.Body != http.NoBody) {
 				return c.rejectAndClose(request, http.StatusBadGateway, err)
@@ -123,6 +128,9 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 		if err != nil {
 			c.closeUpstream()
 			c.finishRequestWrite(writeDone)
+			if c.guard.wasCanceled() {
+				return requestClose, c.guard.cancelErr()
+			}
 			return requestClose, E.Cause(err, "write interim response")
 		}
 	}
@@ -135,7 +143,7 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 			c.finishRequestWrite(writeDone)
 			return requestClose, E.New("unexpected 101 response")
 		}
-		return c.relayUpgrade(ctx, response, writeDone)
+		return c.relayUpgrade(ctx, response, writeDone, stopUpstream)
 	}
 
 	upstreamClose := response.Close
@@ -157,12 +165,22 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 	if err != nil {
 		c.closeUpstream()
 		c.finishRequestWrite(writeDone)
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 		return requestClose, E.Cause(err, "write response")
 	}
 	writeErr := c.finishRequestWrite(writeDone)
+	if c.guard.wasCanceled() || c.guard.ctxErr() != nil {
+		c.closeUpstream()
+		return requestClose, c.guard.cancelErr()
+	}
 	if writeErr != nil {
 		c.closeUpstream()
 		if keepAlive && request.Body != http.NoBody && !c.discardBody(request.Body) {
+			if c.guard.wasCanceled() {
+				return requestClose, c.guard.cancelErr()
+			}
 			keepAlive = false
 		}
 	} else if upstreamClose {
@@ -180,12 +198,25 @@ func (c *serverConn) finishRequestWrite(writeDone chan error) error {
 		return err
 	default:
 	}
+	if c.guard.wasCanceled() || c.guard.ctxErr() != nil {
+		c.closeUpstream()
+		<-writeDone
+		return c.guard.cancelErr()
+	}
 	c.conn.SetReadDeadline(time.Now().Add(discardBodyTimeout))
 	timer := time.NewTimer(discardBodyTimeout)
 	defer timer.Stop()
 	var err error
 	select {
 	case err = <-writeDone:
+	case <-c.ctx.Done():
+		c.closeUpstream()
+		<-writeDone
+		err = c.guard.cancelErr()
+	case <-c.guard.shutdownDone():
+		c.closeUpstream()
+		<-writeDone
+		err = c.guard.cancelErr()
 	case <-timer.C:
 		c.closeUpstream()
 		err = <-writeDone
@@ -197,20 +228,33 @@ func (c *serverConn) finishRequestWrite(writeDone chan error) error {
 	return err
 }
 
-func (c *serverConn) relayUpgrade(ctx context.Context, response *http.Response, writeDone chan error) (requestResult, error) {
+func (c *serverConn) relayUpgrade(ctx context.Context, response *http.Response, writeDone chan error, stopUpstream func()) (requestResult, error) {
 	response.Close = false
 	err := response.Write(c.conn)
 	if err != nil {
 		c.closeUpstream()
 		c.finishRequestWrite(writeDone)
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 		return requestClose, E.Cause(err, "write response")
 	}
 	err = c.finishRequestWrite(writeDone)
 	if err != nil {
 		c.closeUpstream()
+		if c.guard.wasCanceled() || c.guard.ctxErr() != nil {
+			return requestClose, c.guard.cancelErr()
+		}
 		return requestClose, E.Cause(err, "write upgrade request")
 	}
+	if c.guard.wasCanceled() || c.guard.ctxErr() != nil {
+		c.closeUpstream()
+		return requestClose, c.guard.cancelErr()
+	}
 	upstream := c.upstream
+	if upstream == nil {
+		return requestClose, c.guard.cancelErr()
+	}
 	c.upstream = nil
 	upstreamConn := upstream.Conn
 	if upstream.reader.Buffered() > 0 {
@@ -223,7 +267,13 @@ func (c *serverConn) relayUpgrade(ctx context.Context, response *http.Response, 
 		}
 		upstreamConn = bufio.NewCachedConn(upstream.Conn, buffer)
 	}
-	err = bufio.CopyConn(ctx, c.reader.cachedConn(c.conn), upstreamConn)
+	stopUpstream()
+	relayCtx, cancelRelay := withShutdownContext(ctx, c.server.shutdownContext())
+	defer cancelRelay()
+	err = bufio.CopyConn(relayCtx, c.reader.cachedConn(c.guard.onceConn()), upstreamConn)
+	if err != nil && c.guard.wasCanceled() {
+		return requestClose, c.guard.cancelErr()
+	}
 	return requestClose, err
 }
 
