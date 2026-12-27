@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"net"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -32,6 +33,14 @@ type Inbound struct {
 	listener      *listener.Listener
 	authenticator *auth.Authenticator
 	tlsConfig     tls.ServerConfig
+	shutdownCtx   atomic.Pointer[context.Context]
+}
+
+func (h *Inbound) shutdownContext() context.Context {
+	if ptr := h.shutdownCtx.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.HTTPMixedInboundOptions) (adapter.Inbound, error) {
@@ -66,41 +75,68 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 }
 
 func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateStart {
+	switch stage {
+	case adapter.StartStateInitialize:
+		scopeCtx := scope.Context()
+		h.shutdownCtx.Store(&scopeCtx)
+		return nil
+	case adapter.StartStateStart:
+		if h.tlsConfig != nil {
+			err := h.tlsConfig.Start()
+			if err != nil {
+				return E.Cause(err, "create TLS config")
+			}
+			scope.Add(h.tlsConfig.Close)
+		}
+		err := h.listener.Start()
+		if err != nil {
+			return err
+		}
+		scope.Add(h.listener.Close)
+		return nil
+	default:
 		return nil
 	}
-	if h.tlsConfig != nil {
-		err := h.tlsConfig.Start()
-		if err != nil {
-			return E.Cause(err, "create TLS config")
-		}
-		scope.Add(h.tlsConfig.Close)
-	}
-	err := h.listener.Start()
-	if err != nil {
-		return err
-	}
-	scope.Add(h.listener.Close)
-	return nil
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	shutdownCtx := h.shutdownContext()
 	if h.tlsConfig != nil {
-		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
+		handshakeCtx, cancelHandshake := withShutdownContext(ctx, shutdownCtx)
+		tlsConn, err := tls.ServerHandshake(handshakeCtx, conn, h.tlsConfig)
+		cancelHandshake()
 		if err != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, err)
-			h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source, ": TLS handshake"))
+			if E.IsClosedOrCanceled(err) {
+				h.logger.DebugContext(ctx, "connection closed: ", err)
+			} else {
+				h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source, ": TLS handshake"))
+			}
 			return
 		}
 		conn = tlsConn
 	}
-	err := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
+	err := http.ServeConnectionEx(ctx, shutdownCtx, conn, http.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
 	if err != nil {
-		conn.Close()
-		if onClose != nil {
-			onClose(err)
+		if E.IsClosedOrCanceled(err) {
+			h.logger.DebugContext(ctx, "connection closed: ", err)
+		} else {
+			h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
 		}
-		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
+	}
+}
+
+func withShutdownContext(ctx context.Context, shutdownCtx context.Context) (context.Context, context.CancelFunc) {
+	if shutdownCtx == nil || shutdownCtx == ctx {
+		return ctx, func() {}
+	}
+	merged, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(shutdownCtx, func() {
+		cancel(context.Cause(shutdownCtx))
+	})
+	return merged, func() {
+		stop()
+		cancel(nil)
 	}
 }
 
