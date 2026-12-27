@@ -832,3 +832,334 @@ func TestHTTPStreamingEndpointsAndWriter(t *testing.T) {
 		})
 	})
 }
+
+type closeHoldingConn struct {
+	net.Conn
+	allowClose   chan struct{}
+	writes       atomic.Int64
+	rejectWrites atomic.Bool
+}
+
+func (c *closeHoldingConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	if c.rejectWrites.Load() {
+		return 0, errors.New("unexpected write after close")
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *closeHoldingConn) Close() error {
+	<-c.allowClose
+	return c.Conn.Close()
+}
+
+func TestWSStreamIdleClientClosureDetection(t *testing.T) {
+	t.Run("idle /logs exits on client Close frame while TCP remains open", func(t *testing.T) {
+		server, _, _, logFactory := newStartedTestClashServer(t, t.Context(), "127.0.0.1:0")
+		client := dialTestWS(t, ws.Dialer{}, "ws://"+server.listenerAddr.String()+"/logs?level=info")
+
+		select {
+		case <-logFactory.subscribed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for /logs subscription")
+		}
+
+		// Send a masked client Close frame without emitting any logs and without closing TCP first.
+		closeFrame := ws.MaskFrame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, "bye")))
+		require.NoError(t, ws.WriteFrame(client, closeFrame))
+
+		_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+		reply, err := ws.ReadFrame(client)
+		require.NoError(t, err)
+		require.Equal(t, ws.OpClose, reply.Header.OpCode)
+		code, _ := ws.ParseCloseFrameData(reply.Payload)
+		require.Equal(t, ws.StatusNormalClosure, code)
+
+		select {
+		case <-logFactory.unsubscribed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("idle /logs handler did not unsubscribe after client Close frame")
+		}
+		require.Equal(t, int32(0), logFactory.activeSubs.Load())
+	})
+
+	t.Run("idle /logs exits on client TCP EOF", func(t *testing.T) {
+		server, _, _, logFactory := newStartedTestClashServer(t, t.Context(), "127.0.0.1:0")
+		client := dialTestWS(t, ws.Dialer{}, "ws://"+server.listenerAddr.String()+"/logs?level=info")
+
+		select {
+		case <-logFactory.subscribed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for /logs subscription")
+		}
+
+		require.NoError(t, client.Close())
+
+		select {
+		case <-logFactory.unsubscribed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("idle /logs handler did not unsubscribe after TCP EOF")
+		}
+		require.Equal(t, int32(0), logFactory.activeSubs.Load())
+	})
+}
+
+func TestWSStreamControlFramesAndDiscard(t *testing.T) {
+	t.Run("ping, unsolicited pong, fragmented intermediate ping, and large frame discard", func(t *testing.T) {
+		serverRaw, clientRaw := net.Pipe()
+		defer clientRaw.Close()
+		_ = clientRaw.SetDeadline(time.Now().Add(5 * time.Second))
+
+		stream, err := newWSStream(t.Context(), serverRaw, bufio.NewReadWriter(bufio.NewReader(serverRaw), bufio.NewWriter(serverRaw)))
+		require.NoError(t, err)
+		defer stream.Close()
+
+		// 1) Normal Ping -> Pong with matching payload.
+		require.NoError(t, wsutil.WriteClientMessage(clientRaw, ws.OpPing, []byte("ping-1")))
+		frame, err := ws.ReadFrame(clientRaw)
+		require.NoError(t, err)
+		require.Equal(t, ws.OpPong, frame.Header.OpCode)
+		require.Equal(t, []byte("ping-1"), frame.Payload)
+
+		// 2) Unsolicited Pong -> silently discarded.
+		require.NoError(t, wsutil.WriteClientMessage(clientRaw, ws.OpPong, []byte("unsolicited")))
+
+		// 3) Fragmented text frame with an intermediate Ping control frame.
+		frag1 := ws.MaskFrame(ws.Frame{
+			Header: ws.Header{
+				Fin:    false,
+				OpCode: ws.OpText,
+				Length: 5,
+			},
+			Payload: []byte("part1"),
+		})
+		require.NoError(t, ws.WriteFrame(clientRaw, frag1))
+		require.NoError(t, wsutil.WriteClientMessage(clientRaw, ws.OpPing, []byte("mid-ping")))
+
+		frame, err = ws.ReadFrame(clientRaw)
+		require.NoError(t, err)
+		require.Equal(t, ws.OpPong, frame.Header.OpCode)
+		require.Equal(t, []byte("mid-ping"), frame.Payload)
+
+		frag2 := ws.MaskFrame(ws.Frame{
+			Header: ws.Header{
+				Fin:    true,
+				OpCode: ws.OpContinuation,
+				Length: 5,
+			},
+			Payload: []byte("part2"),
+		})
+		require.NoError(t, ws.WriteFrame(clientRaw, frag2))
+
+		// 4) Large client data frame streamed to io.Discard without disrupting the session.
+		largeData := bytes.Repeat([]byte("z"), 256*1024)
+		require.NoError(t, wsutil.WriteClientBinary(clientRaw, largeData))
+
+		// Verify connection is still alive after discarding fragmented and large frames.
+		require.NoError(t, wsutil.WriteClientMessage(clientRaw, ws.OpPing, []byte("after-large")))
+		frame, err = ws.ReadFrame(clientRaw)
+		require.NoError(t, err)
+		require.Equal(t, ws.OpPong, frame.Header.OpCode)
+		require.Equal(t, []byte("after-large"), frame.Payload)
+	})
+
+	t.Run("buffered pipelined close frame in rw.Reader is processed", func(t *testing.T) {
+		serverRaw, clientRaw := net.Pipe()
+		defer clientRaw.Close()
+		_ = clientRaw.SetDeadline(time.Now().Add(5 * time.Second))
+
+		var pipelined bytes.Buffer
+		closeFrame := ws.MaskFrame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusGoingAway, "pipelined")))
+		require.NoError(t, ws.WriteFrame(&pipelined, closeFrame))
+
+		bufferedReader := bufio.NewReader(io.MultiReader(bytes.NewReader(pipelined.Bytes()), serverRaw))
+		_, err := bufferedReader.Peek(1)
+		require.NoError(t, err)
+
+		stream, err := newWSStream(t.Context(), serverRaw, bufio.NewReadWriter(bufferedReader, bufio.NewWriter(serverRaw)))
+		require.NoError(t, err)
+		defer stream.Close()
+
+		frame, err := ws.ReadFrame(clientRaw)
+		require.NoError(t, err)
+		require.Equal(t, ws.OpClose, frame.Header.OpCode)
+		code, _ := ws.ParseCloseFrameData(frame.Payload)
+		require.Equal(t, ws.StatusGoingAway, code)
+
+		select {
+		case <-stream.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("stream context was not canceled after pipelined Close frame")
+		}
+	})
+
+	t.Run("invalid 1-byte close frame replies protocol error and cancels", func(t *testing.T) {
+		serverRaw, clientRaw := net.Pipe()
+		defer clientRaw.Close()
+		_ = clientRaw.SetDeadline(time.Now().Add(5 * time.Second))
+
+		stream, err := newWSStream(t.Context(), serverRaw, bufio.NewReadWriter(bufio.NewReader(serverRaw), bufio.NewWriter(serverRaw)))
+		require.NoError(t, err)
+		defer stream.Close()
+
+		badClose := ws.MaskFrame(ws.Frame{
+			Header: ws.Header{
+				Fin:    true,
+				OpCode: ws.OpClose,
+				Length: 1,
+			},
+			Payload: []byte{0x03},
+		})
+		require.NoError(t, ws.WriteFrame(clientRaw, badClose))
+
+		frame, err := ws.ReadFrame(clientRaw)
+		require.NoError(t, err)
+		require.Equal(t, ws.OpClose, frame.Header.OpCode)
+		code, _ := ws.ParseCloseFrameData(frame.Payload)
+		require.Equal(t, ws.StatusProtocolError, code)
+
+		select {
+		case <-stream.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("stream context was not canceled after invalid Close frame")
+		}
+	})
+
+	t.Run("no text frame can be written after server sends Close reply", func(t *testing.T) {
+		serverRaw, clientRaw := net.Pipe()
+		defer clientRaw.Close()
+		_ = clientRaw.SetDeadline(time.Now().Add(5 * time.Second))
+
+		allowClose := make(chan struct{})
+		releaseClose := sync.OnceFunc(func() { close(allowClose) })
+		t.Cleanup(releaseClose)
+		held := &closeHoldingConn{
+			Conn:       serverRaw,
+			allowClose: allowClose,
+		}
+
+		stream, err := newWSStream(t.Context(), held, bufio.NewReadWriter(bufio.NewReader(held), bufio.NewWriter(held)))
+		require.NoError(t, err)
+		defer func() {
+			releaseClose()
+			stream.Close()
+		}()
+
+		closeFrame := ws.MaskFrame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, "")))
+		require.NoError(t, ws.WriteFrame(clientRaw, closeFrame))
+
+		// Reading the Close reply proves writeFrame(OpClose) completed and released writeLock,
+		// while closeHoldingConn holds the underlying net.Conn open until releaseClose().
+		reply, err := ws.ReadFrame(clientRaw)
+		require.NoError(t, err)
+		require.Equal(t, ws.OpClose, reply.Header.OpCode)
+		writesAfterClose := held.writes.Load()
+		held.rejectWrites.Store(true)
+
+		// Any queued or subsequent WriteText must fail immediately without touching the wire.
+		err = stream.WriteText([]byte("must-not-follow-close"))
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.Equal(t, writesAfterClose, held.writes.Load(), "no bytes may be written after Close reply")
+
+		releaseClose()
+		select {
+		case <-stream.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("stream context was not canceled after releasing close")
+		}
+	})
+
+	t.Run("silent client stays connected without idle read timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			serverRaw, clientRaw := net.Pipe()
+			defer clientRaw.Close()
+
+			stream, err := newWSStream(t.Context(), serverRaw, bufio.NewReadWriter(bufio.NewReader(serverRaw), bufio.NewWriter(serverRaw)))
+			require.NoError(t, err)
+			defer stream.Close()
+
+			time.Sleep(10 * time.Minute)
+			synctest.Wait()
+			require.NoError(t, stream.Context().Err())
+
+			type readResult struct {
+				msg string
+				err error
+			}
+			got := make(chan readResult, 1)
+			go func() {
+				msg, readErr := wsutil.ReadServerText(clientRaw)
+				got <- readResult{msg: string(msg), err: readErr}
+			}()
+			require.NoError(t, stream.WriteText([]byte("still-alive")))
+			res := <-got
+			require.NoError(t, res.err)
+			require.Equal(t, "still-alive", res.msg)
+		})
+	})
+
+	t.Run("concurrent text writes and ping responses do not interleave", func(t *testing.T) {
+		serverRaw, clientRaw := net.Pipe()
+		defer clientRaw.Close()
+		_ = clientRaw.SetDeadline(time.Now().Add(5 * time.Second))
+
+		stream, err := newWSStream(t.Context(), serverRaw, bufio.NewReadWriter(bufio.NewReader(serverRaw), bufio.NewWriter(serverRaw)))
+		require.NoError(t, err)
+		defer stream.Close()
+
+		const (
+			textCount = 30
+			pingCount = 30
+		)
+		textPayload := bytes.Repeat([]byte("T"), 4096)
+
+		textErrCh := make(chan error, 1)
+		pingErrCh := make(chan error, 1)
+		var writers sync.WaitGroup
+		writers.Go(func() {
+			for range textCount {
+				if writeErr := stream.WriteText(textPayload); writeErr != nil {
+					textErrCh <- writeErr
+					return
+				}
+			}
+			textErrCh <- nil
+		})
+		writers.Go(func() {
+			for range pingCount {
+				if writeErr := wsutil.WriteClientMessage(clientRaw, ws.OpPing, []byte("concurrent-ping")); writeErr != nil {
+					pingErrCh <- writeErr
+					return
+				}
+			}
+			pingErrCh <- nil
+		})
+
+		var sawText, sawPong int
+		for sawText < textCount || sawPong < pingCount {
+			frame, readErr := ws.ReadFrame(clientRaw)
+			if readErr != nil {
+				_ = clientRaw.Close()
+				stream.Close()
+				writers.Wait()
+				t.Fatalf("read frame failed (text=%d pong=%d): %v (textErr=%v pingErr=%v)", sawText, sawPong, readErr, <-textErrCh, <-pingErrCh)
+			}
+			switch frame.Header.OpCode {
+			case ws.OpText:
+				require.Equal(t, textPayload, frame.Payload)
+				sawText++
+			case ws.OpPong:
+				require.Equal(t, []byte("concurrent-ping"), frame.Payload)
+				sawPong++
+			default:
+				_ = clientRaw.Close()
+				stream.Close()
+				writers.Wait()
+				t.Fatalf("unexpected opcode: %v", frame.Header.OpCode)
+			}
+		}
+		writers.Wait()
+		require.NoError(t, <-textErrCh)
+		require.NoError(t, <-pingErrCh)
+	})
+}
