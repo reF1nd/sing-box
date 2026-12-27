@@ -64,7 +64,13 @@ func (c *serverConn) serveConnectUDP(ctx context.Context, request *http.Request,
 	}
 	_, err := c.conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n"))
 	if err != nil {
+		if c.guard.wasCanceled() {
+			return requestClose, c.guard.cancelErr()
+		}
 		return requestClose, E.Cause(err, "write response")
+	}
+	if err = c.guard.handoff(); err != nil {
+		return requestClose, err
 	}
 	c.handler.NewPacketConnectionEx(ctx, newCapsuleConn(c.reader.Reader, c.conn, destination), source, destination, c.onClose)
 	return requestHandedOff, nil
@@ -94,10 +100,18 @@ func (h *httpHandler) serveConnectUDP(ctx context.Context, writer http.ResponseW
 		HTTP2Conn:  v2rayhttp.NewHTTPConn(request.Body, writer),
 		Controller: http.NewResponseController(writer),
 	})
+	stop := context.AfterFunc(request.Context(), func() {
+		_ = conn.Close()
+	})
+	defer stop()
 	done := make(chan struct{})
 	h.handler.NewPacketConnectionEx(ctx, newCapsuleConn(std_bufio.NewReader(conn), conn, destination), source, destination, N.OnceClose(func(it error) {
 		close(done)
 	}))
-	<-done
+	select {
+	case <-done:
+	case <-request.Context().Done():
+		_ = conn.Close()
+	}
 	conn.CloseWrapper()
 }
