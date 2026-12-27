@@ -14,8 +14,6 @@ import (
 	"github.com/sagernet/sing/common"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json"
-	"github.com/sagernet/ws"
-	"github.com/sagernet/ws/wsutil"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
@@ -24,7 +22,7 @@ import (
 
 func connectionRouter(ctx context.Context, network adapter.NetworkManager, trafficManager *trafficcontrol.Manager) http.Handler {
 	r := chi.NewRouter()
-	r.Get("/", getConnections(ctx, trafficManager))
+	r.Get("/", getConnections(trafficManager))
 	r.Delete("/", closeAllConnections(ctx, network, trafficManager))
 	r.Delete("/{id}", closeConnection(trafficManager))
 	return r
@@ -112,18 +110,19 @@ func (c connectionObject) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager) func(w http.ResponseWriter, r *http.Request) {
+func getConnections(trafficManager *trafficcontrol.Manager) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Upgrade") != "websocket" {
 			render.JSON(w, r, connectionsSnapshot(trafficManager))
 			return
 		}
 
-		conn, _, _, err := ws.UpgradeHTTP(r, w)
+		stream, err := upgradeWebSocket(w, r)
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer stream.Close()
+		ctx := stream.Context()
 
 		intervalStr := r.URL.Query().Get("interval")
 		interval := 1000
@@ -145,7 +144,7 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
 			if encodeErr != nil {
 				return encodeErr
 			}
-			return wsutil.WriteServerText(conn, buf.Bytes())
+			return stream.WriteText(buf.Bytes())
 		}
 
 		if err = sendSnapshot(); err != nil {

@@ -2,16 +2,12 @@ package clashapi
 
 import (
 	"bytes"
-	"context"
-	"net"
 	"net/http"
 	"runtime"
 	"runtime/debug"
 	"time"
 
 	"github.com/sagernet/sing/common/json"
-	"github.com/sagernet/ws"
-	"github.com/sagernet/ws/wsutil"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -28,7 +24,7 @@ func (s *Server) setupMetaAPI(r chi.Router) {
 		})
 		r.Mount("/", middleware.Profiler())
 	}
-	r.Get("/memory", memory(s.ctx))
+	r.Get("/memory", memory)
 	r.Mount("/group", groupRouter(s))
 	r.Mount("/upgrade", upgradeRouter(s))
 }
@@ -44,59 +40,60 @@ func inuseMemory() uint64 {
 	return memStats.StackInuse + memStats.HeapInuse + memStats.HeapIdle - memStats.HeapReleased
 }
 
-func memory(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var conn net.Conn
-		if r.Header.Get("Upgrade") == "websocket" {
-			var err error
-			conn, _, _, err = ws.UpgradeHTTP(r, w)
-			if err != nil {
-				return
-			}
-			defer conn.Close()
-		}
-
-		if conn == nil {
-			w.Header().Set("Content-Type", "application/json")
-			render.Status(r, http.StatusOK)
-		}
-
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
-		buf := &bytes.Buffer{}
+func memory(w http.ResponseWriter, r *http.Request) {
+	var (
+		stream     *wsStream
+		httpStream *httpStreamWriter
+		ctx        = r.Context()
+	)
+	if r.Header.Get("Upgrade") == "websocket" {
 		var err error
-		first := true
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			}
-			buf.Reset()
+		stream, err = upgradeWebSocket(w, r)
+		if err != nil {
+			return
+		}
+		defer stream.Close()
+		ctx = stream.Context()
+	} else {
+		httpStream = newHTTPStreamWriter(w)
+		w.Header().Set("Content-Type", "application/json")
+		render.Status(r, http.StatusOK)
+	}
 
-			inuse := inuseMemory()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	buf := &bytes.Buffer{}
+	var err error
+	first := true
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		buf.Reset()
 
-			// make chat.js begin with zero
-			// this is shit var,but we need output 0 for first time
-			if first {
-				first = false
-				inuse = 0
-			}
-			if err := json.NewEncoder(buf).Encode(Memory{
-				Inuse:   inuse,
-				OSLimit: 0,
-			}); err != nil {
-				break
-			}
-			if conn == nil {
-				_, err = w.Write(buf.Bytes())
-				w.(http.Flusher).Flush()
-			} else {
-				err = wsutil.WriteServerText(conn, buf.Bytes())
-			}
-			if err != nil {
-				break
-			}
+		inuse := inuseMemory()
+
+		// make chat.js begin with zero
+		// this is shit var,but we need output 0 for first time
+		if first {
+			first = false
+			inuse = 0
+		}
+		if err := json.NewEncoder(buf).Encode(Memory{
+			Inuse:   inuse,
+			OSLimit: 0,
+		}); err != nil {
+			break
+		}
+		if stream == nil {
+			err = httpStream.Write(buf.Bytes())
+		} else {
+			err = stream.WriteText(buf.Bytes())
+		}
+		if err != nil {
+			break
 		}
 	}
 }
