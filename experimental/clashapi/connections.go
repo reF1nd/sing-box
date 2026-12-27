@@ -3,6 +3,7 @@ package clashapi
 import (
 	"bytes"
 	"context"
+	"math"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -117,25 +118,23 @@ func getConnections(trafficManager *trafficcontrol.Manager) func(w http.Response
 			return
 		}
 
+		interval := time.Second
+		if intervalStr := r.URL.Query().Get("interval"); intervalStr != "" {
+			milliseconds, err := strconv.ParseInt(intervalStr, 10, 64)
+			if err != nil || milliseconds <= 0 || milliseconds > math.MaxInt64/int64(time.Millisecond) {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, ErrBadRequest)
+				return
+			}
+			interval = time.Duration(milliseconds) * time.Millisecond
+		}
+
 		stream, err := upgradeWebSocket(w, r)
 		if err != nil {
 			return
 		}
 		defer stream.Close()
 		ctx := stream.Context()
-
-		intervalStr := r.URL.Query().Get("interval")
-		interval := 1000
-		if intervalStr != "" {
-			t, err := strconv.Atoi(intervalStr)
-			if err != nil {
-				render.Status(r, http.StatusBadRequest)
-				render.JSON(w, r, ErrBadRequest)
-				return
-			}
-
-			interval = t
-		}
 
 		buf := &bytes.Buffer{}
 		sendSnapshot := func() error {
@@ -151,7 +150,7 @@ func getConnections(trafficManager *trafficcontrol.Manager) func(w http.Response
 			return
 		}
 
-		tick := time.NewTicker(time.Millisecond * time.Duration(interval))
+		tick := time.NewTicker(interval)
 		defer tick.Stop()
 		for {
 			select {
