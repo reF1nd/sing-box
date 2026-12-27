@@ -3,6 +3,7 @@ package mixed
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -38,6 +39,14 @@ type Inbound struct {
 	authenticator *auth.Authenticator
 	tlsConfig     tls.ServerConfig
 	udpTimeout    time.Duration
+	shutdownCtx   atomic.Pointer[context.Context]
+}
+
+func (h *Inbound) shutdownContext() context.Context {
+	if ptr := h.shutdownCtx.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.HTTPMixedInboundOptions) (adapter.Inbound, error) {
@@ -79,22 +88,28 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 }
 
 func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateStart {
+	switch stage {
+	case adapter.StartStateInitialize:
+		scopeCtx := scope.Context()
+		h.shutdownCtx.Store(&scopeCtx)
+		return nil
+	case adapter.StartStateStart:
+		if h.tlsConfig != nil {
+			err := h.tlsConfig.Start()
+			if err != nil {
+				return E.Cause(err, "create TLS config")
+			}
+			scope.Add(h.tlsConfig.Close)
+		}
+		err := h.listener.Start()
+		if err != nil {
+			return err
+		}
+		scope.Add(h.listener.Close)
+		return nil
+	default:
 		return nil
 	}
-	if h.tlsConfig != nil {
-		err := h.tlsConfig.Start()
-		if err != nil {
-			return E.Cause(err, "create TLS config")
-		}
-		scope.Add(h.tlsConfig.Close)
-	}
-	err := h.listener.Start()
-	if err != nil {
-		return err
-	}
-	scope.Add(h.listener.Close)
-	return nil
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -105,8 +120,11 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 			h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
 		}
 	}
+	shutdownCtx := h.shutdownContext()
 	if h.tlsConfig != nil {
-		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
+		handshakeCtx, cancelHandshake := withShutdownContext(ctx, shutdownCtx)
+		tlsConn, err := tls.ServerHandshake(handshakeCtx, conn, h.tlsConfig)
+		cancelHandshake()
 		if err != nil {
 			err = E.Cause(err, "TLS handshake")
 			N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -116,30 +134,46 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		conn = tlsConn
 	}
 	reader := http.NewReader(conn)
+	guard := newPeekGuard(ctx, shutdownCtx, conn)
+	if err := guard.checkCanceled(); err != nil {
+		if onClose != nil {
+			onClose(err)
+		}
+		logError(err)
+		return
+	}
 	headerBytes, err := reader.Peek(1)
 	if err != nil {
-		err = E.Cause(err, "peek first byte")
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		if guard.wasCanceled() {
+			guard.close()
+			err = guard.cancelErr()
+			if onClose != nil {
+				onClose(err)
+			}
+		} else {
+			guard.release()
+			err = E.Cause(err, "peek first byte")
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+		}
+		logError(err)
+		return
+	}
+	if err = guard.handoff(); err != nil {
+		if onClose != nil {
+			onClose(err)
+		}
 		logError(err)
 		return
 	}
 	handler := adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection)
 	switch headerBytes[0] {
 	case socks4.Version, socks5.Version:
-		err = socks.HandleConnectionEx(ctx, conn, reader.Reader, h.authenticator, handler, h.listener, h.udpTimeout, metadata.Source, onClose)
-		if err != nil {
-			N.CloseOnHandshakeFailure(conn, onClose, err)
-			logError(err)
-		}
+		err = socks.ServeConnectionEx(ctx, shutdownCtx, conn, reader.Reader, h.authenticator, handler, h.listener, h.udpTimeout, metadata.Source, onClose)
 	default:
-		err = http.HandleConnectionEx(ctx, conn, reader, h.authenticator, handler, metadata.Source, onClose)
-		if err != nil {
-			conn.Close()
-			if onClose != nil {
-				onClose(err)
-			}
-			logError(err)
-		}
+		err = http.ServeConnectionEx(ctx, shutdownCtx, conn, reader, h.authenticator, handler, metadata.Source, onClose)
+	}
+	if err != nil {
+		logError(err)
 	}
 }
 
