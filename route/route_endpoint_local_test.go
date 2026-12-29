@@ -1407,8 +1407,13 @@ func TestStaleIPLiteralPreMatchLocalHandoffFailsClosedWithoutTunnelLeak(t *testi
 			connection:   NewConnectionManager(t.Context(), logger.NOP()),
 		}
 
+		ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		require.NoError(t, err)
+		defer ln.Close()
+		tcpPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+
 		src := M.ParseSocksaddr("172.18.0.1:47301")
-		fakeDest := M.ParseSocksaddr("198.18.0.56:8080")
+		fakeDest := M.SocksaddrFrom(netip.MustParseAddr("198.18.0.56"), tcpPort)
 
 		first := router.PreMatch(adapter.InboundContext{
 			Inbound:     "tun-in",
@@ -1431,7 +1436,8 @@ func TestStaleIPLiteralPreMatchLocalHandoffFailsClosedWithoutTunnelLeak(t *testi
 		require.Equal(t, adapter.PreMatchLocal, second.Action)
 
 		// Subsequent L4 handoff must also reuse the DNS snapshot and dial locally without remote leak.
-		_, serverConn := net.Pipe()
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
 		done := make(chan error, 1)
 		router.RouteConnectionEx(t.Context(), serverConn, adapter.InboundContext{
 			Inbound:     "tun-in",
@@ -1439,8 +1445,13 @@ func TestStaleIPLiteralPreMatchLocalHandoffFailsClosedWithoutTunnelLeak(t *testi
 			Source:      src,
 			Destination: fakeDest,
 		}, func(err error) { done <- err })
+		require.NoError(t, ln.SetDeadline(time.Now().Add(2*time.Second)))
+		conn, err := ln.Accept()
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
 		select {
-		case <-done:
+		case err := <-done:
+			require.NoError(t, err)
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for valid explicit resolve + IP override handoff")
 		}
