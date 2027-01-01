@@ -3,10 +3,10 @@
 	url = https://github.com/SagerNet/sing-box-for-apple.git
 [submodule "clients/android"]
 	path = clients/android
-	url = https://github.com/SagerNet/sing-box-for-android.git
+	url = https://github.com/reF1nd/sing-box-for-android.git
 [submodule "clients/desktop"]
 	path = clients/desktop
-	url = https://github.com/SagerNet/sing-box-for-desktop.git
+	url = https://github.com/reF1nd/sing-box-for-desktop.git
 [submodule "clients/windows"]
 	path = clients/windows
-	url = https://github.com/SagerNet/sing-box-for-windows.git
+	url = https://github.com/reF1nd/sing-box-for-windows.git
