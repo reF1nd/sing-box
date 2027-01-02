@@ -255,8 +255,8 @@ github.com/reF1nd/sing-anytls-old v0.0.14-0.20270101073316-19aa4dc80cd6 h1:lYHA2
 github.com/reF1nd/sing-anytls-old v0.0.14-0.20270101073316-19aa4dc80cd6/go.mod h1:k+Y2AmeDV+z9daPjsy5xemgbR1x3IqcLiigYEhajeuM=
 github.com/reF1nd/sing-ebpf v0.1.0-beta.8.0.20261231172707-198bbd128016 h1:M9nOXCuRieSntMQfXaXjM620uRn1SkzsET+1Uc9Y9wc=
 github.com/reF1nd/sing-ebpf v0.1.0-beta.8.0.20261231172707-198bbd128016/go.mod h1:AyerHDW5K/L8zW/NEjFN/dhXUcVy7HmTozrmb7pFqrA=
-github.com/reF1nd/sing-quic v0.7.2-0.20261231172725-fadc4e736e4d h1:Z3s4JNp7IMtEua+w8fbncJtnmMuNrgqZ1g9pLwiIhAM=
-github.com/reF1nd/sing-quic v0.7.2-0.20261231172725-fadc4e736e4d/go.mod h1:LyHhC5eeyn8xN/JyZypOoLtMePuGFWL7Erxgd6QJlDU=
+github.com/reF1nd/sing-quic v0.7.2-0.20270102041414-8a160e8ab1a4 h1:sbxb/Phoemy92BVaLBKPcCMi3ORpOE50FxzBlBDasFk=
+github.com/reF1nd/sing-quic v0.7.2-0.20270102041414-8a160e8ab1a4/go.mod h1:LyHhC5eeyn8xN/JyZypOoLtMePuGFWL7Erxgd6QJlDU=
 github.com/reF1nd/sing-snell v0.0.0-20270101072914-4cc52c7b916f h1:R4H7wSzWKkFhW/tcT6jBPd2TcrapnxlgQHVNsoBWO4o=
 github.com/reF1nd/sing-snell v0.0.0-20270101072914-4cc52c7b916f/go.mod h1:cp37AQBex7krjAFJ9hLETc6CZyOEI7ivguNUA8KKyp4=
 github.com/reF1nd/sing-tun v0.9.7-0.20261231172959-d1dfe17b5dc7 h1:had5qlXs9G9rR4zJa6v6bzu/s23nCECUMtT1solPmJI=
